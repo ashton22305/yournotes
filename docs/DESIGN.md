@@ -7,10 +7,21 @@ grounded answers, quizzes, flashcards and study guides, with citations to the or
 
 ## Features in the first pass
 
+The first pass takes PDF files only. The MVP adds other types:
+
+| Types | A citation points to |
+|---|---|
+| Word, PowerPoint: converted to PDF on upload, original kept for download | page or slide |
+| Plain text, Markdown | heading or line |
+| Images, scans, handwriting (needs a model that reads images) | image or page |
+| Spreadsheets | sheet and rows |
+
+Audio and video are out of scope.
+
 A student can:
 
 1. Sign in with an account the admin created.
-2. Add their own chat model.
+2. Use the shared chat model, or add their own.
 3. Make notebooks and add PDF files to them.
 4. Ask questions about a notebook. Every question searches all its files.
 5. Get an answer made only from those files, or be told they don't cover the question.
@@ -18,8 +29,8 @@ A student can:
 7. Keep many conversations in a notebook.
 8. Delete conversations, files and notebooks.
 
-An admin can manage accounts from an admin dashboard: add, disable and delete people, and set
-storage limits. Who is an admin is set in Azure only, never from the dashboard. Usage figures and
+An admin can manage accounts from an admin dashboard: add, disable and delete people, set storage
+limits, and set the shared chat model. Who is an admin is set in Azure only, never from the dashboard. Usage figures and
 system settings may be added later.
 
 Included in the MVP, but not this first pass:
@@ -33,15 +44,14 @@ After the MVP: the model creates and changes notes, and possibly files. What it 
 same rules as an answer (only what the user's material supports, cited and checked), and answers may
 draw on it.
 
-Later: scans and handwriting, Office files, quizzes, flashcards, study guides and export (section
-18).
+Also in the MVP: quizzes, flashcards, study guides and export (section 18).
 
 ## 1. Decisions
 
 | Topic | Decision |
 |---|---|
 | Deployment | Docker Compose locally for development and testing; Azure for the cloud. Multi-user, invite-only |
-| Chat model | **Outside Docker.** Each user brings an OpenAI-compatible endpoint |
+| Chat model | A shared default provided by the operator, and users may add their own |
 | Backend | Rust and Axum: separate `auth`, `api`, `worker` and `gateway` processes |
 | Frontend | Static Astro pages with Svelte components, under a strict CSP |
 | Database | Postgres 17 with pgvector |
@@ -63,13 +73,14 @@ Later: scans and handwriting, Office files, quizzes, flashcards, study guides an
 1. Every displayed claim cites a source or note, and a location in it, in the user's notebook. A
    derived claim is labelled and cites every premise.
 2. Code enforces grounding. Prompts are never the only control.
-3. A user's endpoint is used only for that user. There is no fallback endpoint.
+3. A user's own endpoint is used only for that user. A question is never silently moved from one
+   model to another.
 4. No service accepts a user id as proof of identity.
 5. "Not in your material" is a normal result. A failure is never reported as one. That includes an
    answer whose claims all fail checking.
 6. Uploaded files and model output are untrusted.
-7. Material leaves the installation only for the owner's browser, their configured model, or the
-   operator's embedding provider.
+7. Material leaves the installation only for the owner's browser, the chat model used for their
+   question (their own or the shared one), or the operator's embedding provider.
 
 ## 3. Architecture
 
@@ -245,10 +256,11 @@ The api never holds a model key, creates a session or claims a job.
 
 The only service that reads model keys or connects to a model. It has two listeners.
 
-- **Management** (through the proxy): list, add, change, test and delete the user's models. Adding
-  or changing one checks the URL and tries the model before saving (section 8).
-- **Internal** (api and worker only): one chat call. The api sends the user's session and the model
-  chosen; the worker sends its lease, and the job fixes the model.
+- **Management** (through the proxy): list, add, change and delete the user's models, and record
+  which one they use. Admins set the shared model. Adding or changing one checks the URL and tries
+  the model before saving (section 8).
+- **Internal** (api and worker only): one chat call. The api sends the user's session, and the user's
+  chosen model is used; the worker sends its lease, and the job fixes the model.
 - **Keeps:** one queue per model, chat ahead of jobs.
 - **Never sees:** the content tables. It gets prompts as they pass through and stores none.
 
@@ -263,9 +275,12 @@ The only service that reads model keys or connects to a model. It has two listen
 - The api (questions) and worker (chunks) send text to an OpenAI-compatible embeddings endpoint.
   The operator sets its URL, model and key. Students never choose it.
 - Locally it may be a small model in a Compose container, so no key is needed.
-- **If down:** questions fall back to keyword search; file processing waits.
-- Vectors from different models cannot be compared. Changing model means re-indexing everything,
-  and the model must give the 768 dimensions the database expects.
+- **If down:** questions fail with a retryable error, with no fallback to keyword search; file
+  processing waits.
+- The vector size is not fixed in the design or the schema: it is whatever the configured model
+  returns. Each chunk records its model and size.
+- Vectors from different models cannot be compared. Changing model means re-indexing everything.
+  The relevance gate (section 12) depends on the model too, so its threshold is configurable.
 
 ### maintenance
 
@@ -356,7 +371,7 @@ Identity always comes from a secret the database can check.
 |---|---|---|
 | api, for a browser | session token | user |
 | gateway, endpoint management | session token | user |
-| gateway, chat | session token + endpoint id | user; RLS hides endpoints they don't own |
+| gateway, chat | session token | user and their chosen endpoint: their own or the shared one |
 | worker | lease token | user and notebook |
 | gateway, job | lease token only | user and the one endpoint pinned to the job |
 
@@ -378,7 +393,21 @@ bypass RLS.
 The gateway has two listeners. The proxy routes only to endpoint management. Model calls use an
 internal listener, and the proxy strips any client-supplied internal credential headers.
 
-## 8. User-provided endpoints
+## 8. Chat models
+
+There is a shared default model, provided by the operator, and users may add their own. The rest of this
+section covers users' own models; the same setup and URL rules apply to the shared one.
+
+### The shared model
+
+- An admin gives its endpoint on the admin dashboard. The gateway holds its key like any other, and
+  no user can read it.
+- Each user picks the shared model or one of their own in Settings. New accounts use the shared one.
+  Deleting a chosen model does not switch the user to another; they pick again.
+- Each user has a 5-hour and a daily token limit on it. They are set far above normal use, so they
+  only stop abuse: the UI shows no count, only a message if one is reached. Users' own models are not
+  counted.
+- Whoever sets it receives the questions and passages of everyone using it.
 
 ### Setup
 
@@ -431,7 +460,7 @@ bytes live in the file store; the database holds everything else and says which 
 account
   +-- session
   +-- private_endpoint_grant          private addresses this user may use
-  +-- endpoint                        a chat model
+  +-- endpoint                        a chat model; the shared one belongs to no account
   +-- notebook
         +-- source                    one uploaded file
                 |     +-- segment             text of one page
@@ -439,7 +468,7 @@ account
         |     +-- job                 processing of this file
         +-- conversation
               +-- message             a question or an answer
-                    +-- citation      a file and a location
+                    +-- citation      a file and a location, used by one or more claims
 ```
 
 `user_lock` has one row per account and serialises per-user limits.
@@ -461,7 +490,7 @@ not yet include notes or links.
 
 | Table | Holds |
 |---|---|
-| `account` | Entra object id, storage quota, blocked since, deleted since (both set by the admin dashboard) |
+| `account` | Entra object id, storage quota, blocked since, deleted since (both set by the admin dashboard), chosen model |
 | `session` | token hash, account, expiry |
 | `private_endpoint_grant` | account, host, port |
 | `endpoint` | name, base URL, model, context size, capabilities, encrypted key, revision |
@@ -482,8 +511,7 @@ A file never changes after upload. A file's status goes `uploading` -> `queued` 
 `segment` is what was read from each page; `chunk` is how that text is cut for search. They are
 separate so that text which is expensive to read (a scan) is not read again to re-cut it.
 
-A **location** is a page number. Office files, later, use a slide number, or a heading and
-paragraph.
+A **location** is a page number in the first pass. Other file types are listed under Features.
 
 ### Conversations and answers
 
@@ -491,11 +519,12 @@ paragraph.
 |---|---|
 | `conversation` | notebook, title |
 | `message` | number, role, outcome, body |
-| `citation` | answer, claim id, order, file, file title, location |
+| `citation` | answer, number, file, file title, location |
 
 - A notebook has any number of conversations.
 - A question is message `2n` and its answer `2n+1`.
 - An answer's claims, their steps and its notes (incomplete, files not ready) are JSON in `body`.
+- An answer lists each citation once; its claims refer to them by number, so claims can share one.
 - A citation says where a claim came from. It holds no text from the file. It links to the file
   while that exists, and keeps the title and location afterwards.
 - Saving a citation checks that the file is ready, is in the conversation's notebook and has that location. The
@@ -541,7 +570,8 @@ Claim text in a past answer may repeat facts from a deleted file. That is accept
 
 ## 10. Job queue
 
-A job is a row in `job`; a queue message only says that one is waiting. A lost or repeated message
+Jobs are internal: the browser sees only a file's status, progress and error, and stops processing by
+deleting the file. A job is a row in `job`; a queue message only says that one is waiting. A lost or repeated message
 is harmless: the worker claims from the database, and maintenance sends messages again. State
 changes go through database functions, each callable only by the role shown.
 
@@ -549,7 +579,6 @@ changes go through database functions, each callable only by the role shown.
 |---|---|---|
 | `start_upload`, `finish_upload` | api | Open an upload; finish it: hash, duplicate rule, quota, record the job |
 | `delete_source`, `delete_notebook` | api | Lock jobs before what they reach, then delete |
-| `cancel_job(id)` | api | The user's unfinished job; its source fails with "Cancelled." |
 | `next_exchange(conversation)` | api | Reserves the next question and answer numbers |
 | `claim_job()` | worker | A new random lease token for one eligible job, or nothing |
 | `renew_lease()` | worker | Extends by 2 minutes; called every 30 seconds |
@@ -593,16 +622,17 @@ parse ----------------- worker -> parser
                                                 save and mark ready
 ```
 
-- **Parser:** converts a file into text with locations; it is not an LLM. Start with pypdfium2,
-  python-docx and python-pptx. Each file gets a child process with time and memory limits, so a bad
+- **Parser:** converts a file into text with locations; it is not an LLM. Start with pypdfium2.
+  Each file gets a child process with time and memory limits, so a bad
   file cannot take down the service.
-- **Locations:** PDFs cite pages and PPTX cites slides. DOCX has no stable pages, so it cites
-  heading and paragraph.
+- **Word and PowerPoint (MVP):** a converter such as LibreOffice turns them into PDF, so they are
+  read, shown and cited like any PDF. It is sandboxed like the parser. The original is kept for
+  download. To check: that hidden slides don't shift slide numbers.
 - **Vision triggers:** under 50 characters, over 5% unreadable characters, or an image covering
   over half the page. These are starting values. Transcriptions are labelled in the UI.
 - **Chunks:** target 350 tokens, maximum 500, no overlap. Never cross a slide, and never split a
   table row or equation. Neighbors are fetched at answer time.
-- **Local embedder:** nomic-embed-text-v1.5, 146 MB as Q8 GGUF, 768 dimensions, on llama.cpp. Baked into
+- **Local embedder:** nomic-embed-text-v1.5, 146 MB as Q8 GGUF, on llama.cpp. Baked into
   the image because the container has no internet. Use its `search_document:` and `search_query:`
   prefixes. Changing the embedding model requires re-indexing; changing the chat model does not.
 - **Until vision exists:** a flagged page keeps and indexes whatever text it has. A file with no text at all fails.
@@ -651,7 +681,8 @@ save, then show: answered | partial | not in your material
   Keyword terms are OR-joined, because requiring every word of a question loses good matches.
   Combine with reciprocal rank fusion, `sum(1 / (60 + rank))`.
 - **Gate:** refuse only when best cosine similarity is low *and* there is no keyword match. It is
-  deliberately loose. Fused rank is not a relevance score. Steps 6-8 are the strict checks.
+  deliberately loose, and the similarity threshold is a setting, because it differs between
+  embedding models. Fused rank is not a relevance score. Steps 6-8 are the strict checks.
 - **Draft schema:**
 
   ```json
@@ -705,13 +736,12 @@ code enqueues the job. The model has no tools.
 |---|---|---|
 | `GET /api/auth/{login,callback,me}`, `POST /api/auth/logout` | auth | First pass |
 | `GET POST PATCH DELETE /api/admin/accounts[/{id}]` | admin | First pass |
-| `GET POST PATCH DELETE /api/endpoints[/{id}]`, `POST .../test` | gateway | First pass |
+| `GET POST PATCH DELETE /api/endpoints[/{id}]` | gateway | First pass |
 | `GET POST PATCH DELETE /api/notebooks[/{id}]` | api | First pass |
 | `GET POST /api/notebooks/{id}/sources` (upload returns 202) | api | First pass |
 | `GET PATCH DELETE /api/sources/{id}`, `GET .../original` | api | First pass |
 | `POST /api/notebooks/{id}/conversations` | api | First pass |
 | `POST /api/conversations/{id}/messages` (SSE progress, then result) | api | First pass |
-| `GET /api/jobs/{id}`, `GET .../events`, `POST .../cancel` | api | First pass |
 | `POST /api/notebooks/{id}/study-items` (returns 202) | api | MVP |
 | `POST /api/study-items/{id}/attempts` | api | MVP |
 | `GET /api/study-items/{id}/export.md` | api | MVP |
@@ -755,14 +785,28 @@ What this does not protect against:
 | Queue message lost | Maintenance sends it again |
 | File store down | Upload, download and file processing fail; chat still works |
 | API down | Running jobs continue |
-| Embedding API down | Chat uses keyword search and says so; ingestion waits |
+| Embedding API down | Questions fail with a retryable error; ingestion waits |
 | Parser crashes | That file is retried once, then fails |
 | API restarts during an answer | Nothing is published; the user retries |
 
 - Migrations run once before the services start.
 - On Azure, set a budget alert.
-- Logs contain ids, stages, timings and token counts, never content, tokens or keys.
 - Back up the database and the file store together. Store the gateway master key separately.
+
+### Logging
+
+- Every service writes one JSON line per event to standard output. Locally, read it with
+  `docker compose logs`. On Azure, Container Apps sends it to a Log Analytics workspace. No code
+  depends on Azure.
+- Every line has the time, level, service, event name and request id, and where relevant the account
+  id, file id, duration and error code.
+- The request id is created at the proxy and passed to every service, including in queue messages.
+- Events: each finished request, each call to a model or the embedding API, each job state change and
+  every error.
+- Never logged: document text, questions, answers, tokens or keys.
+- Logs are kept 30 days.
+- Admin actions are also recorded in an audit table in the database, kept until deleted.
+- Alerts, dashboards and tracing are not included yet.
 
 ## 17. Testing
 
@@ -801,7 +845,7 @@ If the retrieval target is missed, improve chunking and keyword ranking, then co
 | 4 | Queue, worker, text-PDF ingestion | Killing the worker mid-file resumes correctly |
 | 5 | Retrieval and evaluation runner | Recall target met |
 | 6 | Verified Q&A and basic UI | **First pass:** grounding targets met |
-| 7 | Vision, Office files, notes, links, study tools, export | **MVP** |
+| 7 | Vision, other file types, notes, links, study tools, export | **MVP** |
 | 7a | Azure deployment | The same images pass the same tests on Azure |
 | 8 | Spaced repetition, OIDC, packaged releases, multilingual, possibly subscriptions | Later |
 
@@ -810,7 +854,7 @@ Audio is out of scope.
 ## 19. Possible later: paid subscriptions
 
 Not in the MVP and not yet designed. The idea is a Stripe-billed subscription that includes model
-access through an API, for users who don't bring their own model.
+access through an API.
 
 It would be a separate service run by the yournotes operator, because provider and Stripe secrets
 cannot ship in a self-hosted install. To an installation it would be one more OpenAI-compatible
@@ -827,7 +871,8 @@ For the first pass:
 - **Container registry.** Which one.
 - **First request after idle.** Apps that scale to zero start slowly. Keeping
   some running uses credit. To be measured.
-- **Models.** How they are added, chosen and remembered. Not to be assumed; to be discussed.
+- **Chat models.** Decided: a shared default plus users' own. To decide: who configures the shared
+  one. To decide: the values of its limits, and what happens when a model is too weak or unavailable.
 
 To verify on Azure:
 

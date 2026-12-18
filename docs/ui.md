@@ -8,13 +8,17 @@ than to a landing page. When in doubt, remove it.
 1. **Sign in.** A button that goes to the sign-in provider. Product name in plain text, no tagline.
 2. **Notebooks.** A list of names and dates, and one way to make another.
 3. **Notebook.** Files on the left, conversation on the right. On a phone, two plain tabs.
-4. **Settings.** Your models (endpoints), sign out. Passwords are handled by the sign-in provider.
+4. **Settings.** Which model you use, your own models, sign out. Passwords are handled by the sign-in provider.
 
-There is no landing page, dashboard, onboarding tour or welcome hero. With no model configured, the
-question box is replaced by one sentence and a link to Settings.
+There is no landing page, dashboard, onboarding tour or welcome hero. New users are on the shared
+model, so the question box works from the first sign-in. With no usable model, it is replaced by one
+sentence and a link to Settings.
 
 ## Settings: models
 
+- One choice: the shared model or one of your own. Under the shared one, say that questions and
+  passages from your files are sent to it.
+- The shared model's limits are not shown. Only if one is reached, say when it can be used again.
 - Adding a model says, once, above the save button: "Questions and passages from your files are sent
   to this model." Saving is the consent; there is no checkbox.
 - A model on your own computer is not `localhost` from inside yournotes. When a URL points at
@@ -58,7 +62,6 @@ question box is replaced by one sentence and a link to Settings.
 - A derived claim carries the words "Worked out from your material" and its steps in a `details`.
 - `not_in_material`: "Your material doesn't cover this." in normal text. It is not an error.
 - `partial`: one line before the claims: "Your material only covers part of this."
-- `keyword_only`: one secondary line: "Search was limited, so this may have missed something."
 - `incomplete`: one line, separate from `partial`: "Some of the answer couldn't be verified and was
   left out." Both lines can appear.
 - `skipped_sources`: one secondary line naming them: "Not ready yet, so not used: Lecture 5." A

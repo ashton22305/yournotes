@@ -88,7 +88,8 @@ Disabling or deleting your own account is a `conflict`.
 | `POST /api/endpoints` | name, base URL, model, context size, key | 201, after a test call |
 | `PATCH /api/endpoints/{id}` | the same, with `revision` | 200; a changed URL needs the key again |
 | `DELETE /api/endpoints/{id}` | | 204 |
-| `POST /api/endpoints/{id}/test` | | the model with fresh capabilities |
+| `PUT /api/endpoints/choice` | a model id, or `shared` | 204 |
+| `PUT /api/endpoints/shared` | name, base URL, model, context size, key | admins only; 200, after a test call |
 
 ### api: notebooks and files
 
@@ -100,9 +101,8 @@ Disabling or deleting your own account is a `conflict`.
 | `POST /api/notebooks/{id}/sources?filename=` | the PDF as the raw body | 202 file |
 | `GET`, `PATCH`, `DELETE /api/sources/{id}` | title, label | file, or 204 |
 | `GET /api/sources/{id}/original` | | the PDF, shown inline |
-| `GET /api/jobs/{id}` | | job |
-| `GET /api/jobs/{id}/events` | | stream of job states |
-| `POST /api/jobs/{id}/cancel` | | 204 |
+
+While any file is processing, the browser fetches the file list again every few seconds.
 
 A citation links to `/api/sources/{id}/original#page=<n>`.
 
@@ -113,46 +113,72 @@ A citation links to `/api/sources/{id}/original#page=<n>`.
 | `GET`, `POST /api/notebooks/{id}/conversations` | | list, or 201 |
 | `GET`, `PATCH`, `DELETE /api/conversations/{id}` | title | conversation, or 204 |
 | `GET /api/conversations/{id}/messages` | | messages |
-| `POST /api/conversations/{id}/messages` | question, endpoint id | stream |
+| `POST /api/conversations/{id}/messages` | question | stream |
 
 The stream is zero or more `progress` events, then one `result` or `error`. If it breaks, the
 browser reloads the messages: an answer is saved whole or not at all.
 
 ## Shapes
 
-| Shape | Fields |
-|---|---|
-| account | id, email |
-| notebook | id, name, created |
-| file | id, notebook, title, label, type, size, status, error, job, pages, created |
-| job | id, kind, state, progress (parsed, chunks total, chunks embedded), error |
-| model | id, name, base URL, model, context size, has key, capabilities, revision |
-| conversation | id, notebook, title, created |
-| message | id, role, question text, outcome, refusal, claims, incomplete, files not ready, keyword only, created |
-| claim | id, text, kind (`stated` or `derived`), steps, citations |
-| citation | file id (empty once deleted), file title, location |
-| location | `{page}`, `{slide}` or `{heading, paragraph}` |
+What the browser receives, and what each thing belongs to.
+
+```mermaid
+classDiagram
+    direction LR
+    Account "1" *-- "*" Model
+    Account "1" *-- "*" Notebook
+    Notebook "1" *-- "*" File
+    Notebook "1" *-- "*" Conversation
+    Conversation "1" *-- "*" Message
+    Message "1" *-- "*" Claim : answers only
+    Message "1" *-- "*" Citation : answers only
+    Claim "*" --> "1..*" Citation : uses
+    Citation "*" ..> "0..1" File : points to
+```
+
+A filled diamond means "belongs to": deleting the owner deletes it. A citation outlives its file.
+
+| Shape | Belongs to | Fields |
+|---|---|---|
+| account | | id, email |
+| model | account | id, name, base URL, model, context size, has key, capabilities, revision |
+| notebook | account | id, name, created |
+| file | notebook | id, title, label, type, size, status, progress (parsed, chunks total, chunks embedded), error, pages, created |
+| conversation | notebook | id, title, created |
+| message | conversation | id, role, question text, outcome, refusal, claims, citations, incomplete, files not ready, created |
+| claim | message | id, text, kind (`stated` or `derived`), steps, numbers of the citations it uses |
+| citation | message | number, file id (empty once the file is deleted), file title, location |
+
+A location is part of a citation, in one of three forms: `{page}`, `{slide}` or
+`{heading, paragraph}`. A message's citations are listed once, and several claims may use the same
+one.
 
 ## Internal calls
 
 | Call | Caller | Contract |
 |---|---|---|
-| gateway chat | api, worker | messages, max tokens, temperature, optional JSON schema; returns content and whether it was cut off. The api sends the session and model; the worker sends its lease |
+| gateway chat | api, worker | messages, max tokens, temperature, optional JSON schema; returns content and whether it was cut off. The api sends the session; the worker sends its lease |
 | parser | worker | file bytes; returns text per page with how much was unreadable or image |
-| embedding API | api, worker | OpenAI-compatible; 768 dimensions |
+| embedding API | api, worker | OpenAI-compatible; returns vectors of whatever size the model uses |
 | queue message | api, maintenance to worker | the job id only |
 
 No internal route is reachable through the proxy.
 
 ## Limits and timeouts
 
-| Limit | Value |
+All of these are set in one configuration file that every service reads at startup, so changing one
+needs a restart, not a code change. Limits the database enforces are copied into it from the same
+file when the installation starts. A user's storage limit can also be changed on the admin
+dashboard; the file gives the default. The values below are the defaults.
+
+| Limit | Default |
 |---|---|
 | File | 100 MB, 1,000 pages, 20 MB of text |
 | Storage per user | 2 GB |
 | Uploads at once per user | 2 |
 | Jobs at once per user | 2 |
 | Question | 2,000 characters |
+| Shared model, per user, per 5 hours and per day | tokens; values not set, far above normal use |
 | Smallest model context | 4,096 tokens |
 | Session | 30 days |
 | Whole answer | 210 s |
@@ -176,5 +202,8 @@ No internal route is reachable through the proxy.
 
 ## Logs
 
-Ids, stages, timings and token counts only. Never document text, questions, answers, tokens or
-keys.
+One JSON line per event: `time`, `level`, `service`, `event`, `request_id`, and where relevant
+`account_id`, `file_id`, `duration_ms`, `error_code`. Never document text, questions, answers,
+tokens or keys. The request id travels between services and in queue messages.
+
+Audit records: time, admin, action, account acted on.
