@@ -2,7 +2,7 @@
 
 What the services promise each other and the browser. [`DESIGN.md`](DESIGN.md) says why. Nothing
 here is built. The scope is the first pass. Values are starting points. The admin dashboard is part
-of it and not yet specified here. Notes and links are in the MVP, but not this first pass.
+of it. Notes and links are in the MVP, but not this first pass.
 
 ## Who may call what
 
@@ -10,6 +10,7 @@ of it and not yet specified here. Notes and links are in the MVP, but not this f
 |---|---|
 | browser | auth, api, gateway management (all through the proxy); Entra External ID |
 | auth | database, Entra External ID |
+| admin | database, Entra External ID |
 | api | database, file store, queue, embedding API, gateway |
 | worker | database, file store, queue, embedding API, parser, gateway (for scans, later) |
 | gateway | database, chat models |
@@ -65,6 +66,19 @@ its callback needs the session cookie.
 | `GET /api/auth/callback` | checks Entra's reply, sets the cookie, redirects to the app |
 | `GET /api/auth/me` | the signed-in account |
 | `POST /api/auth/logout` | 204, clears the cookie |
+
+### admin
+
+Every route needs the admin role and a sign-in from the last hour, else 403.
+
+| Route | Request | Result |
+|---|---|---|
+| `GET /api/admin/accounts` | | id, email, status, storage used, storage limit |
+| `POST /api/admin/accounts` | email | 201, with the temporary password, this once |
+| `PATCH /api/admin/accounts/{id}` | enabled, storage limit | the account |
+| `DELETE /api/admin/accounts/{id}` | | 204; data removed 30 days later |
+
+Disabling or deleting your own account is a `conflict`.
 
 ### gateway: model settings
 
@@ -153,8 +167,8 @@ No internal route is reachable through the proxy.
 | Setting | Used by |
 |---|---|
 | Public origin | every browser-facing service |
-| Database address and each service's password | auth, api, worker, gateway, maintenance |
-| Entra tenant, client id and secret | auth |
+| Database address and each service's password | auth, admin, api, worker, gateway, maintenance |
+| Entra tenant, client id and secret | auth, admin (with separate permissions) |
 | File store and queue addresses | api, worker, maintenance |
 | Embedding URL, model and key | api, worker |
 | Gateway and parser addresses | api, worker |

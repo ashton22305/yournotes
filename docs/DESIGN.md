@@ -18,7 +18,9 @@ A student can:
 7. Keep many conversations in a notebook.
 8. Delete conversations, files and notebooks.
 
-An admin can manage accounts from an admin dashboard (still to be designed).
+An admin can manage accounts from an admin dashboard: add, disable and delete people, and set
+storage limits. Who is an admin is set in Azure only, never from the dashboard. Usage figures and
+system settings may be added later.
 
 Included in the MVP, but not this first pass:
 
@@ -82,10 +84,10 @@ Later: scans and handwriting, Office files, quizzes, flashcards, study guides an
           |                           +---------+                            |
           |       +------------+------|  proxy  |------+-------------+       |
           |       |            |      +---------+      |             |       |
-          |       v            v                       v             v       |
-          |  +---------+  +---------+             +---------+   +---------+  |
-ENTRA <------|   auth  |  |   web   |             |   api   |-->| gateway |-----> CHAT
-EXTERNAL  |  +---------+  +---------+             +---------+   +---------+  |    MODEL
+          |       v            v           v           v             v       |
+          |  +---------+  +---------+ +---------+ +---------+   +---------+  |
+ENTRA <------|   auth  |  |   web   | |  admin  | |   api   |-->| gateway |-----> CHAT
+EXTERNAL  |  +---------+  +---------+ +---------+ +---------+   +---------+  |    MODEL
 ID        |                                          |   |            ^      |  (outside)
           |                          job waiting     |   |            |      |
           |                         +----------------+   |            | chat |
@@ -109,7 +111,7 @@ ID        |                                          |   |            ^      |  
           |                    |  parser |                                   |
           |                    +---------+                                   |
           |                                                                  |
-          |  postgres     used by auth, api, gateway, worker, maintenance    |
+          |  postgres     used by auth, admin, api, gateway, worker, maintenance|
           |  file store   used by api, worker, maintenance                   |
           |                                                                  |
           |  maintenance  scheduled job: cleans up, re-sends queue messages  |
@@ -118,14 +120,14 @@ ID        |                                          |   |            ^      |  
 
 ```
 
-The proxy sends model settings to the gateway. The api and worker send it chat calls.
+Both auth and admin talk to Entra External ID. The proxy sends model settings to the gateway. The api and worker send it chat calls.
 
 ### Where each part runs
 
 | Part | Local (Compose) | Azure |
 |---|---|---|
 | proxy | container | Container App, the only public one |
-| web, auth, api | containers | Container Apps, internal |
+| web, auth, admin, api | containers | Container Apps, internal |
 | gateway | container | Container App, internal, at most one copy |
 | parser | container | Container App, internal |
 | sign-in | Entra External ID | Entra External ID |
@@ -163,6 +165,7 @@ queue, says what state a job is in.
 | proxy | The only way in: TLS, routing, body limits | none |
 | web | Static pages | none |
 | auth | Who you are | `auth` |
+| admin | The admin dashboard: accounts and storage limits | `admin` |
 | api | Your notebooks, files and questions | `api` |
 | worker | Turns uploaded files into searchable text | `worker` |
 | gateway | Your models, and every call to them | `gateway` |
@@ -190,6 +193,21 @@ The route shapes are in [`contracts.md`](contracts.md).
 - **Reads and writes:** local account records, sessions.
 - **Calls:** the database and Entra External ID.
 - **Never sees:** passwords, notebooks, files, answers or model keys.
+
+### admin
+
+- **Does:** lists accounts; adds, disables, re-enables and deletes them; sets storage limits.
+- **Who may use it:** only someone with the admin role in Entra. The role is granted in Azure, never
+  from the dashboard. It is read at sign-in, and admin actions need a sign-in from the last hour, so
+  removing the role takes effect within that time.
+- **Sees:** email, status, storage used and storage limit. Never notebooks, files, notes or
+  conversations. Storage used comes from a database function that returns totals only.
+- **Adding a person:** creates the account in Entra with a temporary password, shown to the admin
+  once and never stored or logged. It must be changed at first sign-in.
+- **Disable or delete:** changes Entra, then ends the account's sessions and job leases here. An
+  admin cannot do either to their own account.
+- **Calls:** the database and Entra External ID. It is the only service allowed to manage accounts
+  in Entra.
 
 ### api
 
@@ -262,8 +280,7 @@ Runs on a timer, because nothing else is running all the time:
 
 - Holds all records, and enforces who may touch what (section 9). Services do not rely on each
   other for that.
-- Admin tasks (migrations, disabling and deleting accounts, private model
-  addresses, quotas) are run by hand: locally as a command, on Azure as a one-off job.
+- Migrations and private model addresses are handled by hand: locally as a command, on Azure as a one-off job.
 
 Notebooks, quizzes and citations are parts of the api, not services: they share transactions.
 
@@ -273,19 +290,19 @@ would defeat that step, but not the quote checks, which run in code.
 ## 5. Boundaries and networks
 
 The rule in both places: only the proxy is reachable from outside, only the gateway needs to reach
-chat models, and the parser needs to reach nothing. Besides the gateway, only auth (sign-in) and
-the api and worker (embeddings) call out.
+chat models, and the parser needs to reach nothing. Besides the gateway, only auth and admin
+(Entra) and the api and worker (embeddings) call out.
 
 ### Local
 
 | Network | Members | Type |
 |---|---|---|
 | edge | proxy | normal; publishes the HTTPS port |
-| front | proxy, web, auth, api, gateway | isolated |
-| data | postgres, Azurite, auth, api, worker, gateway, maintenance | isolated |
+| front | proxy, web, auth, admin, api, gateway | isolated |
+| data | postgres, Azurite, auth, admin, api, worker, gateway, maintenance | isolated |
 | parse | worker, parser | isolated |
 | embed | api, worker, local embedder if used | isolated |
-| signin | auth | normal; the route to Entra External ID |
+| signin | auth, admin | normal; the route to Entra External ID |
 | egress | gateway, api, worker | normal; chat models (gateway) and a hosted embedding API |
 
 "Isolated" needs `internal: true` and `gateway_mode_ipv4: isolated`, with IPv6 off. With a local
@@ -317,7 +334,9 @@ own that person's data.
   that comes back (signature, issuer, audience, nonce) and sets our cookie. The first sign-in
   creates the local record.
 - **Account key:** Entra's object id, not the email.
-- **Passwords:** entered, stored and reset in Entra. We never see them.
+- **Passwords:** entered and stored in Entra. A forgotten password is reset by the user with Entra's
+  self-service reset, which emails a one-time code (turn on the Email OTP method). The dashboard
+  has no password reset. Apart from the temporary one it sets for a new account, we never see them.
 - **Session:** 256-bit random token, hashed at rest, in a
   `__Host-session; Secure; HttpOnly; SameSite=Lax; Path=/` cookie. Logout deletes it.
 - **Disabling and deleting** are done from the admin dashboard, which changes Entra and takes effect
@@ -685,6 +704,7 @@ code enqueues the job. The model has no tools.
 | Route | Service | Phase |
 |---|---|---|
 | `GET /api/auth/{login,callback,me}`, `POST /api/auth/logout` | auth | First pass |
+| `GET POST PATCH DELETE /api/admin/accounts[/{id}]` | admin | First pass |
 | `GET POST PATCH DELETE /api/endpoints[/{id}]`, `POST .../test` | gateway | First pass |
 | `GET POST PATCH DELETE /api/notebooks[/{id}]` | api | First pass |
 | `GET POST /api/notebooks/{id}/sources` (upload returns 202) | api | First pass |
@@ -808,15 +828,14 @@ For the first pass:
 - **First request after idle.** Apps that scale to zero start slowly. Keeping
   some running uses credit. To be measured.
 - **Models.** How they are added, chosen and remembered. Not to be assumed; to be discussed.
-- **Admin dashboard.** Part of the first pass. It needs its own design: who is an admin, which service does the work, and what it
-  may see.
 
 To verify on Azure:
 
 - pgvector on the free database size (B1MS), and enough connections for all services.
 - Blocking outbound traffic from the parser.
-- In a test tenant: how a new user sets a password, and whether disabling and deleting work on
-  customer accounts. Google sign-in for admin-created accounts is unconfirmed; start with email.
+- In a test tenant: that a temporary password must be changed at first sign-in, that disabling
+  and deleting work on customer accounts, and that self-service password reset works for
+  admin-created accounts while sign-up is off. Google sign-in for admin-created accounts is unconfirmed; start with email.
 - The gateway's two listeners, and passing the client's address through Azure's ingress.
 
 For the MVP:
