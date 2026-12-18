@@ -1,7 +1,8 @@
 import svelte from '@astrojs/svelte';
 import { defineConfig } from 'astro/config';
 
-// Static files only. Strict CSP: scripts and styles are always separate files.
+// Static files only, under a strict CSP: no `client:*` islands (they emit inline scripts). Pages mount
+// Svelte components from a processed <script>. `npm run build` fails on anything inline.
 export default defineConfig({
   integrations: [svelte()],
   output: 'static',

@@ -3,9 +3,13 @@
     {
       "role": "system",
       "content": "Reply with JSON."
+    },
+    {
+      "role": "user",
+      "content": "{\"question\":\"q\"}"
     }
   ],
-  "max_tokens": 600,
+  "max_tokens": 400,
   "temperature": 0.0,
   "format": {
     "name": "verdicts",

@@ -5,7 +5,11 @@ use yn_contracts::grounding::check_quote;
 
 #[test]
 fn honest_corpus_is_accepted() {
-    let text = concat!(include_str!("../../../docs/DESIGN.md"), "\n\n", include_str!("../../../docs/contracts.md"));
+    let text = concat!(
+        include_str!("../../../docs/DESIGN.md"),
+        "\n\n",
+        include_str!("../../../docs/contracts.md")
+    );
     let (mut tried, mut refused) = (0usize, vec![]);
     for para in text.split("\n\n").filter(|p| p.len() > 20) {
         let words: Vec<(usize, usize)> = para
@@ -31,5 +35,10 @@ fn honest_corpus_is_accepted() {
     }
     assert!(tried > 20_000, "the corpus shrank to {tried}");
     // DESIGN 17 allows 10% wrongly refused overall; the code check alone must stay far below that.
-    assert!(refused.len() * 200 < tried, "{} of {tried} refused, e.g. {:?}", refused.len(), &refused[..refused.len().min(10)]);
+    assert!(
+        refused.len() * 200 < tried,
+        "{} of {tried} refused, e.g. {:?}",
+        refused.len(),
+        &refused[..refused.len().min(10)]
+    );
 }

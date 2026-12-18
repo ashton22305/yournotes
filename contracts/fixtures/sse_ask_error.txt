@@ -1,0 +1,6 @@
+event: progress
+data: {"stage":"checking","count":4}
+
+event: error
+data: {"code":"unverified","message":"Couldn't produce an answer I could verify.","retryable":true}
+

@@ -3,6 +3,9 @@
   "role": "assistant",
   "text": null,
   "outcome": "not_in_material",
+  "refusal": "below_gate",
+  "incomplete": false,
+  "skipped_sources": [],
   "claims": [],
   "keyword_only": false,
   "created_at": "2026-12-18T12:00:00Z"

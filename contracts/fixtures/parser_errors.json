@@ -1,0 +1,44 @@
+[
+  {
+    "status": 422,
+    "body": {
+      "code": "invalid",
+      "message": "This file isn't a readable PDF.",
+      "retryable": false
+    }
+  },
+  {
+    "status": 422,
+    "body": {
+      "code": "invalid",
+      "message": "This file has more than 1000 pages.",
+      "retryable": false
+    }
+  },
+  {
+    "status": 413,
+    "body": {
+      "code": "too_large",
+      "message": "That's larger than yournotes accepts.",
+      "retryable": false
+    }
+  },
+  {
+    "status": 502,
+    "body": {
+      "code": "upstream",
+      "message": "The file couldn't be processed.",
+      "retryable": false,
+      "dependency": "parser"
+    }
+  },
+  {
+    "status": 503,
+    "body": {
+      "code": "unavailable",
+      "message": "Part of yournotes isn't responding. Try again shortly.",
+      "retryable": true,
+      "dependency": "parser"
+    }
+  }
+]

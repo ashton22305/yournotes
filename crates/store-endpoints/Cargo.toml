@@ -14,8 +14,6 @@ yn-contracts.workspace = true
 yn-pg.workspace = true
 
 [dev-dependencies]
-yn-contracts = { workspace = true, features = ["mocks"] }
-mockall.workspace = true
 yn-pg = { workspace = true, features = ["testing"] }
 tokio.workspace = true
 

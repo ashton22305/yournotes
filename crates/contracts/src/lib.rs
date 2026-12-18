@@ -4,6 +4,8 @@
 //! implementations together. With the `mocks` feature every port `X` has a `MockX`.
 //!
 //! * [`ids`]: identifiers, so one kind of id cannot be passed as another
+//! * [`canon`]: canonical forms (logins, URLs, hosts, names, tokens) with one owner each
+//! * [`limits`]: numbers several components must agree on, including budgets and timeouts
 //! * [`secret`]: credentials, which redact themselves
 //! * [`error`]: the one error type that crosses ports
 //! * [`model`]: domain values and public JSON shapes
@@ -11,6 +13,7 @@
 //! * [`grounding`]: the only way to make a `VerifiedAnswer`
 //! * [`ports`]: the traits each component implements or consumes
 
+pub mod canon;
 pub mod error;
 pub mod grounding;
 pub mod ids;

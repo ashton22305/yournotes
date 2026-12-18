@@ -1574,6 +1574,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -2763,7 +2764,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
- "mockall",
  "rand",
  "sha2",
  "sqlx",
@@ -2859,9 +2859,6 @@ dependencies = [
 name = "yn-chunking"
 version = "0.1.0"
 dependencies = [
- "async-trait",
- "mockall",
- "tokio",
  "yn-contracts",
 ]
 
@@ -2889,13 +2886,16 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures",
+ "getrandom 0.4.4",
  "mockall",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "time",
  "tokio",
  "unicode-normalization",
+ "url",
  "uuid",
 ]
 
@@ -2912,7 +2912,11 @@ dependencies = [
  "tokio",
  "url",
  "wiremock",
+ "yn-clients",
  "yn-contracts",
+ "yn-pg",
+ "yn-retrieval",
+ "yn-store-search",
 ]
 
 [[package]]
@@ -2953,8 +2957,10 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "serde",
+ "serde_json",
  "tokio",
  "tower",
+ "tracing",
  "yn-contracts",
 ]
 
@@ -3070,7 +3076,6 @@ name = "yn-store-auth"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "mockall",
  "serde_json",
  "sha2",
  "sqlx",
@@ -3086,7 +3091,6 @@ name = "yn-store-chat"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "mockall",
  "serde_json",
  "sqlx",
  "time",
@@ -3103,7 +3107,6 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures",
- "mockall",
  "serde_json",
  "sha2",
  "sqlx",
@@ -3120,7 +3123,6 @@ name = "yn-store-endpoints"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "mockall",
  "serde_json",
  "sqlx",
  "time",
@@ -3136,7 +3138,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
- "mockall",
  "serde_json",
  "sqlx",
  "time",
@@ -3151,7 +3152,6 @@ name = "yn-store-search"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "mockall",
  "serde_json",
  "sqlx",
  "time",
@@ -3165,12 +3165,9 @@ dependencies = [
 name = "yn-vault"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "base64 0.23.1",
  "chacha20poly1305",
- "mockall",
  "rand",
- "tokio",
  "uuid",
  "yn-contracts",
 ]

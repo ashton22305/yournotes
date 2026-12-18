@@ -1,0 +1,63 @@
+{
+  "login": [
+    {
+      "login": "ada",
+      "password": "pw",
+      "remember": true
+    },
+    {
+      "login": "ada"
+    },
+    {
+      "login": "ada",
+      "password": 31337
+    }
+  ],
+  "new_conversation": [
+    {},
+    {
+      "sourceIds": [
+        "00000000-0000-4000-8000-000000000003"
+      ]
+    },
+    {
+      "source_id": [
+        "00000000-0000-4000-8000-000000000003"
+      ]
+    }
+  ],
+  "ask": [
+    {
+      "question": "q"
+    },
+    {
+      "question": "q",
+      "endpoint_id": "not-a-uuid"
+    },
+    {
+      "question": "q",
+      "endpoint_id": "00000000-0000-4000-8000-000000000009",
+      "model": "x"
+    }
+  ],
+  "source_patch": [
+    {
+      "lable": "L4"
+    }
+  ],
+  "endpoint_input": [
+    {
+      "name": "n",
+      "base_url": "u",
+      "model": "m",
+      "context_tokens": 4096,
+      "api_key": "sk"
+    },
+    {
+      "name": "n",
+      "base_url": "u",
+      "model": "m",
+      "context_tokens": -1
+    }
+  ]
+}

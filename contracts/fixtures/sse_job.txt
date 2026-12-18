@@ -1,0 +1,8 @@
+event: job
+data: {"id":"00000000-0000-4000-8000-000000000006","kind":"ingest","state":"running","progress":{"parsed":true,"chunks_total":120,"chunks_embedded":48},"error":null}
+
+: keep-alive
+
+event: job
+data: {"id":"00000000-0000-4000-8000-000000000006","kind":"ingest","state":"done","progress":{"parsed":true,"chunks_total":120,"chunks_embedded":120},"error":null}
+

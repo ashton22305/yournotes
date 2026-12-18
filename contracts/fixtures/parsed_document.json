@@ -1,11 +1,17 @@
 {
-  "producer": "pypdfium2",
+  "producer": "pypdfium2 4.30",
   "pages": [
     {
       "number": 1,
-      "text": "Mitosis\nCells divide in four phases.",
+      "text": "Mitosis\nThe photo￾\nsynthesis rate.",
       "unreadable_ratio": 0.0,
       "image_ratio": 0.25
+    },
+    {
+      "number": 2,
+      "text": "",
+      "unreadable_ratio": 0.0,
+      "image_ratio": 0.9
     }
   ]
 }

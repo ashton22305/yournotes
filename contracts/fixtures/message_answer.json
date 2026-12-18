@@ -3,8 +3,18 @@
   "role": "assistant",
   "text": null,
   "outcome": "partial",
-  "keyword_only": false,
-  "created_at": "2026-12-18T12:00:00Z",
+  "refusal": null,
+  "incomplete": true,
+  "skipped_sources": [
+    {
+      "source_id": "00000000-0000-4000-8000-000000000015",
+      "title": "Lecture 5.pdf"
+    },
+    {
+      "source_id": null,
+      "title": "Deleted notes.pdf"
+    }
+  ],
   "claims": [
     {
       "id": "a1",
@@ -14,32 +24,43 @@
       "citations": [
         {
           "source_id": "00000000-0000-4000-8000-000000000003",
-          "source_title": "Lecture 4",
+          "source_title": "Lecture 4.pdf",
           "locator": {
             "page": 12
           },
           "quote": "Cells divide in four phases."
+        },
+        {
+          "source_id": null,
+          "source_title": "Lecture 4.pdf",
+          "locator": {
+            "slide": 3
+          },
+          "quote": "Prophase comes first."
         }
       ]
     },
     {
       "id": "a2",
-      "text": "Two divisions involve eight phases.",
+      "text": "Two cells dividing once give four cells.",
       "kind": "derived",
       "steps": [
-        "Each division has 4 phases.",
-        "2 x 4 = 8"
+        "Each division turns one cell into two.",
+        "2 x 2 = 4"
       ],
       "citations": [
         {
           "source_id": "00000000-0000-4000-8000-000000000003",
-          "source_title": "Lecture 4",
+          "source_title": "Lecture 4.pdf",
           "locator": {
-            "page": 12
+            "heading": "Cell cycle",
+            "paragraph": 8
           },
-          "quote": "Cells divide in four phases."
+          "quote": "Each division turns one cell into two daughter cells."
         }
       ]
     }
-  ]
+  ],
+  "keyword_only": true,
+  "created_at": "2026-12-18T12:00:00Z"
 }

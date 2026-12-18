@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "astro build",
+    "build": "astro build && node scripts/check-csp.mjs",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "test": "vitest run --maxWorkers=1"
   },

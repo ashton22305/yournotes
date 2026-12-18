@@ -1,0 +1,69 @@
+{
+  "source_status": [
+    "queued",
+    "processing",
+    "ready",
+    "failed"
+  ],
+  "job_kind": [
+    "ingest"
+  ],
+  "job_state": [
+    "queued",
+    "running",
+    "done",
+    "failed",
+    "cancelled"
+  ],
+  "role": [
+    "user",
+    "assistant"
+  ],
+  "outcome": [
+    "answered",
+    "partial",
+    "not_in_material"
+  ],
+  "refusal": [
+    "below_gate",
+    "model_declined"
+  ],
+  "claim_kind": [
+    "stated",
+    "derived"
+  ],
+  "stage": [
+    "understanding",
+    "searching",
+    "reading",
+    "checking",
+    "repairing",
+    "saving"
+  ],
+  "chat_role": [
+    "system",
+    "user",
+    "assistant"
+  ],
+  "dependency": [
+    "database",
+    "chat_model",
+    "embedder",
+    "parser",
+    "gateway"
+  ],
+  "error_code": [
+    "unauthenticated",
+    "forbidden",
+    "not_found",
+    "conflict",
+    "invalid",
+    "too_large",
+    "rate_limited",
+    "lease_lost",
+    "unavailable",
+    "upstream",
+    "unverified",
+    "internal"
+  ]
+}

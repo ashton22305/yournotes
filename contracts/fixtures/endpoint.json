@@ -7,6 +7,9 @@
   "has_key": true,
   "capabilities": {
     "json_schema": true,
-    "vision": false
-  }
+    "vision": false,
+    "max_completion_tokens": false,
+    "no_temperature": false
+  },
+  "revision": 3
 }

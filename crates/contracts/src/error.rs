@@ -12,10 +12,11 @@ pub enum Dependency {
     Gateway,
 }
 
-/// The only error that crosses a port.
+/// The only error that crosses a port. Which variant each situation gets is in docs/contracts.md.
 ///
 /// A row owned by someone else is `NotFound`, exactly like one that does not exist.
 /// A failure is never turned into "not in your material".
+/// `Unauthenticated` (401) only ever means "no live session": a wrong password is `Invalid`.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// Missing, forged, expired or revoked credential.
@@ -32,6 +33,7 @@ pub enum Error {
     /// The message is shown to the user.
     #[error("{0}")]
     Invalid(String),
+    /// A file or request body over its limit.
     #[error("too large")]
     TooLarge,
     #[error("too many attempts")]
@@ -109,7 +111,8 @@ impl Error {
         let message = match self {
             Self::Unauthenticated => "Sign in to continue.".into(),
             Self::NotFound => "That doesn't exist.".into(),
-            Self::TooLarge => "That file is too large.".into(),
+            Self::TooLarge => "That's larger than yournotes accepts.".into(),
+            Self::LeaseLost => "The job was taken over by another worker.".into(),
             Self::RateLimited => "Too many attempts. Wait a minute and try again.".into(),
             Self::Internal(_) => "Something went wrong.".into(),
             Self::Unavailable(Dependency::ChatModel) => "Your model isn't responding.".into(),
@@ -124,7 +127,8 @@ impl Error {
         }
     }
 
-    /// Inverse of [`Error::body`], for HTTP clients of internal services.
+    /// Inverse of [`Error::body`], for HTTP clients of internal services. A body that does not
+    /// decode as a known error is `Internal`, and its text is never kept.
     pub fn from_body(body: ErrorBody) -> Self {
         let message = body.message;
         match (body.code.as_str(), body.dependency) {
@@ -137,9 +141,10 @@ impl Error {
             ("invalid", _) => Self::Invalid(message),
             ("rate_limited", _) => Self::RateLimited,
             ("unverified", _) => Self::Unverified,
-            ("unavailable", Some(d)) => Self::Unavailable(d),
+            ("unavailable", d) => Self::Unavailable(d.unwrap_or(Dependency::Gateway)),
             ("upstream", Some(dependency)) => Self::Upstream { dependency, message },
-            _ => Self::Internal(message),
+            ("internal", _) => Self::Internal("an internal service failed".into()),
+            _ => Self::Internal("unrecognised error from an internal service".into()),
         }
     }
 }
@@ -164,6 +169,7 @@ mod tests {
                 dependency: Dependency::ChatModel,
                 message: "key rejected".into(),
             },
+            Error::Unverified,
         ] {
             assert_eq!(Error::from_body(e.body()), e);
         }
@@ -172,5 +178,31 @@ mod tests {
     #[test]
     fn internal_detail_is_not_public() {
         assert!(!Error::Internal("column x".into()).body().message.contains("column"));
+        let echoed = ErrorBody {
+            code: "weird".into(),
+            message: "DOCUMENT TEXT sk-SECRET".into(),
+            retryable: false,
+            dependency: None,
+        };
+        assert!(!format!("{:?}", Error::from_body(echoed)).contains("SECRET"));
+        let bare = ErrorBody {
+            code: "unavailable".into(),
+            message: String::new(),
+            retryable: true,
+            dependency: None,
+        };
+        assert!(Error::from_body(bare).retryable());
+    }
+
+    #[test]
+    fn only_a_missing_session_is_401() {
+        for e in [
+            Error::Invalid("Wrong username or password.".into()),
+            Error::LeaseLost,
+            Error::Forbidden("x".into()),
+        ] {
+            assert_ne!(e.status(), 401);
+        }
+        assert_eq!(Error::Unauthenticated.status(), 401);
     }
 }
