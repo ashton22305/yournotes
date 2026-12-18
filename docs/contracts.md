@@ -153,7 +153,10 @@ Another user's id is a 404.
 Failed logins are limited per account and per client IP (`AUTH_FAILURES_PER_*`). The client IP
 comes only from `x-yn-client-ip`, which the proxy sets and overwrites.
 
-Links issued by `yn-admin` carry the token in the fragment, so it never reaches a server log:
+Every token (session, lease, invite, reset) is 64 hex characters from `canon::new_token` and is
+stored only as the SHA-256 of its UTF-8 text (`canon::token_hash`, in SQL
+`sha256(convert_to(token, 'UTF8'))`). Links issued by `yn-admin` carry the token in the fragment,
+so it never reaches a server log:
 `<origin>/invite#<token>` and `<origin>/reset#<token>`. The page posts it in the body.
 
 ### gateway, management listener
