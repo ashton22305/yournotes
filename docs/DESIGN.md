@@ -21,6 +21,8 @@ grounded answers, quizzes, flashcards and study guides, with citations to the or
 | Embeddings | Small model shipped inside Docker |
 | Language | English only for now |
 | Derived answers | Allowed, labelled, with every premise cited |
+| Storage | 2 GB per user by default, configurable by the admin |
+| Forgotten password | An admin command issues a one-time reset link |
 | Subscriptions | Possible later, not in the MVP (section 19) |
 | Reranker | None, unless evaluation shows retrieval needs one |
 | Control flow | Code decides the steps. The model fills in schema-constrained results |
@@ -32,7 +34,8 @@ grounded answers, quizzes, flashcards and study guides, with citations to the or
 2. Code enforces grounding. Prompts are never the only control.
 3. A user's endpoint is used only for that user. There is no fallback endpoint.
 4. No service accepts a user id as proof of identity.
-5. "Not in your material" is a normal result. A failure is never reported as one.
+5. "Not in your material" is a normal result. A failure is never reported as one. That includes an
+   answer whose claims all fail checking.
 6. Uploaded files and model output are untrusted.
 7. Material leaves the installation only for the owner's browser or configured endpoint.
 
@@ -217,7 +220,11 @@ services:
 - **Session:** 256-bit random token, hashed at rest, in a
   `__Host-session; Secure; HttpOnly; SameSite=Lax; Path=/` cookie. No JWTs. Expires after 30 days.
 - **Revocation:** logout deletes the session. A password change deletes all of them. Disabling an
-  account immediately invalidates its sessions and job leases.
+  account immediately invalidates its job leases and deletes its sessions, so re-enabling it
+  requires a new login.
+- **Forgotten password:** the `admin` CLI issues a reset link for one account. The token is random,
+  hashed at rest, single-use and carried in the URL fragment. Using it deletes all of that
+  account's sessions.
 - **CSRF:** every write, including gateway routes, requires a matching `Origin`. No CORS.
 - **HTTPS:** required for any non-localhost install, through a domain certificate or the proxy's
   internal CA.
@@ -630,7 +637,12 @@ parse ----------------- worker -> parser
 - **Embedder:** nomic-embed-text-v1.5, 146 MB as Q8 GGUF, 768 dimensions, on llama.cpp. Baked into
   the image because the container has no internet. Use its `search_document:` and `search_query:`
   prefixes. Changing the embedding model requires re-indexing; changing the chat model does not.
-- **Limits:** 100 MB and 1,000 pages per file, plus a decompressed-size limit and a per-user quota.
+- **Until vision exists:** a flagged page keeps and indexes whatever text it has, and the UI shows
+  that the page may be incomplete. A file with no text at all fails.
+- **Re-upload:** uploading a file again replaces a failed or cancelled copy of it. Any other
+  duplicate in the same notebook is rejected.
+- **Limits:** 100 MB and 1,000 pages per file, plus a decompressed-size limit and a per-user quota
+  (2 GB by default, configurable by the admin).
 - **Visibility:** search uses only `ready` sources.
 
 ## 12. Answering
@@ -652,6 +664,17 @@ question + selected sources
   v
 save, then show: answered | partial | not in your material
 ```
+
+- **Outcomes:** these mean different things and are never merged.
+
+  | Situation | The user sees | Saved |
+  |---|---|---|
+  | The material does not cover it | "Your material doesn't cover this." | yes |
+  | The material covers part of it | "Your material only covers part of this." | yes |
+  | Some claims failed checking | "Some of the answer couldn't be verified and was left out." | yes |
+  | Every claim failed checking | "Couldn't produce an answer I could verify." | no, retryable |
+  | Some selected files aren't ready | The answer from the ready files, naming those skipped | yes |
+  | No selected file is ready | An error saying so | no |
 
 - **Search:** exact pgvector cosine search within the notebook, so no approximate index yet.
   Keyword terms are OR-joined, because requiring every word of a question loses good matches.
