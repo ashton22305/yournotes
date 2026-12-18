@@ -863,8 +863,8 @@ For the first pass:
 - **First request after idle.** Apps that scale to zero start slowly. Keeping
   some running uses credit. To be measured.
 - **Chat models.** Decided: a shared default plus users' own. To decide: who configures the shared
-  one and where, what the 5-hour and daily limits count and their values, how a user picks, and what happens when a model is too
-  weak or unavailable.
+  one and where, what the 5-hour and daily limits count and their values, how a user picks, and
+  what happens when a model is too weak or unavailable.
 
 To verify on Azure:
 

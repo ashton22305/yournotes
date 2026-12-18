@@ -10,8 +10,8 @@ than to a landing page. When in doubt, remove it.
 3. **Notebook.** Files on the left, conversation on the right. On a phone, two plain tabs.
 4. **Settings.** Your models (endpoints), sign out. Passwords are handled by the sign-in provider.
 
-There is no landing page, dashboard, onboarding tour or welcome hero. With no model configured, the
-question box is replaced by one sentence and a link to Settings.
+There is no landing page, dashboard, onboarding tour or welcome hero. A user who has added no model
+uses the shared one, so the question box works from the first sign-in.
 
 ## Settings: models
 
