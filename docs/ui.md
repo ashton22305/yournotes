@@ -5,10 +5,10 @@ than to a landing page. When in doubt, remove it.
 
 ## Screens (there are only four)
 
-1. **Sign in / accept invite.** A small form. Product name in plain text, no tagline.
+1. **Sign in.** A button that goes to the sign-in provider. Product name in plain text, no tagline.
 2. **Notebooks.** A list of names and dates, and one way to make another.
 3. **Notebook.** Files on the left, conversation on the right. On a phone, two plain tabs.
-4. **Settings.** Your models (endpoints), change password, sign out.
+4. **Settings.** Your models (endpoints), sign out. Passwords are handled by the sign-in provider.
 
 There is no landing page, dashboard, onboarding tour or welcome hero. With no model configured, the
 question box is replaced by one sentence and a link to Settings.
@@ -27,10 +27,6 @@ question box is replaced by one sentence and a link to Settings.
 - Each file shows its name, label and state in words: "Uploading", "Waiting", "Reading",
   "Ready", or its error text. A failed file offers "Delete"; uploading the same file again
   replaces it.
-- A file with flagged pages shows one secondary line: "Some pages may be incomplete." A citation
-  from a flagged page says the same next to its quote.
-- A conversation starts with every ready file. "Choose files" opens a list of checkboxes; the
-  selection is shown above the question box as plain text ("3 of 5 files").
 
 ## Never
 
@@ -56,8 +52,9 @@ question box is replaced by one sentence and a link to Settings.
 ## Answers are the product
 
 - The question is a short bold line. The answer is plain paragraphs beneath it, one per claim.
-- Each claim ends in numbered citation links. Opening one shows the exact quote, file and page, with
-  "Open page 12" to the original.
+- Each claim ends in citation links that name the file and location ("Lecture 4.pdf, page 12").
+  A PDF opens at that page; other types open the file and leave the slide or section to the
+  reader. A citation to a deleted file keeps its name and location, without a link.
 - A derived claim carries the words "Worked out from your material" and its steps in a `details`.
 - `not_in_material`: "Your material doesn't cover this." in normal text. It is not an error.
 - `partial`: one line before the claims: "Your material only covers part of this."
