@@ -6,20 +6,19 @@
 #   scripts/dev dbtest <args...>    cargo, next to a disposable Postgres
 #   scripts/dev fetch               download locked Rust dependencies (needs network)
 #   scripts/dev update-lock         update Cargo.lock after a manifest change (needs network)
-#   scripts/dev npm <args...>       offline npm, read-only web sources
+#   scripts/dev npm <args...>       offline npm, read-only web sources and dependencies
 #   scripts/dev npm-install         install locked web dependencies (needs network, runs no scripts)
-#   scripts/dev parser-test         build and test the parser image
 #
 # One command runs at a time per user, across every checkout. Needs Linux, flock and Docker 28+.
 set -euo pipefail
 
-usage() { sed -n '5,13p' "${BASH_SOURCE[0]}" >&2; exit 2; }
+usage() { sed -n '5,12p' "${BASH_SOURCE[0]}" >&2; exit 2; }
 die() { echo "scripts/dev: $*" >&2; exit 1; }
 
 command="${1:-}"
 case "$command" in
   cargo | dbtest | npm) [ $# -ge 2 ] || usage ;;
-  fetch | update-lock | npm-install | parser-test) ;;
+  fetch | update-lock | npm-install) ;;
   *) usage ;;
 esac
 shift
@@ -45,7 +44,8 @@ flock -w 1500 9 || { echo "gave up waiting for the build lock" >&2; exit 75; }
 version="$("${docker[@]}" version --format '{{.Server.Version}}')" || die "Docker is not reachable"
 [ "${version%%.*}" -ge 28 ] || die "needs Docker 28 or newer, found $version"
 
-label=yn.dev=1
+# Per user, like the lock: a shared daemon may be running another user's build.
+label="yn.dev=$(id -u)"
 name="yn-dev-$id-$$-$RANDOM"
 cleanup() {
   # The test container first, so the network is free to remove.
@@ -112,15 +112,27 @@ run_cargo() {
   esac
 }
 
+# web_mounts <node_modules ro|rw>
 web_mounts() {
+  local deps="$1"
   real_dir "$root/web"
   local d
   mounts=(-v "$root/web:/w:ro")
   for d in node_modules dist .astro; do
     [ ! -L "$root/web/$d" ] || die "web/$d is a symlink; refusing to mount it"
     mkdir -p "$root/web/$d"
-    mounts+=(-v "$root/web/$d:/w/$d")
+    local mode=rw
+    [ "$d" != node_modules ] || mode="$deps"
+    mounts+=(-v "$root/web/$d:/w/$d:$mode")
   done
+  if [ "$deps" = ro ]; then
+    # Tools cache inside node_modules; give them scratch space that is gone after the run.
+    for d in .astro .vite .vitest-cache; do
+      [ ! -L "$root/web/node_modules/$d" ] || die "web/node_modules/$d is a symlink; refusing to mount it"
+      mkdir -p "$root/web/node_modules/$d"
+      mounts+=(--tmpfs "/w/node_modules/$d:mode=1777")
+    done
+  fi
   real_dir "$root/contracts"
   mounts+=(-v "$root/contracts:/contracts:ro")
 }
@@ -146,23 +158,16 @@ case "$command" in
     run_cargo "$name" "$@"
     ;;
   npm)
-    web_mounts
+    web_mounts ro
     contain 700m --network none "${mounts[@]}" -w /w \
       -e ASTRO_TELEMETRY_DISABLED=1 -e NODE_OPTIONS=--max-old-space-size=512 \
       -e npm_config_cache=/tmp/npm -e npm_config_update_notifier=false \
       "$node" npm "$@"
     ;;
   npm-install)
-    web_mounts
+    web_mounts rw
     contain 700m --network bridge "${mounts[@]}" -v "$base/npm:/npm" -w /w \
       -e npm_config_cache=/npm -e npm_config_update_notifier=false \
       "$node" npm ci --no-audit --no-fund --ignore-scripts
-    ;;
-  parser-test)
-    real_dir "$root/services/parser"
-    "${docker[@]}" build -q --target test -t "yn-parser-test:$id" "$root/services/parser" >/dev/null
-    timeout --foreground -k 15 300 "${docker[@]}" run --rm --init --name "$name" --label "$label" \
-      --network none --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 \
-      --memory 400m --memory-swap 400m --cpus 2 "yn-parser-test:$id"
     ;;
 esac

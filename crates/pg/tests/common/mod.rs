@@ -83,8 +83,8 @@ impl World {
         .unwrap();
         let citation: Uuid = sqlx::query_scalar(
             "INSERT INTO citation (user_id, notebook_id, message_id, seq, part, chunk_id, source_id,
-                                   source_title, locator, quote)
-             VALUES ($1, $2, $3, 0, 'c1', $4, $5, 'Lecture 4', '{\"page\":1}', 'most of the cell''s ATP')
+                                   source_title, locator)
+             VALUES ($1, $2, $3, 0, 'c1', $4, $5, 'Lecture 4', '{\"page\":1}')
              RETURNING id",
         )
         .bind(u)

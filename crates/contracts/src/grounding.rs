@@ -1,7 +1,7 @@
 //! The grounding kernel: the only way to make a [`VerifiedAnswer`].
 //!
 //! ```text
-//! Checked::new(question, evidence, draft)   code checks every claim and quote
+//! Checked::new(question, evidence, draft)   code checks every claim and its quotes
 //!   .verify(model, caller).await            the kernel itself asks the verifier
 //!   [.repair(draft)?.verify(..).await]      at most once, only for claims that failed
 //!   .finish()                               VerifiedAnswer, or an error
@@ -10,14 +10,15 @@
 //! What this guarantees, given an honest [`ChatModel`] implementation:
 //! * every saved claim passed the code checks here and was approved by a verifier call made here,
 //!   for exactly its text, steps and cited passages
-//! * every saved quote is the passage's own bytes, widened to the enclosing sentence
+//! * every citation's quote was found in its passage; the quote itself is then discarded, and a
+//!   citation records only the file and the location in it
 //! * the answer is bound to the verbatim question, which is the only source of given values
 //! * a failure is an error, never "not in your material"
 //!
 //! What it does not guarantee: that the passages came from the user's selected scope, or that a
-//! hostile `ChatModel` implementation tells the truth. The store re-checks scope and quotes
-//! against the database when it saves (see `ConversationStore::save_exchange`). A verifier can be
-//! wrong: citations are guaranteed real, interpretations are not.
+//! hostile `ChatModel` implementation tells the truth. The store re-checks scope against the
+//! database when it saves (see `ConversationStore::save_exchange`). A verifier can be
+//! wrong: interpretations are not guaranteed.
 //!
 //! ```compile_fail
 //! use yn_contracts::{grounding::VerifiedAnswer, model::Outcome};
@@ -40,8 +41,6 @@ pub const MAX_CITATIONS: usize = 8;
 pub const MAX_STEPS: usize = 16;
 pub const MAX_TEXT_CHARS: usize = 4000;
 pub const MAX_QUOTE_CHARS: usize = 2000;
-/// How far a saved quote may be widened on each side to reach a sentence boundary.
-pub const MAX_WIDEN_BYTES: usize = 400;
 
 // ======== evidence
 
@@ -502,57 +501,6 @@ pub fn check_quote(passage: &str, quote: &str) -> Result<(), Rejection> {
     locate(passage, quote).map(|_| ())
 }
 
-fn sentence_end(passage: &str, i: usize) -> bool {
-    let b = passage.as_bytes();
-    matches!(b[i], b'.' | b'!' | b'?') && b.get(i + 1).is_none_or(|c| c.is_ascii_whitespace())
-}
-
-/// Widens a located range to the enclosing sentence or paragraph, at most [`MAX_WIDEN_BYTES`]
-/// on each side, so that truncation cannot hide a qualifier such as "should not". Where the
-/// limit is reached it cuts at whitespace, never inside a word.
-fn widen(passage: &str, (start, end): (usize, usize)) -> &str {
-    let b = passage.as_bytes();
-    let len = passage.len();
-    let before =
-        |i: usize| i == 0 || sentence_end(passage, i - 1) || (i >= 2 && b[i - 1] == b'\n' && b[i - 2] == b'\n');
-    let after = |e: usize| e == len || sentence_end(passage, e - 1) || (b[e] == b'\n' && b.get(e + 1) == Some(&b'\n'));
-
-    let mut floor = start.saturating_sub(MAX_WIDEN_BYTES);
-    while !passage.is_char_boundary(floor) {
-        floor += 1;
-    }
-    let mut s = start;
-    while s > floor && !before(s) {
-        s -= 1;
-    }
-    if !before(s) {
-        s = passage[s..start].find(char::is_whitespace).map_or(start, |w| s + w);
-    }
-
-    let mut ceiling = (end + MAX_WIDEN_BYTES).min(len);
-    while !passage.is_char_boundary(ceiling) {
-        ceiling -= 1;
-    }
-    let mut e = end;
-    while e < ceiling && !after(e) {
-        e += 1;
-    }
-    if !after(e) {
-        e = passage[end..e].rfind(char::is_whitespace).map_or(end, |w| end + w);
-    }
-    passage[s..e].trim()
-}
-
-/// The text a citation saves and shows: the passage's own bytes around the quote.
-pub fn saved_quote<'p>(passage: &'p str, quote: &str) -> Result<&'p str, Rejection> {
-    locate(passage, quote).map(|range| widen(passage, range))
-}
-
-/// The store's second line of defence: a saved quote must be passage bytes with real content.
-pub fn is_saved_quote(passage: &str, quote: &str) -> bool {
-    !quote.is_empty() && passage.contains(quote) && quote.chars().filter(|c| c.is_alphanumeric()).count() >= 3
-}
-
 // ======== claims
 
 fn visible(text: &str) -> bool {
@@ -598,7 +546,6 @@ pub struct VerifiedCitation {
     source_id: SourceId,
     source_title: String,
     locator: Locator,
-    quote: String,
 }
 
 impl std::fmt::Debug for VerifiedCitation {
@@ -620,10 +567,6 @@ impl VerifiedCitation {
     }
     pub fn locator(&self) -> &Locator {
         &self.locator
-    }
-    /// The passage's own bytes.
-    pub fn quote(&self) -> &str {
-        &self.quote
     }
 }
 
@@ -781,6 +724,28 @@ fn check_slots(evidence: &Evidence, claims: Vec<DraftClaim>) -> Vec<Slot> {
         .collect()
 }
 
+/// Gives every repeat of an id its own, so that a repair can replace each claim.
+fn separate_ids(slots: &mut [Slot]) {
+    let mut taken: HashSet<String> = slots.iter().map(|s| s.claim.id.clone()).collect();
+    let mut seen = HashSet::new();
+    for slot in slots {
+        if seen.insert(slot.claim.id.clone()) {
+            continue;
+        }
+        let mut n = 2;
+        slot.claim.id = loop {
+            let suffix = format!("-{n}");
+            // An id is at most 64 bytes.
+            let base: String = slot.claim.id.chars().take(64 - suffix.len()).collect();
+            let id = base + &suffix;
+            if taken.insert(id.clone()) {
+                break id;
+            }
+            n += 1;
+        };
+    }
+}
+
 impl Checked {
     /// `question` is the user's verbatim question: the only source of given values. A rewritten
     /// question is for search; history is never evidence.
@@ -795,7 +760,8 @@ impl Checked {
         if claims.len() > MAX_CLAIMS || (draft.answerable != Answerable::None && claims.is_empty()) {
             return Err(unusable());
         }
-        let slots = check_slots(&evidence, claims);
+        let mut slots = check_slots(&evidence, claims);
+        separate_ids(&mut slots);
         Ok(Self {
             question: question.to_owned(),
             evidence,
@@ -874,25 +840,28 @@ fn failed(slots: &[Slot]) -> impl Iterator<Item = (&DraftClaim, Rejection)> {
 
 /// Only called after `check_claim` passed for this claim and evidence.
 fn seal(evidence: &Evidence, claim: &DraftClaim) -> VerifiedClaim {
+    let mut citations: Vec<VerifiedCitation> = Vec::new();
+    for p in claim.citations.iter().filter_map(|c| evidence.get(&c.evidence)) {
+        // Two quotes from the same place are one citation.
+        if citations
+            .iter()
+            .any(|c| c.source_id == p.source_id && c.locator == p.locator)
+        {
+            continue;
+        }
+        citations.push(VerifiedCitation {
+            chunk_id: p.chunk_id,
+            source_id: p.source_id,
+            source_title: p.source_title.clone(),
+            locator: p.locator.clone(),
+        });
+    }
     VerifiedClaim {
         id: claim.id.clone(),
         text: claim.text.clone(),
         kind: claim.kind,
         steps: claim.steps.clone(),
-        citations: claim
-            .citations
-            .iter()
-            .filter_map(|c| {
-                let p = evidence.get(&c.evidence)?;
-                Some(VerifiedCitation {
-                    chunk_id: p.chunk_id,
-                    source_id: p.source_id,
-                    source_title: p.source_title.clone(),
-                    locator: p.locator.clone(),
-                    quote: saved_quote(&p.text, &c.quote).ok()?.to_owned(),
-                })
-            })
-            .collect(),
+        citations,
     }
 }
 
@@ -1078,21 +1047,6 @@ mod tests {
         ] {
             assert_eq!(check_quote(TEXT, quote), Ok(()), "{quote}");
         }
-    }
-
-    #[test]
-    fn saved_quotes_are_passage_bytes_widened_to_the_sentence() {
-        let p = "Intro. Aspirin should not be given to young children. It is fine for adults.";
-        let saved = saved_quote(p, "be given to young children.").unwrap();
-        assert_eq!(saved, "Aspirin should not be given to young children.");
-        assert!(is_saved_quote(p, saved));
-        assert_eq!(
-            saved_quote(TEXT, "The photosynthesis rate").unwrap(),
-            "The photo-\nsynthesis rate is well-\nknown."
-        );
-        let long = format!("{} tail words here", "word ".repeat(300));
-        let saved = saved_quote(&long, "tail words here").unwrap();
-        assert!(saved.len() <= MAX_WIDEN_BYTES + 20 && saved.ends_with("tail words here") && saved.starts_with("word"));
     }
 
     #[test]

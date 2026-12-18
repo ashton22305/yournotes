@@ -18,7 +18,6 @@ async fn save(
     world: &World,
     conversation: ConversationId,
     chunk: ChunkId,
-    quote: &str,
 ) -> Result<i32, Error> {
     let mut tx = yn_pg::begin_session(api, &user.session).await?;
     let seq: i32 = sqlx::query_scalar("SELECT next_exchange($1)")
@@ -49,14 +48,13 @@ async fn save(
     .await
     .map_err(yn_pg::db_error)?;
     sqlx::query(
-        "INSERT INTO citation (user_id, notebook_id, message_id, seq, part, chunk_id, quote)
-         VALUES ($1, $2, $3, 0, 'c1', $4, $5)",
+        "INSERT INTO citation (user_id, notebook_id, message_id, seq, part, chunk_id)
+         VALUES ($1, $2, $3, 0, 'c1', $4)",
     )
     .bind(user.id.0)
     .bind(world.notebook.0)
     .bind(answer)
     .bind(chunk.0)
-    .bind(quote)
     .execute(&mut *tx)
     .await
     .map_err(yn_pg::db_error)?;
@@ -71,8 +69,8 @@ async fn exchanges_are_numbered_and_citations_come_from_the_database() {
     let w = World::new(&db, &a).await;
     let api = db.pool(Role::Api).await;
     let conv = db.conversation(&a, w.notebook, Some(&[w.source])).await;
-    assert_eq!(save(&api, &a, &w, conv, w.chunk, "most of the cell's ATP").await, Ok(0));
-    assert_eq!(save(&api, &a, &w, conv, w.chunk, "Mitochondria make").await, Ok(2));
+    assert_eq!(save(&api, &a, &w, conv, w.chunk).await, Ok(0));
+    assert_eq!(save(&api, &a, &w, conv, w.chunk).await, Ok(2));
     let saved: Vec<(i32, String, serde_json::Value)> = sqlx::query_as(
         "SELECT m.seq, c.source_title, c.locator FROM citation c JOIN message m ON m.id = c.message_id
          WHERE m.conversation_id = $1 ORDER BY m.seq",
@@ -113,29 +111,23 @@ async fn citations_are_rechecked() {
     let gone = Error::Conflict(yn_pg::CITED_FILE_GONE.into());
 
     assert_eq!(
-        save(&api, &a, &w, conv, other_chunk, "Mitochondria").await,
+        save(&api, &a, &w, conv, other_chunk).await,
         Err(gone.clone()),
         "not selected"
     );
     assert_eq!(
-        save(&api, &a, &w, conv, unready_chunk, "Mitochondria").await,
+        save(&api, &a, &w, conv, unready_chunk).await,
         Err(gone.clone()),
         "not ready"
     );
     assert_eq!(
-        save(&api, &a, &w, conv, far_chunk, "Mitochondria").await,
+        save(&api, &a, &w, conv, far_chunk).await,
         Err(gone.clone()),
         "other notebook"
     );
-    for quote in ["Mitochondria make all", "a.", ""] {
-        assert!(
-            matches!(save(&api, &a, &w, conv, w.chunk, quote).await, Err(Error::Internal(_))),
-            "{quote:?}"
-        );
-    }
     // A conversation over every ready source accepts the unselected one.
     let all = db.conversation(&a, w.notebook, None).await;
-    assert_eq!(save(&api, &a, &w, all, other_chunk, "Mitochondria").await, Ok(0));
+    assert_eq!(save(&api, &a, &w, all, other_chunk).await, Ok(0));
 }
 
 #[tokio::test]

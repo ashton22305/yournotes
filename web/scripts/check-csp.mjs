@@ -3,8 +3,9 @@
 // inline scripts, so pages mount Svelte components from a processed <script> instead.
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const root = new URL('../dist/', import.meta.url).pathname;
+const root = fileURLToPath(new URL('../dist/', import.meta.url));
 const pages = [];
 const walk = (d) => {
   for (const name of readdirSync(d)) {

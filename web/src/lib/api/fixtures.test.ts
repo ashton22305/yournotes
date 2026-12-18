@@ -81,7 +81,7 @@ const Job = obj<T.Job>({
 const Conversation = obj<T.Conversation>({
   id: 'id', notebook_id: 'id', source_ids: { nullable: { array: 'id' } }, title: { nullable: 'string' }, created_at: 'time',
 });
-const Citation = obj<T.Citation>({ source_id: { nullable: 'id' }, source_title: 'string', locator: Locator, quote: 'string' });
+const Citation = obj<T.Citation>({ source_id: { nullable: 'id' }, source_title: 'string', locator: Locator });
 const Claim = obj<T.Claim>({
   id: 'string', text: 'string', kind: { enum: T.CLAIM_KINDS }, steps: { array: 'string' }, citations: { array: Citation },
 });

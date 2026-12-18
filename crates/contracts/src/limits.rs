@@ -14,7 +14,7 @@ pub const MAX_TEXT_BYTES: u64 = 20 * 1024 * 1024;
 pub const BLOB_PART_BYTES: usize = 1024 * 1024;
 /// Default per-user storage, counting original files. The admin can change it per user.
 pub const DEFAULT_QUOTA_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// Uploads in flight per user. More gets `RateLimited`.
+/// Uploads in flight per user. More gets `Conflict`.
 pub const UPLOADS_PER_USER: usize = 2;
 /// An upload that sends nothing for this long is abandoned.
 pub const UPLOAD_IDLE: Duration = Duration::from_secs(60);

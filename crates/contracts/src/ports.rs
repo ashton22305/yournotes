@@ -152,8 +152,7 @@ pub trait ConversationStore: Send + Sync {
     /// One transaction, holding a lock on the conversation so exchanges never interleave:
     /// question (`answer.question()`), answer and citations, numbered in order. Re-checks every
     /// citation against the database: the chunk is in a ready source of the conversation's
-    /// current selection and `grounding::is_saved_quote(chunk.body, quote)` holds. Title and
-    /// locator are saved from the database. A cited chunk that is gone or out of scope:
+    /// current selection. Title and locator are saved from the database. A cited chunk that is gone or out of scope:
     /// `Conflict("A file used for this answer was deleted. Ask again.")`.
     async fn save_exchange(
         &self,

@@ -27,16 +27,14 @@
           "source_title": "Lecture 4.pdf",
           "locator": {
             "page": 12
-          },
-          "quote": "Cells divide in four phases."
+          }
         },
         {
           "source_id": null,
           "source_title": "Lecture 4.pdf",
           "locator": {
             "slide": 3
-          },
-          "quote": "Prophase comes first."
+          }
         }
       ]
     },
@@ -55,8 +53,7 @@
           "locator": {
             "heading": "Cell cycle",
             "paragraph": 8
-          },
-          "quote": "Each division turns one cell into two daughter cells."
+          }
         }
       ]
     }

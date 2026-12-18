@@ -19,7 +19,7 @@ GRANT SELECT, INSERT (user_id, notebook_id, source_ids, title), UPDATE (title)
   ON conversation TO api;
 GRANT SELECT, INSERT (user_id, notebook_id, conversation_id, seq, role, outcome, body)
   ON message TO api;
-GRANT SELECT, INSERT (user_id, notebook_id, message_id, seq, part, chunk_id, quote)
+GRANT SELECT, INSERT (user_id, notebook_id, message_id, seq, part, chunk_id)
   ON citation TO api;
 GRANT SELECT (id, user_id, notebook_id, source_id, endpoint_id, kind, checkpoint, state,
   failures, waits, run_after, created_at, error) ON job TO api;

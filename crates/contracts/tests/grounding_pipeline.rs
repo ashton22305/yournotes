@@ -112,7 +112,7 @@ async fn run(d: Draft, model: &Script) -> Result<VerifiedAnswer> {
 }
 
 #[tokio::test]
-async fn approved_claims_are_answered_with_passage_bytes() {
+async fn approved_claims_are_answered_with_their_locations() {
     let model = Script::new(vec![Ok(&verdicts(&[("a", true), ("b", true)]))]);
     let answer = run(
         draft(Answerable::Full, vec![claim("a", "E1", A), claim("b", "E2", B)]),
@@ -125,9 +125,13 @@ async fn approved_claims_are_answered_with_passage_bytes() {
     assert_eq!(answer.question(), Q);
     let ids: Vec<&str> = answer.claims().iter().map(|c| c.id()).collect();
     assert_eq!(ids, ["a", "b"]);
+    let cited = &answer.claims()[1].citations()[0];
+    assert_eq!(cited.source_title(), "Lecture 4");
     assert_eq!(
-        answer.claims()[1].citations()[0].quote(),
-        "The mitochondrion is the main site of aerobic respiration."
+        cited.locator(),
+        &Locator::Page {
+            page: 3.try_into().unwrap()
+        }
     );
 }
 
@@ -336,6 +340,45 @@ async fn repair_replaces_only_failed_claims_once() {
     let got: Vec<(&str, &str)> = answer.claims().iter().map(|c| (c.id(), c.text())).collect();
     assert_eq!(got, [("a", "Claim a"), ("b", "Fixed b")]);
     assert!(!answer.incomplete());
+}
+
+#[tokio::test]
+async fn claims_that_share_an_id_can_all_be_repaired() {
+    let model = Script::new(vec![Ok(&verdicts(&[("a", true), ("a-3", true), ("a-2", true)]))]);
+    let claims = vec![claim("a", "E1", A), claim("a", "E2", B), claim("a-2", "E1", A)];
+    let checked = Checked::new(Q, evidence(), draft(Answerable::Full, claims)).unwrap();
+    let failed: Vec<&str> = checked.failed().map(|(c, _)| c.id.as_str()).collect();
+    assert_eq!(failed, ["a", "a-3"], "a repeat gets an id no other claim has");
+
+    let verified = checked.verify(&model, &caller()).await.unwrap();
+    let repair = draft(Answerable::Full, vec![claim("a", "E1", A), claim("a-3", "E2", B)]);
+    model.push(Ok(ChatResponse {
+        content: verdicts(&[("a", true), ("a-3", true)]),
+        truncated: false,
+    }));
+    let answer = verified
+        .repair(repair)
+        .unwrap()
+        .verify(&model, &caller())
+        .await
+        .unwrap()
+        .finish()
+        .unwrap();
+    let ids: Vec<&str> = answer.claims().iter().map(|c| c.id()).collect();
+    assert_eq!(ids, ["a", "a-3", "a-2"]);
+    assert!(!answer.incomplete());
+}
+
+#[tokio::test]
+async fn two_quotes_from_one_place_are_one_citation() {
+    let model = Script::new(vec![Ok(&verdicts(&[("a", true)]))]);
+    let mut twice = claim("a", "E1", A);
+    twice
+        .citations
+        .extend(claim("a", "E1", "Aspirin should not be given").citations);
+    twice.citations.extend(claim("a", "E2", B).citations);
+    let answer = run(draft(Answerable::Full, vec![twice]), &model).await.unwrap();
+    assert_eq!(answer.claims()[0].citations().len(), 2);
 }
 
 #[tokio::test]

@@ -64,7 +64,7 @@ Each check, retry, timeout and mapping has one owner. Others may rely on it and 
 | Origin on writes | `http_kit::browser_facing` | Exactly one `Origin`, equal to `YN_PUBLIC_ORIGIN` |
 | Who the caller is | Postgres (`current_user_id`, row security) | `yn_pg::begin` rejects a dead credential early; the database decides |
 | Duplicate, quota, upload limits | Postgres (`start_upload`, `finish_upload`, part trigger) | The router checks type and magic bytes only |
-| Citation scope and quote on save | Postgres (citation trigger) | After the kernel's own checks |
+| Citation scope on save | Postgres (citation trigger) | After the kernel's own checks |
 | Grounding: quotes, verifier call, repair | `yn_contracts::grounding` | `grounding` drafts; it cannot skip the kernel |
 | Model call retries | none, except the kernel: one retry of an unparseable verifier reply | `openai` makes exactly one upstream call |
 | Job retries and backoff | Postgres (`release_job`, `claim_job`) | The worker only says why it released |

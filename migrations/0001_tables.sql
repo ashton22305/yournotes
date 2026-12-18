@@ -213,7 +213,6 @@ CREATE TABLE citation (
   source_id uuid,                       -- NULL once the source is deleted
   source_title text NOT NULL,
   locator jsonb NOT NULL,
-  quote text NOT NULL,
   CHECK (num_nonnulls(message_id, study_item_id) = 1),
   FOREIGN KEY (message_id, notebook_id, user_id)
     REFERENCES message (id, notebook_id, user_id) ON DELETE CASCADE,

@@ -140,9 +140,8 @@ CREATE TRIGGER source_blob_append BEFORE INSERT ON source_blob
   FOR EACH ROW EXECUTE FUNCTION source_blob_append();
 
 -- A saved citation must point at a chunk of a ready source in the conversation's current
--- selection, and its quote must be in that chunk (grounding::is_saved_quote: a substring with at
--- least three letters or digits). The title and locator are copied from the database, never
--- taken from the caller. YN005: the file is gone or out of scope. 23514: the quote is not there.
+-- selection. The title and locator are copied from the database, never taken from the caller.
+-- YN005: the file is gone or out of scope.
 CREATE FUNCTION citation_check() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE c record;
@@ -158,7 +157,7 @@ BEGIN
   PERFORM 1 FROM public.source
   WHERE id = (SELECT source_id FROM public.chunk WHERE id = NEW.chunk_id)
   FOR KEY SHARE;
-  SELECT ch.body, ch.locator, s.id AS source_id, s.title, s.status, cv.source_ids INTO c
+  SELECT ch.locator, s.id AS source_id, s.title, s.status, cv.source_ids INTO c
   FROM public.message m
   JOIN public.conversation cv ON cv.id = m.conversation_id
   JOIN public.chunk ch ON ch.id = NEW.chunk_id AND ch.notebook_id = m.notebook_id
@@ -170,10 +169,6 @@ BEGIN
   IF NOT FOUND OR c.status <> 'ready'
      OR (c.source_ids IS NOT NULL AND NOT c.source_id = ANY (c.source_ids)) THEN
     RAISE EXCEPTION 'cited file is gone or out of scope' USING ERRCODE = 'YN005';
-  END IF;
-  IF strpos(c.body, NEW.quote) = 0
-     OR length(regexp_replace(NEW.quote, '[^[:alnum:]]', '', 'g')) < 3 THEN
-    RAISE EXCEPTION 'quote is not in the cited passage' USING ERRCODE = '23514';
   END IF;
   NEW.source_id := c.source_id;
   NEW.source_title := c.title;

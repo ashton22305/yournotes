@@ -69,7 +69,7 @@ export interface Conversation {
   created_at: Timestamp;
 }
 
-export interface Citation { source_id: Id | null; source_title: string; locator: Locator; quote: string }
+export interface Citation { source_id: Id | null; source_title: string; locator: Locator }
 export interface Claim { id: string; text: string; kind: ClaimKind; steps: string[]; citations: Citation[] }
 export interface SkippedSource { source_id: Id | null; title: string }
 export interface Message {

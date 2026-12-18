@@ -323,8 +323,6 @@ pub struct CitationView {
     pub source_id: Option<SourceId>,
     pub source_title: String,
     pub locator: Locator,
-    /// The passage's own words.
-    pub quote: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

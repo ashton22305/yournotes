@@ -64,14 +64,16 @@ async fn save_exchange(pool: PgPool, session: SessionToken, ids: (Uuid, Uuid, Uu
     .await
     .map_err(code)?;
     tokio::time::sleep(Duration::from_millis(5)).await;
-    sqlx::query("INSERT INTO citation (user_id, notebook_id, message_id, seq, part, chunk_id, quote) VALUES ($1, $2, $3, 0, 'c1', $4, 'Mitochondria')")
-        .bind(user)
-        .bind(notebook)
-        .bind(answer)
-        .bind(chunk)
-        .execute(&mut *tx)
-        .await
-        .map_err(code)?;
+    sqlx::query(
+        "INSERT INTO citation (user_id, notebook_id, message_id, seq, part, chunk_id) VALUES ($1, $2, $3, 0, 'c1', $4)",
+    )
+    .bind(user)
+    .bind(notebook)
+    .bind(answer)
+    .bind(chunk)
+    .execute(&mut *tx)
+    .await
+    .map_err(code)?;
     tx.commit().await.map_err(code)
 }
 

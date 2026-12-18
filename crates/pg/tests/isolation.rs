@@ -107,8 +107,8 @@ async fn a_cannot_write_bs_rows() {
         ),
         (
             format!(
-                "INSERT INTO citation (user_id, notebook_id, message_id, seq, part, chunk_id, quote)
-                 VALUES ({ua}, {}, {}, 5, 'c1', {chunk}, 'most of the cell')",
+                "INSERT INTO citation (user_id, notebook_id, message_id, seq, part, chunk_id)
+                 VALUES ({ua}, {}, {}, 5, 'c1', {chunk})",
                 q(mine.notebook.0),
                 q(mine.message)
             ),
@@ -286,12 +286,12 @@ async fn each_role_is_refused_outside_its_grants() {
         format!("UPDATE message SET body = '{{}}' WHERE id = {msg}"),
         format!("UPDATE message SET outcome = 'answered' WHERE id = {msg}"),
         format!("DELETE FROM message WHERE id = {msg}"),
-        format!("UPDATE citation SET quote = 'x' WHERE id = {}", q(w.citation)),
+        format!("UPDATE citation SET part = 'x' WHERE id = {}", q(w.citation)),
         format!("UPDATE citation SET source_title = 'x' WHERE id = {}", q(w.citation)),
         format!("DELETE FROM citation WHERE id = {}", q(w.citation)),
         format!(
-            "INSERT INTO citation (user_id, notebook_id, message_id, seq, part, chunk_id, quote, source_title, locator)
-                 VALUES ({u}, {nb}, {msg}, 9, 'c', {chunk}, 'Mitochondria make', 'forged', '{{\"page\":99}}')"
+            "INSERT INTO citation (user_id, notebook_id, message_id, seq, part, chunk_id, source_title, locator)
+                 VALUES ({u}, {nb}, {msg}, 9, 'c', {chunk}, 'forged', '{{\"page\":99}}')"
         ),
         format!(
             "INSERT INTO study_item (user_id, notebook_id, kind, source_ids, body) VALUES ({u}, {nb}, 'quiz', '{{}}', '{{}}')"
@@ -343,7 +343,7 @@ async fn each_role_is_refused_outside_its_grants() {
     ];
     let worker: Vec<String> = vec![
         format!(
-            "INSERT INTO citation (user_id, notebook_id, message_id, seq, part, chunk_id, quote) VALUES ({u}, {nb}, {msg}, 9, 'c', {chunk}, 'Mitochondria make')"
+            "INSERT INTO citation (user_id, notebook_id, message_id, seq, part, chunk_id) VALUES ({u}, {nb}, {msg}, 9, 'c', {chunk})"
         ),
         format!(
             "INSERT INTO message (user_id, notebook_id, conversation_id, seq, role, body) VALUES ({u}, {nb}, {}, 20, 'user', '{{}}')",

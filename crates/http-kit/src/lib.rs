@@ -157,7 +157,7 @@ fn cookie(value: &str, max_age: u64) -> HeaderValue {
 }
 
 /// `YN_PUBLIC_ORIGIN`, checked at startup: `https://host[:port]` (or `http://` for localhost),
-/// lowercase, no path.
+/// lowercase, no path. A default port is dropped, as browsers leave it out of `Origin`.
 pub fn public_origin(raw: &str) -> Result<String, Error> {
     let bad = || {
         Error::Invalid(format!(
@@ -166,12 +166,32 @@ pub fn public_origin(raw: &str) -> Result<String, Error> {
     };
     let origin = raw.trim().trim_end_matches('/').to_ascii_lowercase();
     let (scheme, rest) = origin.split_once("://").ok_or_else(bad)?;
-    let host = rest.rsplit_once(':').map_or(rest, |(h, _)| h);
+    // A bracketed IPv6 address has colons of its own.
+    let host_end = match rest.starts_with('[') {
+        true => rest.find(']').ok_or_else(bad)? + 1,
+        false => rest.find(':').unwrap_or(rest.len()),
+    };
+    let (host, tail) = rest.split_at(host_end);
+    let port = match tail {
+        "" => None,
+        _ => Some(
+            tail.strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .ok_or_else(bad)?,
+        ),
+    };
     let local = host == "localhost" || host == "127.0.0.1" || host == "[::1]";
     let ok = (scheme == "https" || (scheme == "http" && local))
-        && !rest.is_empty()
+        && !host.is_empty()
         && !rest.contains(['/', '?', '#', '@', ' ']);
-    if ok { Ok(origin) } else { Err(bad()) }
+    if !ok {
+        return Err(bad());
+    }
+    let default = if scheme == "https" { 443 } else { 80 };
+    Ok(match port.filter(|&p| p != default) {
+        Some(p) => format!("{scheme}://{host}:{p}"),
+        None => format!("{scheme}://{host}"),
+    })
 }
 
 /// Wrap every browser-facing router: writes need exactly one `Origin`, equal to the public origin.
@@ -262,13 +282,30 @@ mod tests {
             public_origin("https://Notes.Example.com/").unwrap(),
             "https://notes.example.com"
         );
-        assert!(public_origin("http://localhost:8080").is_ok());
+        for (raw, want) in [
+            ("https://notes.test:443", "https://notes.test"),
+            ("https://notes.test:443/", "https://notes.test"),
+            ("https://notes.test:8443", "https://notes.test:8443"),
+            ("https://notes.test:80", "https://notes.test:80"),
+            ("http://localhost:80", "http://localhost"),
+            ("http://localhost:8080", "http://localhost:8080"),
+            ("http://[::1]", "http://[::1]"),
+            ("http://[::1]:80", "http://[::1]"),
+            ("http://[::1]:8080", "http://[::1]:8080"),
+        ] {
+            assert_eq!(public_origin(raw).unwrap(), want, "{raw}");
+        }
         for bad in [
             "notes.example.com",
             "http://notes.example.com",
             "https://notes.example.com/app",
             "https://u@x.com",
             "https://",
+            "https://:443",
+            "https://x.com:",
+            "https://x.com:port",
+            "https://x.com:70000",
+            "http://[::1",
         ] {
             assert!(public_origin(bad).is_err(), "{bad}");
         }
