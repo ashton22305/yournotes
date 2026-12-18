@@ -245,7 +245,7 @@ The api never holds a model key, creates a session or claims a job.
 
 The only service that reads model keys or connects to a model. It has two listeners.
 
-- **Management** (through the proxy): list, add, change, test and delete the user's models. Adding
+- **Management** (through the proxy): list, add, change and delete the user's models. Adding
   or changing one checks the URL and tries the model before saving (section 8).
 - **Internal** (api and worker only): one chat call. The api sends the user's session and the model
   chosen; the worker sends its lease, and the job fixes the model.
@@ -439,7 +439,7 @@ account
         |     +-- job                 processing of this file
         +-- conversation
               +-- message             a question or an answer
-                    +-- citation      a file and a location
+                    +-- citation      a file and a location, used by one or more claims
 ```
 
 `user_lock` has one row per account and serialises per-user limits.
@@ -491,11 +491,12 @@ paragraph.
 |---|---|
 | `conversation` | notebook, title |
 | `message` | number, role, outcome, body |
-| `citation` | answer, claim id, order, file, file title, location |
+| `citation` | answer, number, file, file title, location |
 
 - A notebook has any number of conversations.
 - A question is message `2n` and its answer `2n+1`.
 - An answer's claims, their steps and its notes (incomplete, files not ready) are JSON in `body`.
+- An answer lists each citation once; its claims refer to them by number, so claims can share one.
 - A citation says where a claim came from. It holds no text from the file. It links to the file
   while that exists, and keeps the title and location afterwards.
 - Saving a citation checks that the file is ready, is in the conversation's notebook and has that location. The
@@ -705,7 +706,7 @@ code enqueues the job. The model has no tools.
 |---|---|---|
 | `GET /api/auth/{login,callback,me}`, `POST /api/auth/logout` | auth | First pass |
 | `GET POST PATCH DELETE /api/admin/accounts[/{id}]` | admin | First pass |
-| `GET POST PATCH DELETE /api/endpoints[/{id}]`, `POST .../test` | gateway | First pass |
+| `GET POST PATCH DELETE /api/endpoints[/{id}]` | gateway | First pass |
 | `GET POST PATCH DELETE /api/notebooks[/{id}]` | api | First pass |
 | `GET POST /api/notebooks/{id}/sources` (upload returns 202) | api | First pass |
 | `GET PATCH DELETE /api/sources/{id}`, `GET .../original` | api | First pass |
