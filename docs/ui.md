@@ -8,13 +8,17 @@ than to a landing page. When in doubt, remove it.
 1. **Sign in.** A button that goes to the sign-in provider. Product name in plain text, no tagline.
 2. **Notebooks.** A list of names and dates, and one way to make another.
 3. **Notebook.** Files on the left, conversation on the right. On a phone, two plain tabs.
-4. **Settings.** Your models (endpoints), sign out. Passwords are handled by the sign-in provider.
+4. **Settings.** Which model you use, your own models, sign out. Passwords are handled by the sign-in provider.
 
-There is no landing page, dashboard, onboarding tour or welcome hero. A user who has added no model
-uses the shared one, so the question box works from the first sign-in.
+There is no landing page, dashboard, onboarding tour or welcome hero. New users are on the shared
+model, so the question box works from the first sign-in. With no usable model, it is replaced by one
+sentence and a link to Settings.
 
 ## Settings: models
 
+- One choice: the shared model or one of your own. Under the shared one, say that questions and
+  passages from your files are sent to it.
+- The shared model's limits are not shown. Only if one is reached, say when it can be used again.
 - Adding a model says, once, above the save button: "Questions and passages from your files are sent
   to this model." Saving is the consent; there is no checkbox.
 - A model on your own computer is not `localhost` from inside yournotes. When a URL points at

@@ -88,6 +88,8 @@ Disabling or deleting your own account is a `conflict`.
 | `POST /api/endpoints` | name, base URL, model, context size, key | 201, after a test call |
 | `PATCH /api/endpoints/{id}` | the same, with `revision` | 200; a changed URL needs the key again |
 | `DELETE /api/endpoints/{id}` | | 204 |
+| `PUT /api/endpoints/choice` | a model id, or `shared` | 204 |
+| `PUT /api/endpoints/shared` | name, base URL, model, context size, key | admins only; 200, after a test call |
 
 ### api: notebooks and files
 
@@ -99,9 +101,8 @@ Disabling or deleting your own account is a `conflict`.
 | `POST /api/notebooks/{id}/sources?filename=` | the PDF as the raw body | 202 file |
 | `GET`, `PATCH`, `DELETE /api/sources/{id}` | title, label | file, or 204 |
 | `GET /api/sources/{id}/original` | | the PDF, shown inline |
-| `GET /api/jobs/{id}` | | job |
-| `GET /api/jobs/{id}/events` | | stream of job states |
-| `POST /api/jobs/{id}/cancel` | | 204 |
+
+While any file is processing, the browser fetches the file list again every few seconds.
 
 A citation links to `/api/sources/{id}/original#page=<n>`.
 
@@ -112,7 +113,7 @@ A citation links to `/api/sources/{id}/original#page=<n>`.
 | `GET`, `POST /api/notebooks/{id}/conversations` | | list, or 201 |
 | `GET`, `PATCH`, `DELETE /api/conversations/{id}` | title | conversation, or 204 |
 | `GET /api/conversations/{id}/messages` | | messages |
-| `POST /api/conversations/{id}/messages` | question, endpoint id | stream |
+| `POST /api/conversations/{id}/messages` | question | stream |
 
 The stream is zero or more `progress` events, then one `result` or `error`. If it breaks, the
 browser reloads the messages: an answer is saved whole or not at all.
@@ -128,7 +129,6 @@ classDiagram
     Account "1" *-- "*" Notebook
     Notebook "1" *-- "*" File
     Notebook "1" *-- "*" Conversation
-    File "1" *-- "*" Job : processing
     Conversation "1" *-- "*" Message
     Message "1" *-- "*" Claim : answers only
     Message "1" *-- "*" Citation : answers only
@@ -143,8 +143,7 @@ A filled diamond means "belongs to": deleting the owner deletes it. A citation o
 | account | | id, email |
 | model | account | id, name, base URL, model, context size, has key, capabilities, revision |
 | notebook | account | id, name, created |
-| file | notebook | id, title, label, type, size, status, error, job, pages, created |
-| job | file | id, kind, state, progress (parsed, chunks total, chunks embedded), error |
+| file | notebook | id, title, label, type, size, status, progress (parsed, chunks total, chunks embedded), error, pages, created |
 | conversation | notebook | id, title, created |
 | message | conversation | id, role, question text, outcome, refusal, claims, citations, incomplete, files not ready, created |
 | claim | message | id, text, kind (`stated` or `derived`), steps, numbers of the citations it uses |
@@ -158,7 +157,7 @@ one.
 
 | Call | Caller | Contract |
 |---|---|---|
-| gateway chat | api, worker | messages, max tokens, temperature, optional JSON schema; returns content and whether it was cut off. The api sends the session and model; the worker sends its lease |
+| gateway chat | api, worker | messages, max tokens, temperature, optional JSON schema; returns content and whether it was cut off. The api sends the session; the worker sends its lease |
 | parser | worker | file bytes; returns text per page with how much was unreadable or image |
 | embedding API | api, worker | OpenAI-compatible; returns vectors of whatever size the model uses |
 | queue message | api, maintenance to worker | the job id only |
@@ -179,6 +178,7 @@ dashboard; the file gives the default. The values below are the defaults.
 | Uploads at once per user | 2 |
 | Jobs at once per user | 2 |
 | Question | 2,000 characters |
+| Shared model, per user, per 5 hours and per day | tokens; values not set, far above normal use |
 | Smallest model context | 4,096 tokens |
 | Session | 30 days |
 | Whole answer | 210 s |

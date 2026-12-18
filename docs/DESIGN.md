@@ -29,8 +29,8 @@ A student can:
 7. Keep many conversations in a notebook.
 8. Delete conversations, files and notebooks.
 
-An admin can manage accounts from an admin dashboard: add, disable and delete people, and set
-storage limits. Who is an admin is set in Azure only, never from the dashboard. Usage figures and
+An admin can manage accounts from an admin dashboard: add, disable and delete people, set storage
+limits, and set the shared chat model. Who is an admin is set in Azure only, never from the dashboard. Usage figures and
 system settings may be added later.
 
 Included in the MVP, but not this first pass:
@@ -256,10 +256,11 @@ The api never holds a model key, creates a session or claims a job.
 
 The only service that reads model keys or connects to a model. It has two listeners.
 
-- **Management** (through the proxy): list, add, change and delete the user's models. Adding
-  or changing one checks the URL and tries the model before saving (section 8).
-- **Internal** (api and worker only): one chat call. The api sends the user's session and the model
-  chosen; the worker sends its lease, and the job fixes the model.
+- **Management** (through the proxy): list, add, change and delete the user's models, and record
+  which one they use. Admins set the shared model. Adding or changing one checks the URL and tries
+  the model before saving (section 8).
+- **Internal** (api and worker only): one chat call. The api sends the user's session, and the user's
+  chosen model is used; the worker sends its lease, and the job fixes the model.
 - **Keeps:** one queue per model, chat ahead of jobs.
 - **Never sees:** the content tables. It gets prompts as they pass through and stores none.
 
@@ -370,7 +371,7 @@ Identity always comes from a secret the database can check.
 |---|---|---|
 | api, for a browser | session token | user |
 | gateway, endpoint management | session token | user |
-| gateway, chat | session token + endpoint id | user; RLS hides endpoints they don't own |
+| gateway, chat | session token | user and their chosen endpoint: their own or the shared one |
 | worker | lease token | user and notebook |
 | gateway, job | lease token only | user and the one endpoint pinned to the job |
 
@@ -394,10 +395,19 @@ internal listener, and the proxy strips any client-supplied internal credential 
 
 ## 8. Chat models
 
-There is a shared default model, provided by the operator, and users may add their own. Each user's use
-of the shared model has a 5-hour limit and a daily limit; users' own models are not counted. How
-the shared one is configured and chosen is not designed yet (section 20). The rest of this
-section covers users' own models.
+There is a shared default model, provided by the operator, and users may add their own. The rest of this
+section covers users' own models; the same setup and URL rules apply to the shared one.
+
+### The shared model
+
+- An admin gives its endpoint on the admin dashboard. The gateway holds its key like any other, and
+  no user can read it.
+- Each user picks the shared model or one of their own in Settings. New accounts use the shared one.
+  Deleting a chosen model does not switch the user to another; they pick again.
+- Each user has a 5-hour and a daily token limit on it. They are set far above normal use, so they
+  only stop abuse: the UI shows no count, only a message if one is reached. Users' own models are not
+  counted.
+- Whoever sets it receives the questions and passages of everyone using it.
 
 ### Setup
 
@@ -450,7 +460,7 @@ bytes live in the file store; the database holds everything else and says which 
 account
   +-- session
   +-- private_endpoint_grant          private addresses this user may use
-  +-- endpoint                        a chat model
+  +-- endpoint                        a chat model; the shared one belongs to no account
   +-- notebook
         +-- source                    one uploaded file
                 |     +-- segment             text of one page
@@ -480,7 +490,7 @@ not yet include notes or links.
 
 | Table | Holds |
 |---|---|
-| `account` | Entra object id, storage quota, blocked since, deleted since (both set by the admin dashboard) |
+| `account` | Entra object id, storage quota, blocked since, deleted since (both set by the admin dashboard), chosen model |
 | `session` | token hash, account, expiry |
 | `private_endpoint_grant` | account, host, port |
 | `endpoint` | name, base URL, model, context size, capabilities, encrypted key, revision |
@@ -560,7 +570,8 @@ Claim text in a past answer may repeat facts from a deleted file. That is accept
 
 ## 10. Job queue
 
-A job is a row in `job`; a queue message only says that one is waiting. A lost or repeated message
+Jobs are internal: the browser sees only a file's status, progress and error, and stops processing by
+deleting the file. A job is a row in `job`; a queue message only says that one is waiting. A lost or repeated message
 is harmless: the worker claims from the database, and maintenance sends messages again. State
 changes go through database functions, each callable only by the role shown.
 
@@ -568,7 +579,6 @@ changes go through database functions, each callable only by the role shown.
 |---|---|---|
 | `start_upload`, `finish_upload` | api | Open an upload; finish it: hash, duplicate rule, quota, record the job |
 | `delete_source`, `delete_notebook` | api | Lock jobs before what they reach, then delete |
-| `cancel_job(id)` | api | The user's unfinished job; its source fails with "Cancelled." |
 | `next_exchange(conversation)` | api | Reserves the next question and answer numbers |
 | `claim_job()` | worker | A new random lease token for one eligible job, or nothing |
 | `renew_lease()` | worker | Extends by 2 minutes; called every 30 seconds |
@@ -732,7 +742,6 @@ code enqueues the job. The model has no tools.
 | `GET PATCH DELETE /api/sources/{id}`, `GET .../original` | api | First pass |
 | `POST /api/notebooks/{id}/conversations` | api | First pass |
 | `POST /api/conversations/{id}/messages` (SSE progress, then result) | api | First pass |
-| `GET /api/jobs/{id}`, `GET .../events`, `POST .../cancel` | api | First pass |
 | `POST /api/notebooks/{id}/study-items` (returns 202) | api | MVP |
 | `POST /api/study-items/{id}/attempts` | api | MVP |
 | `GET /api/study-items/{id}/export.md` | api | MVP |
@@ -863,8 +872,7 @@ For the first pass:
 - **First request after idle.** Apps that scale to zero start slowly. Keeping
   some running uses credit. To be measured.
 - **Chat models.** Decided: a shared default plus users' own. To decide: who configures the shared
-  one and where, what the 5-hour and daily limits count and their values, how a user picks, and
-  what happens when a model is too weak or unavailable.
+  one. To decide: the values of its limits, and what happens when a model is too weak or unavailable.
 
 To verify on Azure:
 
