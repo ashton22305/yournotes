@@ -1,7 +1,6 @@
 # yournotes design
 
-**Status: draft 4, 18 Dec 2026.** Still in design. This document leads; existing code does not
-constrain it.
+**Status: draft 4, 18 Dec 2026.** Design only. Nothing is built.
 
 yournotes is a study assistant that answers only from a user's own class material. It generates
 grounded answers, quizzes, flashcards and study guides, with citations to the original.
@@ -261,35 +260,13 @@ Runs on a timer, because nothing else is running all the time:
 
 - Holds all records, and enforces who may touch what (section 9). Services do not rely on each
   other for that.
-- The `yn-admin` tasks (migrations, disabling and deleting accounts, private model
+- Admin tasks (migrations, disabling and deleting accounts, private model
   addresses, quotas) are run by hand: locally as a command, on Azure as a one-off job.
 
-### Repository layout
+Notebooks, quizzes and citations are parts of the api, not services: they share transactions.
 
-```
-crates/
-  contracts/    shared types, ports, limits, errors, and the grounding kernel
-  pg/           credential-scoped transactions and error mapping; test database
-  http-kit/     cookies, Origin checks, bodies, health and fallbacks for routers
-  store-*/      the only crates with SQL, one per port group
-  auth/ api-content/ api-chat/ gateway/   HTTP routers
-  chunking/ retrieval/ grounding/ answer/ ingest/ worker/   pipeline components
-  clients/ openai/ netguard/ vault/       outbound calls and key sealing
-  admin/        yn-admin CLI
-  evals/        evaluation runner (a second composition root)
-  server/       the four binaries; the only place implementations meet
-contracts/      golden JSON fixtures, checked from Rust and TypeScript
-web/            Astro + Svelte
-migrations/     the schema, isolation, grants and queue
-deploy/         bootstrap SQL, compose, proxy config
-scripts/dev     containerized build, test and database test runner
-```
-
-Only `store-*` crates contain SQL, through `yn-pg`. Only the grounding kernel
-(`yn_contracts::grounding`) produces a `VerifiedAnswer`: it makes the verifier call itself, has no
-public constructor that takes approvals, and saving an answer requires one. A `ChatModel`
-implementation that lies about verdicts defeats the verifier, but not the quote checks, which run
-in code.
+Answering code must not be able to save an answer that skipped verification. A verifier that lies
+would defeat that step, but not the quote checks, which run in code.
 
 ## 5. Boundaries and networks
 
@@ -545,8 +522,7 @@ Claim text in a past answer may repeat facts from a deleted file. That is accept
 
 A job is a row in `job`; a queue message only says that one is waiting. A lost or repeated message
 is harmless: the worker claims from the database, and maintenance sends messages again. State
-changes go through these `SECURITY DEFINER` functions, executable
-only by the role shown. Errors are SQLSTATEs that `yn-pg` maps to the shared `Error`.
+changes go through database functions, each callable only by the role shown.
 
 | Function | Role | Behavior |
 |---|---|---|

@@ -90,4 +90,4 @@ mounts its Svelte component from a processed `<script>`:
 </script>
 ```
 
-`npm run build` fails if any built page breaks these rules (`web/scripts/check-csp.mjs`).
+The build should fail if any built page breaks these rules.

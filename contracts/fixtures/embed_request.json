@@ -1,6 +1,0 @@
-{
-  "model": "nomic-embed-text-v1.5.Q8_0",
-  "input": [
-    "search_document: Lecture 4.pdf\nCells divide in four phases."
-  ]
-}

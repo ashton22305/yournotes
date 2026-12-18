@@ -1,8 +1,0 @@
-{
-  "max_file_bytes": 104857600,
-  "max_pages": 1000,
-  "max_text_bytes": 20971520,
-  "parser_child_timeout_secs": 240,
-  "flag_ratio": 0.3,
-  "flag_min_chars": 50
-}
