@@ -116,6 +116,7 @@ pub trait SourceStore: Send + Sync {
     /// cancelled copy is replaced. Over `MAX_FILE_BYTES`: `TooLarge`. Over quota:
     /// `Conflict("You've used all your storage. Delete some files first.")`.
     async fn create_source(&self, session: &SessionToken, source: NewSource, body: ByteStream) -> Result<SourceView>;
+    /// An unfinished upload is `NotFound`, as it is unlisted.
     async fn source(&self, session: &SessionToken, id: SourceId) -> Result<SourceView>;
     async fn update_source(&self, session: &SessionToken, id: SourceId, patch: SourcePatch) -> Result<SourceView>;
     /// Cancels its unfinished job first, in the same transaction (lock order).

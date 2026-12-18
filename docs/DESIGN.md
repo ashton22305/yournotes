@@ -1,7 +1,8 @@
 # yournotes design
 
-**Status: draft 2, 18 Dec 2026. Design only.** The SQL in section 9 was run once on Postgres 17 with
-draft grants and queue functions that are not part of this document. Docker networking, the
+**Status: draft 3, 18 Dec 2026.** The schema, isolation, grants and queue (`migrations/`) are
+implemented and tested on Postgres 17 (`crates/pg/tests`). The grounding kernel and the contracts
+(`crates/contracts`, `docs/contracts.md`) are implemented and tested. Docker networking, the
 services and grounding quality are untested.
 
 yournotes is a study assistant that answers only from a user's own class material. It generates
@@ -14,7 +15,7 @@ grounded answers, quizzes, flashcards and study guides, with citations to the or
 | Deployment | Self-hosted with Docker Compose, multi-user, invite-only |
 | Chat model | **Outside Docker.** Each user brings an OpenAI-compatible endpoint |
 | Backend | Rust and Axum: separate `auth`, `api`, `worker` and `gateway` processes |
-| Frontend | Astro, with Svelte islands |
+| Frontend | Static Astro pages with Svelte components, under a strict CSP |
 | Database | Postgres 17 with pgvector, including original files and the job queue |
 | Repositories | A shared Rust crate, not processes |
 | Parser | Separate container with no credentials and no network route out |
@@ -154,23 +155,28 @@ Notebooks, quizzes and citations are modules, not services: they share transacti
 
 ```
 crates/
-  domain/       types and rules; no I/O
-  db/           repositories (sqlx), token-scoped transactions
-  grounding/    quote checks, citation rules, verifier
-  retrieval/    hybrid search and fusion
-  clients/      gateway, parser and embedder clients
-bins/
-  auth/  api/  worker/  gateway/  admin/
-services/
-  parser/       small Python service
+  contracts/    shared types, ports, limits, errors, and the grounding kernel
+  pg/           credential-scoped transactions and error mapping; test database
+  http-kit/     cookies, Origin checks, bodies, health and fallbacks for routers
+  store-*/      the only crates with SQL, one per port group
+  auth/ api-content/ api-chat/ gateway/   HTTP routers
+  chunking/ retrieval/ grounding/ answer/ ingest/ worker/   pipeline components
+  clients/ openai/ netguard/ vault/       outbound calls and key sealing
+  admin/        yn-admin CLI
+  evals/        evaluation runner (a second composition root)
+  server/       the four binaries; the only place implementations meet
+contracts/      golden JSON fixtures, checked from Rust and TypeScript
 web/            Astro + Svelte
-migrations/
-deploy/         compose.yaml, proxy config
-evals/          runner and format; no course material in git
+migrations/     the schema, isolation, grants and queue
+deploy/         bootstrap SQL, compose, proxy config
+scripts/dev     containerized build, test and database test runner
 ```
 
-Only `db` contains content SQL. Only `grounding` can construct `Verified<T>`, and saving an answer
-or study item requires one.
+Only `store-*` crates contain SQL, through `yn-pg`. Only the grounding kernel
+(`yn_contracts::grounding`) produces a `VerifiedAnswer`: it makes the verifier call itself, has no
+public constructor that takes approvals, and saving an answer requires one. A `ChatModel`
+implementation that lies about verdicts defeats the verifier, but not the quote checks, which run
+in code and again in the database when the answer is saved.
 
 ## 5. Docker boundary and networks
 
@@ -307,309 +313,104 @@ SQL fits because the data is relational and the constraints are part of the secu
 holds document-shaped bodies. Files are stored as 1 MB rows so they can be streamed, giving one
 backup and transactional deletion.
 
+The SQL is in `migrations/` and is the only copy; this section says what it guarantees. Every
+claim here has a test in `crates/pg/tests`.
+
 ### Tables
 
-```sql
--- Bootstrap, as superuser:
---   CREATE EXTENSION vector;
---   roles: app_owner (NOLOGIN BYPASSRLS), auth, api, worker, gateway
--- Everything below runs as app_owner.
-ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+`account`, `invite`, `password_reset`, `session`, `private_endpoint_grant`, `endpoint`,
+`notebook`, `source` (with `source_blob` parts), `segment`, `chunk`, `conversation`, `message`,
+`citation`, `study_item`, `attempt`, `job`, and `user_lock` (one row per account, the per-user lock
+for quota and claims). Every content row carries `user_id` and `notebook_id`, and composite
+foreign keys keep them consistent: a row cannot point at another user's or notebook's row.
 
-CREATE TABLE account (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  login text NOT NULL UNIQUE,
-  password_hash text NOT NULL,
-  disabled boolean NOT NULL DEFAULT false
-);
-
-CREATE TABLE invite (
-  token_hash bytea PRIMARY KEY,
-  expires_at timestamptz NOT NULL,
-  used_at timestamptz
-);
-
-CREATE TABLE session (
-  token_hash bytea PRIMARY KEY,
-  user_id uuid NOT NULL REFERENCES account ON DELETE CASCADE,
-  expires_at timestamptz NOT NULL
-);
-
-CREATE TABLE private_endpoint_grant (   -- written only by the admin CLI
-  user_id uuid NOT NULL REFERENCES account ON DELETE CASCADE,
-  host text NOT NULL,
-  port integer NOT NULL,
-  PRIMARY KEY (user_id, host, port)
-);
-
-CREATE TABLE endpoint (
-  id uuid PRIMARY KEY,                  -- gateway generates it before encrypting
-  user_id uuid NOT NULL REFERENCES account ON DELETE CASCADE,
-  name text NOT NULL,
-  base_url text NOT NULL,
-  model text NOT NULL,
-  context_tokens integer NOT NULL,
-  capabilities jsonb NOT NULL DEFAULT '{}',
-  key_ciphertext bytea,                 -- NULL for endpoints without a key
-  key_version integer,
-  UNIQUE (id, user_id)
-);
-
-CREATE TABLE notebook (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid NOT NULL REFERENCES account ON DELETE CASCADE,
-  name text NOT NULL,
-  UNIQUE (id, user_id)
-);
-
-CREATE TABLE source (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  title text NOT NULL,
-  label text,                           -- e.g. "Lecture 4"
-  media_type text NOT NULL,
-  sha256 bytea NOT NULL,
-  status text NOT NULL DEFAULT 'queued'
-    CHECK (status IN ('queued','processing','ready','failed')),
-  FOREIGN KEY (notebook_id, user_id) REFERENCES notebook (id, user_id) ON DELETE CASCADE,
-  UNIQUE (user_id, notebook_id, sha256),
-  UNIQUE (id, notebook_id, user_id)
-);
-
-CREATE TABLE source_blob (
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  source_id uuid NOT NULL,
-  seq integer NOT NULL,
-  data bytea NOT NULL CHECK (octet_length(data) <= 1048576),
-  PRIMARY KEY (user_id, notebook_id, source_id, seq),
-  FOREIGN KEY (source_id, notebook_id, user_id)
-    REFERENCES source (id, notebook_id, user_id) ON DELETE CASCADE
-);
-
-CREATE TABLE segment (                  -- a page, slide or DOCX section
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  source_id uuid NOT NULL,
-  seq integer NOT NULL,
-  locator jsonb NOT NULL,               -- {"page":3}, {"slide":12}, {"heading":"...","paragraph":8}
-  method text NOT NULL CHECK (method IN ('text','vision','unreadable')),
-  producer text NOT NULL,               -- parser or model, with version
-  body text,
-  PRIMARY KEY (user_id, notebook_id, source_id, seq),
-  FOREIGN KEY (source_id, notebook_id, user_id)
-    REFERENCES source (id, notebook_id, user_id) ON DELETE CASCADE
-);
-
-CREATE TABLE chunk (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  source_id uuid NOT NULL,
-  seq integer NOT NULL,
-  locator jsonb NOT NULL,
-  heading_path text NOT NULL DEFAULT '',
-  body text NOT NULL,
-  search tsvector GENERATED ALWAYS AS
-    (to_tsvector('english'::regconfig, heading_path || ' ' || body)) STORED,
-  embedding vector(768),
-  embedding_model text,
-  FOREIGN KEY (source_id, notebook_id, user_id)
-    REFERENCES source (id, notebook_id, user_id) ON DELETE CASCADE,
-  UNIQUE (user_id, notebook_id, source_id, seq),
-  UNIQUE (id, notebook_id, user_id)
-);
-CREATE INDEX chunk_scope ON chunk (user_id, notebook_id, source_id);
-
-CREATE TABLE conversation (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  source_ids uuid[] NOT NULL,
-  FOREIGN KEY (notebook_id, user_id) REFERENCES notebook (id, user_id) ON DELETE CASCADE,
-  UNIQUE (id, notebook_id, user_id)
-);
-
-CREATE TABLE message (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  conversation_id uuid NOT NULL,
-  created_at timestamptz NOT NULL DEFAULT now(),
-  role text NOT NULL CHECK (role IN ('user','assistant')),
-  outcome text CHECK (outcome IN ('answered','partial','not_in_material','error')),
-  body jsonb NOT NULL,
-  FOREIGN KEY (conversation_id, notebook_id, user_id)
-    REFERENCES conversation (id, notebook_id, user_id) ON DELETE CASCADE,
-  UNIQUE (id, notebook_id, user_id)
-);
-
-CREATE TABLE study_item (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  kind text NOT NULL CHECK (kind IN ('quiz','deck','guide')),
-  source_ids uuid[] NOT NULL,
-  body jsonb NOT NULL,
-  FOREIGN KEY (notebook_id, user_id) REFERENCES notebook (id, user_id) ON DELETE CASCADE,
-  UNIQUE (id, notebook_id, user_id)
-);
-
-CREATE TABLE attempt (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  study_item_id uuid NOT NULL,
-  responses jsonb NOT NULL,
-  score real,
-  FOREIGN KEY (study_item_id, notebook_id, user_id)
-    REFERENCES study_item (id, notebook_id, user_id) ON DELETE CASCADE
-);
-
-CREATE TABLE citation (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  message_id uuid,
-  study_item_id uuid,
-  part text NOT NULL,                   -- claim, question or card id within body
-  chunk_id uuid,                        -- NULL once the source is deleted
-  source_title text NOT NULL,
-  locator jsonb NOT NULL,
-  quote text NOT NULL,
-  CHECK (num_nonnulls(message_id, study_item_id) = 1),
-  FOREIGN KEY (message_id, notebook_id, user_id)
-    REFERENCES message (id, notebook_id, user_id) ON DELETE CASCADE,
-  FOREIGN KEY (study_item_id, notebook_id, user_id)
-    REFERENCES study_item (id, notebook_id, user_id) ON DELETE CASCADE,
-  FOREIGN KEY (chunk_id, notebook_id, user_id)
-    REFERENCES chunk (id, notebook_id, user_id) ON DELETE SET NULL (chunk_id)
-);
-
-CREATE TABLE job (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  endpoint_id uuid,                     -- not needed for text-only ingestion
-  kind text NOT NULL CHECK (kind IN ('ingest','quiz','deck','guide')),
-  payload jsonb NOT NULL,
-  checkpoint jsonb NOT NULL DEFAULT '{}',
-  state text NOT NULL DEFAULT 'queued'
-    CHECK (state IN ('queued','running','done','failed','cancelled')),
-  attempts integer NOT NULL DEFAULT 0,
-  run_after timestamptz NOT NULL DEFAULT now(),
-  created_at timestamptz NOT NULL DEFAULT now(),
-  lease_hash bytea UNIQUE,
-  lease_until timestamptz,
-  error text,
-  FOREIGN KEY (notebook_id, user_id) REFERENCES notebook (id, user_id) ON DELETE CASCADE,
-  FOREIGN KEY (endpoint_id, user_id)
-    REFERENCES endpoint (id, user_id) ON DELETE SET NULL (endpoint_id)
-);
-```
+- A source is `uploading` until finished; nothing lists, searches or ingests it. Then `queued`,
+  `processing`, `ready` or `failed`, with a student-worded `error` when failed.
+- Messages are numbered: a question `2n`, its answer `2n+1`. Citations are numbered within their
+  message and keep the source title and locator after the source is deleted.
+- Endpoints have a `revision` the database bumps on every update, for compare-and-set.
+- Jobs have a real `source_id`, and separate `failures` and `waits` counters.
 
 ### Isolation
 
-```sql
-CREATE FUNCTION current_lease() RETURNS job
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
-  SELECT j.* FROM public.job j JOIN public.account a ON a.id = j.user_id
-  WHERE j.lease_hash = sha256(convert_to(nullif(current_setting('app.lease', true), ''), 'UTF8'))
-    AND j.state = 'running' AND j.lease_until > now() AND NOT a.disabled
-$$;
-
-CREATE FUNCTION current_user_id() RETURNS uuid
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
-  SELECT CASE
-    WHEN coalesce(current_setting('app.lease', true), '') <> ''
-      THEN (SELECT user_id FROM public.current_lease())
-    ELSE (
-      SELECT s.user_id FROM public.session s JOIN public.account a ON a.id = s.user_id
-      WHERE s.token_hash =
-              sha256(convert_to(nullif(current_setting('app.session', true), ''), 'UTF8'))
-        AND s.expires_at > now() AND NOT a.disabled)
-  END
-$$;
-
-GRANT EXECUTE ON FUNCTION current_lease(), current_user_id() TO api, worker, gateway;
-
-DO $$
-DECLARE t text;
-BEGIN
-  FOREACH t IN ARRAY ARRAY['private_endpoint_grant','endpoint','notebook','source','source_blob',
-    'segment','chunk','conversation','message','study_item','attempt','citation','job']
-  LOOP
-    EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
-    EXECUTE format('CREATE POLICY own ON %I USING (user_id = (SELECT current_user_id()))', t);
-  END LOOP;
-
-  -- A lease reaches one notebook, not all of that user's notebooks.
-  FOREACH t IN ARRAY ARRAY['source','source_blob','segment','chunk','conversation','message',
-    'study_item','attempt','citation']
-  LOOP
-    EXECUTE format($p$CREATE POLICY lease_notebook ON %I AS RESTRICTIVE
-      USING (coalesce(current_setting('app.lease', true), '') = ''
-             OR notebook_id = (SELECT notebook_id FROM current_lease()))$p$, t);
-  END LOOP;
-END $$;
-
-CREATE POLICY lease_notebook ON notebook AS RESTRICTIVE
-  USING (coalesce(current_setting('app.lease', true), '') = ''
-         OR id = (SELECT notebook_id FROM current_lease()));
-
-CREATE POLICY lease_endpoint ON endpoint AS RESTRICTIVE
-  USING (coalesce(current_setting('app.lease', true), '') = ''
-         OR id = (SELECT endpoint_id FROM current_lease()));
-```
+- Who the caller is comes only from the credential the transaction sets (`app.session` or
+  `app.lease`), and which credential counts depends on the login role, which a service cannot
+  change: the api uses sessions only, the worker leases only, the gateway a lease if set, else a
+  session. An expired, revoked or forged credential, or a disabled account, is nobody.
+- Row-level security on every content table: your own rows only. A lease reaches its own job's
+  source and that source's parts, segments and chunks, the job, its notebook row and its pinned
+  endpoint, and nothing else: no other source in the same notebook, no conversations.
+- Every direct write by the worker locks its job row first (a statement trigger calls
+  `assert_lease()`), so a worker whose lease ended cannot write, and one that holds it cannot be
+  reclaimed, cancelled or deleted under it.
+- A saved citation is re-checked by trigger: its chunk is in a ready source in the conversation's
+  current selection, and its quote is in that chunk. The title and locator come from the database.
+- A password change or disabling an account deletes every session, by trigger.
+- No service can create schema objects, temporary tables or large objects.
+- **Lock order:** user_lock, notebook, job, source, conversation, chunk/segment/blob, message,
+  citation; endpoint before job. Anything that locks a job or source first holds its notebook.
+  A race test runs worker writes, saves, uploads, cancels and deletes together and sees no deadlock.
 
 ### Grants
 
+Least privilege by column and operation. What is not granted is done through `SECURITY DEFINER`
+functions (section 10) that check the caller. Saved messages and citations are immutable to every
+service. Nothing chooses a primary key except the gateway, which generates endpoint ids itself, so
+no unique key reveals another user's rows.
+
 | Table | auth | api | worker | gateway |
 |---|---|---|---|---|
-| account | select, insert, update password | - | - | - |
-| invite | select, update `used_at` | - | - | - |
+| account | select, insert login and hash, update hash | - | - | - |
+| invite, password_reset | select, update `used_at` | - | - | - |
 | session | select, insert, delete | - | - | - |
 | private_endpoint_grant | - | - | - | select |
-| endpoint | - | select, excluding key columns | - | all |
-| notebook | - | all | select | - |
-| source | - | all | select, update status | - |
-| source_blob | - | select, insert | select | - |
-| segment, chunk | - | select | all | - |
-| conversation, message, attempt | - | all | - | - |
-| study_item, citation | - | all | select, insert | - |
-| job | - | select except lease; insert only user, notebook, endpoint, kind, payload | through functions only | - |
+| endpoint | - | select, no key columns | - | select, insert, update except revision and owner, delete |
+| notebook | - | select, insert name, update name | - | - |
+| source | - | select, update title and label | select, update page counts | - |
+| source_blob | - | select, insert (while uploading) | select | - |
+| segment, chunk | - | select | select, insert, delete; update chunk embedding | - |
+| conversation | - | select, insert, update title | - | - |
+| message, citation | - | select, insert | - | - |
+| study_item, attempt | - | select | - | - |
+| job | - | select, no lease columns | select own job, no lease columns | - |
 
 ## 10. Job queue
 
-A job is a row in `job`. The worker has no direct table access to it and uses these
-`SECURITY DEFINER` functions, whose execute grants are limited to the role shown.
+A job is a row in `job`. State changes go through these `SECURITY DEFINER` functions, executable
+only by the role shown. Errors are SQLSTATEs that `yn-pg` maps to the shared `Error`.
 
 | Function | Role | Behavior |
 |---|---|---|
-| `claim_job()` | worker | Returns a new random lease token for one eligible job |
-| `current_lease()` | worker | Returns the leased job, including payload and checkpoint |
-| `assert_lease()` | worker | Locks the job row; errors if the lease is not live |
+| `start_upload`, `finish_upload` | api | Open an upload; finish it: hash, duplicate rule, quota, queue the job |
+| `delete_source`, `delete_notebook` | api | Lock jobs before what they reach, then delete |
+| `cancel_job(id)` | api | The user's unfinished job; its source fails with "Cancelled." |
+| `next_exchange(conversation)` | api | Reserves the next question and answer numbers |
+| `claim_job()` | worker | A new random lease token for one eligible job, or nothing |
 | `renew_lease()` | worker | Extends by 2 minutes; called every 30 seconds |
 | `save_checkpoint(jsonb)` | worker | Records progress |
-| `release_job(delay, error)` | worker | Requeues with backoff |
-| `finish_job(state, error)` | worker | Marks done or failed and clears the lease |
-| `cancel_job(id)` | api | Only for the current user's job |
+| `release_job(why)` | worker | `waiting`, `failed` or `shutdown`, below |
+| `ingest_start`, `ingest_publish`, `ingest_fail` | worker | Source and job states, together |
+| `sweep_uploads()` | worker | Deletes uploads idle for an hour |
 
 **Claiming.** Eligible means queued and due, or running with an expired lease, for an enabled user
-with fewer than 2 live jobs. Prefer users with the fewest running jobs, then the oldest job. Select
-with `FOR UPDATE SKIP LOCKED`. A short transaction-level advisory lock makes the per-user count safe
-with several workers.
+with fewer than 2 live jobs. Prefer users with the fewest running jobs, then the oldest due job.
+Claims for one user are serialized by that user's `user_lock` row with `SKIP LOCKED`; no service
+can take that lock, and nothing relies on an advisory lock, which any role could take.
 
-**Crashes.** Every result write calls `assert_lease()` in the same transaction and saves the
-checkpoint with it, so a worker that lost its lease cannot commit. Jobs may repeat a model call, but
-not a saved result. Five crashes fail the job. An offline endpoint does not count toward that.
+**Retries.** A failed attempt counts toward 5 failures, after which the job and its source fail
+with "This file couldn't be processed. Try uploading it again." An expired lease (a stopped
+worker) counts as a failure. An offline dependency waits with backoff (5 s doubling to 5 minutes)
+and never fails the job. Shutdown requeues immediately and counts nothing.
+
+**Crashes.** Every worker write holds the job row, so a worker that lost its lease cannot commit.
+Jobs may repeat a model call, but not a saved result.
 
 ## 11. Ingestion
 
 ```
 upload
-  |  api: check type and size, hash, save file + job in one transaction
+  |  api: check type and size, stream parts in short transactions,
+  |       then finish: hash, duplicate rule, quota and job together
   v
 parse ----------------- worker -> parser
   |
@@ -694,12 +495,17 @@ save, then show: answered | partial | not in your material
   question, such as applying a lecture formula to a new problem. Every premise needs its own
   citation, and the steps are shown. Arithmetic, algebra and logic are allowed; outside facts,
   formulas and constants are not. The UI labels the claim "Worked out from your material".
-- **Quote check:** the alias was issued in this request, and the quote has at least 15 characters
-  or is a whole line, and occurs in the passage after normalizing Unicode, whitespace and line-break
-  hyphens. No fuzzy match.
+- **Quote check:** the alias was issued in this request, and the quote occurs in the passage after
+  NFC and a short list of safe folds (ligatures, full-width forms, ellipsis), whitespace and
+  line-break hyphens. No fuzzy match. Both ends must fall on boundaries from an allow-list, so a
+  quote cannot drop a sign, negation, digit group or exponent (`¬P`, `2 500`, `N^2`). A quote under
+  15 characters must be a whole line with real content: an equation or a word of 6 or more letters.
+  The saved and displayed quote is the passage's own text, widened to its sentence (at most 400
+  bytes each side), so a truncated "should not" cannot be shown.
 - **Verifier:** fresh context containing only claims, steps, cited passages and the question (for
   its given values, never as evidence). A derived claim passes only if every step follows. A missing verdict means
-  unsupported. If the call fails, show an error and publish nothing.
+  unsupported. A truncated or unparseable reply is retried once; then an error, and nothing is
+  saved.
 - **History:** resolves references only. It is never evidence.
 - **Streaming:** progress only. Unverified draft text is never displayed.
 - **Parameters:** low temperature and no presence or repetition penalty, which would harm exact
@@ -748,8 +554,13 @@ that does not exist.
 | Using another user's endpoint or local model | Owner lookup, pinned jobs, per-user private grants |
 | Probing the internal network through a URL | Gateway address checks, pinned IP, no redirects |
 | Instructions inside a document | No tools, fixed steps, validated output, verifier |
-| Data leaking through rendered output | No raw HTML or remote images, strict CSP, self-hosted fonts |
+| Data leaking through rendered output | No raw HTML or remote images, strict CSP (the build fails on inline scripts or styles), system fonts |
 | Malicious upload | Isolated parser, child-process limits, `nosniff` on downloads |
+
+Database roles cannot create objects, temporary tables or large objects. Postgres still lets a
+role change its own defaults (`ALTER ROLE ... SET`); with nothing to create, every `SECURITY
+DEFINER` function pinning its `search_path`, and the credential settings made per transaction,
+that changes only that role's own sessions.
 
 What this does not protect against:
 
@@ -758,7 +569,8 @@ What this does not protect against:
 - A compromised auth service can create a session for anyone.
 - A compromised API can act as users who are active during the compromise.
 - A compromised worker can read the notebooks of jobs it is able to claim.
-- A verifier can be wrong. Citations are guaranteed real, interpretations are not.
+- A verifier can be wrong, and a `ChatModel` implementation that lies defeats it. Citations are
+  guaranteed real (checked in code, then again by the database), interpretations are not.
 
 ## 16. Failures and operations
 

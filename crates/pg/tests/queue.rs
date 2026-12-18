@@ -217,3 +217,44 @@ async fn the_claim_path_is_indexed() {
         assert!(plan.contains("Index") && !plan.contains("Seq Scan"), "{filter}: {plan}");
     }
 }
+
+#[tokio::test]
+async fn the_schema_mirrors_the_limits() {
+    use yn_contracts::limits;
+    let db = TestDb::new().await;
+    for waits in 0..20u32 {
+        let secs: f64 = sqlx::query_scalar("SELECT extract(epoch FROM job_backoff($1))::float8")
+            .bind(waits as i32)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(secs, limits::backoff(waits).as_secs_f64(), "backoff({waits})");
+    }
+    let a = db.user().await;
+    let quota: i64 = sqlx::query_scalar("SELECT quota_bytes FROM account WHERE id = $1")
+        .bind(a.id.0)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+    assert_eq!(quota as u64, limits::DEFAULT_QUOTA_BYTES);
+    let source =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../migrations/0001_tables.sql")).unwrap();
+    let blob = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../migrations/0002_isolation.sql"
+    ))
+    .unwrap();
+    let queue =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../migrations/0004_queue.sql")).unwrap();
+    assert!(source.contains(&format!("BETWEEN 0 AND {}", limits::MAX_FILE_BYTES)));
+    assert!(source.contains(&format!("BETWEEN 1 AND {}", limits::BLOB_PART_BYTES)));
+    assert!(blob.contains(&format!("<= {}", limits::MAX_FILE_BYTES)));
+    assert!(queue.contains(&format!(">= {}", limits::UPLOADS_PER_USER)));
+    assert!(queue.contains(&format!("failures + 1 >= {}", limits::MAX_JOB_FAILURES)));
+    assert!(queue.contains(&format!("interval '{} s'", limits::LEASE_TTL.as_secs())));
+    assert!(queue.contains(&format!(
+        "interval '{} hour'",
+        limits::UPLOAD_ABANDONED_AFTER.as_secs() / 3600
+    )));
+    assert!(queue.contains(&format!(">= {}", limits::JOBS_PER_USER)));
+}
