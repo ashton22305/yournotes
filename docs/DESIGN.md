@@ -18,7 +18,9 @@ A student can:
 7. Keep many conversations in a notebook.
 8. Delete conversations, files and notebooks.
 
-Added in the MVP:
+An admin can manage accounts from an admin dashboard (still to be designed).
+
+Included in the MVP, but not this first pass:
 
 - Type notes in a notebook.
 - Add links to outside resources, which are read like files.
@@ -806,8 +808,7 @@ For the first pass:
 - **First request after idle.** Apps that scale to zero start slowly. Keeping
   some running uses credit. To be measured.
 - **Models.** How they are added, chosen and remembered. Not to be assumed; to be discussed.
-- **Admin dashboard.** Accounts must be deletable. If that and other admin tasks move to a web
-  dashboard, it needs its own design: who is an admin, which service does the work, and what it
+- **Admin dashboard.** Part of the first pass. It needs its own design: who is an admin, which service does the work, and what it
   may see.
 
 To verify on Azure:

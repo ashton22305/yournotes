@@ -1,7 +1,8 @@
 # Contracts
 
 What the services promise each other and the browser. [`DESIGN.md`](DESIGN.md) says why. Nothing
-here is built. The scope is the first pass. Values are starting points.
+here is built. The scope is the first pass. Values are starting points. The admin dashboard is part
+of it and not yet specified here. Notes and links are in the MVP, but not this first pass.
 
 ## Who may call what
 
