@@ -58,7 +58,6 @@ question box is replaced by one sentence and a link to Settings.
 - A derived claim carries the words "Worked out from your material" and its steps in a `details`.
 - `not_in_material`: "Your material doesn't cover this." in normal text. It is not an error.
 - `partial`: one line before the claims: "Your material only covers part of this."
-- `keyword_only`: one secondary line: "Search was limited, so this may have missed something."
 - `incomplete`: one line, separate from `partial`: "Some of the answer couldn't be verified and was
   left out." Both lines can appear.
 - `skipped_sources`: one secondary line naming them: "Not ready yet, so not used: Lecture 5." A

@@ -146,7 +146,7 @@ A filled diamond means "belongs to": deleting the owner deletes it. A citation o
 | file | notebook | id, title, label, type, size, status, error, job, pages, created |
 | job | file | id, kind, state, progress (parsed, chunks total, chunks embedded), error |
 | conversation | notebook | id, title, created |
-| message | conversation | id, role, question text, outcome, refusal, claims, citations, incomplete, files not ready, keyword only, created |
+| message | conversation | id, role, question text, outcome, refusal, claims, citations, incomplete, files not ready, created |
 | claim | message | id, text, kind (`stated` or `derived`), steps, numbers of the citations it uses |
 | citation | message | number, file id (empty once the file is deleted), file title, location |
 
@@ -160,7 +160,7 @@ one.
 |---|---|---|
 | gateway chat | api, worker | messages, max tokens, temperature, optional JSON schema; returns content and whether it was cut off. The api sends the session and model; the worker sends its lease |
 | parser | worker | file bytes; returns text per page with how much was unreadable or image |
-| embedding API | api, worker | OpenAI-compatible; 768 dimensions |
+| embedding API | api, worker | OpenAI-compatible; returns vectors of whatever size the model uses |
 | queue message | api, maintenance to worker | the job id only |
 
 No internal route is reachable through the proxy.
@@ -202,5 +202,8 @@ dashboard; the file gives the default. The values below are the defaults.
 
 ## Logs
 
-Ids, stages, timings and token counts only. Never document text, questions, answers, tokens or
-keys.
+One JSON line per event: `time`, `level`, `service`, `event`, `request_id`, and where relevant
+`account_id`, `file_id`, `duration_ms`, `error_code`. Never document text, questions, answers,
+tokens or keys. The request id travels between services and in queue messages.
+
+Audit records: time, admin, action, account acted on.

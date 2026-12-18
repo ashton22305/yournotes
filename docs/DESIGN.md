@@ -7,10 +7,21 @@ grounded answers, quizzes, flashcards and study guides, with citations to the or
 
 ## Features in the first pass
 
+The first pass takes PDF files only. The MVP adds other types:
+
+| Types | A citation points to |
+|---|---|
+| Word, PowerPoint: converted to PDF on upload, original kept for download | page or slide |
+| Plain text, Markdown | heading or line |
+| Images, scans, handwriting (needs a model that reads images) | image or page |
+| Spreadsheets | sheet and rows |
+
+Audio and video are out of scope.
+
 A student can:
 
 1. Sign in with an account the admin created.
-2. Add their own chat model.
+2. Use the shared chat model, or add their own.
 3. Make notebooks and add PDF files to them.
 4. Ask questions about a notebook. Every question searches all its files.
 5. Get an answer made only from those files, or be told they don't cover the question.
@@ -33,15 +44,14 @@ After the MVP: the model creates and changes notes, and possibly files. What it 
 same rules as an answer (only what the user's material supports, cited and checked), and answers may
 draw on it.
 
-Later: scans and handwriting, Office files, quizzes, flashcards, study guides and export (section
-18).
+Also in the MVP: quizzes, flashcards, study guides and export (section 18).
 
 ## 1. Decisions
 
 | Topic | Decision |
 |---|---|
 | Deployment | Docker Compose locally for development and testing; Azure for the cloud. Multi-user, invite-only |
-| Chat model | **Outside Docker.** Each user brings an OpenAI-compatible endpoint |
+| Chat model | A shared default provided by the operator, and users may add their own |
 | Backend | Rust and Axum: separate `auth`, `api`, `worker` and `gateway` processes |
 | Frontend | Static Astro pages with Svelte components, under a strict CSP |
 | Database | Postgres 17 with pgvector |
@@ -63,13 +73,14 @@ Later: scans and handwriting, Office files, quizzes, flashcards, study guides an
 1. Every displayed claim cites a source or note, and a location in it, in the user's notebook. A
    derived claim is labelled and cites every premise.
 2. Code enforces grounding. Prompts are never the only control.
-3. A user's endpoint is used only for that user. There is no fallback endpoint.
+3. A user's own endpoint is used only for that user. A question is never silently moved from one
+   model to another.
 4. No service accepts a user id as proof of identity.
 5. "Not in your material" is a normal result. A failure is never reported as one. That includes an
    answer whose claims all fail checking.
 6. Uploaded files and model output are untrusted.
-7. Material leaves the installation only for the owner's browser, their configured model, or the
-   operator's embedding provider.
+7. Material leaves the installation only for the owner's browser, the chat model used for their
+   question (their own or the shared one), or the operator's embedding provider.
 
 ## 3. Architecture
 
@@ -263,9 +274,12 @@ The only service that reads model keys or connects to a model. It has two listen
 - The api (questions) and worker (chunks) send text to an OpenAI-compatible embeddings endpoint.
   The operator sets its URL, model and key. Students never choose it.
 - Locally it may be a small model in a Compose container, so no key is needed.
-- **If down:** questions fall back to keyword search; file processing waits.
-- Vectors from different models cannot be compared. Changing model means re-indexing everything,
-  and the model must give the 768 dimensions the database expects.
+- **If down:** questions fail with a retryable error, with no fallback to keyword search; file
+  processing waits.
+- The vector size is not fixed in the design or the schema: it is whatever the configured model
+  returns. Each chunk records its model and size.
+- Vectors from different models cannot be compared. Changing model means re-indexing everything.
+  The relevance gate (section 12) depends on the model too, so its threshold is configurable.
 
 ### maintenance
 
@@ -378,7 +392,12 @@ bypass RLS.
 The gateway has two listeners. The proxy routes only to endpoint management. Model calls use an
 internal listener, and the proxy strips any client-supplied internal credential headers.
 
-## 8. User-provided endpoints
+## 8. Chat models
+
+There is a shared default model, provided by the operator, and users may add their own. Each user's use
+of the shared model has a 5-hour limit and a daily limit; users' own models are not counted. How
+the shared one is configured and chosen is not designed yet (section 20). The rest of this
+section covers users' own models.
 
 ### Setup
 
@@ -482,8 +501,7 @@ A file never changes after upload. A file's status goes `uploading` -> `queued` 
 `segment` is what was read from each page; `chunk` is how that text is cut for search. They are
 separate so that text which is expensive to read (a scan) is not read again to re-cut it.
 
-A **location** is a page number. Office files, later, use a slide number, or a heading and
-paragraph.
+A **location** is a page number in the first pass. Other file types are listed under Features.
 
 ### Conversations and answers
 
@@ -594,16 +612,17 @@ parse ----------------- worker -> parser
                                                 save and mark ready
 ```
 
-- **Parser:** converts a file into text with locations; it is not an LLM. Start with pypdfium2,
-  python-docx and python-pptx. Each file gets a child process with time and memory limits, so a bad
+- **Parser:** converts a file into text with locations; it is not an LLM. Start with pypdfium2.
+  Each file gets a child process with time and memory limits, so a bad
   file cannot take down the service.
-- **Locations:** PDFs cite pages and PPTX cites slides. DOCX has no stable pages, so it cites
-  heading and paragraph.
+- **Word and PowerPoint (MVP):** a converter such as LibreOffice turns them into PDF, so they are
+  read, shown and cited like any PDF. It is sandboxed like the parser. The original is kept for
+  download. To check: that hidden slides don't shift slide numbers.
 - **Vision triggers:** under 50 characters, over 5% unreadable characters, or an image covering
   over half the page. These are starting values. Transcriptions are labelled in the UI.
 - **Chunks:** target 350 tokens, maximum 500, no overlap. Never cross a slide, and never split a
   table row or equation. Neighbors are fetched at answer time.
-- **Local embedder:** nomic-embed-text-v1.5, 146 MB as Q8 GGUF, 768 dimensions, on llama.cpp. Baked into
+- **Local embedder:** nomic-embed-text-v1.5, 146 MB as Q8 GGUF, on llama.cpp. Baked into
   the image because the container has no internet. Use its `search_document:` and `search_query:`
   prefixes. Changing the embedding model requires re-indexing; changing the chat model does not.
 - **Until vision exists:** a flagged page keeps and indexes whatever text it has. A file with no text at all fails.
@@ -652,7 +671,8 @@ save, then show: answered | partial | not in your material
   Keyword terms are OR-joined, because requiring every word of a question loses good matches.
   Combine with reciprocal rank fusion, `sum(1 / (60 + rank))`.
 - **Gate:** refuse only when best cosine similarity is low *and* there is no keyword match. It is
-  deliberately loose. Fused rank is not a relevance score. Steps 6-8 are the strict checks.
+  deliberately loose, and the similarity threshold is a setting, because it differs between
+  embedding models. Fused rank is not a relevance score. Steps 6-8 are the strict checks.
 - **Draft schema:**
 
   ```json
@@ -756,14 +776,28 @@ What this does not protect against:
 | Queue message lost | Maintenance sends it again |
 | File store down | Upload, download and file processing fail; chat still works |
 | API down | Running jobs continue |
-| Embedding API down | Chat uses keyword search and says so; ingestion waits |
+| Embedding API down | Questions fail with a retryable error; ingestion waits |
 | Parser crashes | That file is retried once, then fails |
 | API restarts during an answer | Nothing is published; the user retries |
 
 - Migrations run once before the services start.
 - On Azure, set a budget alert.
-- Logs contain ids, stages, timings and token counts, never content, tokens or keys.
 - Back up the database and the file store together. Store the gateway master key separately.
+
+### Logging
+
+- Every service writes one JSON line per event to standard output. Locally, read it with
+  `docker compose logs`. On Azure, Container Apps sends it to a Log Analytics workspace. No code
+  depends on Azure.
+- Every line has the time, level, service, event name and request id, and where relevant the account
+  id, file id, duration and error code.
+- The request id is created at the proxy and passed to every service, including in queue messages.
+- Events: each finished request, each call to a model or the embedding API, each job state change and
+  every error.
+- Never logged: document text, questions, answers, tokens or keys.
+- Logs are kept 30 days.
+- Admin actions are also recorded in an audit table in the database, kept until deleted.
+- Alerts, dashboards and tracing are not included yet.
 
 ## 17. Testing
 
@@ -802,7 +836,7 @@ If the retrieval target is missed, improve chunking and keyword ranking, then co
 | 4 | Queue, worker, text-PDF ingestion | Killing the worker mid-file resumes correctly |
 | 5 | Retrieval and evaluation runner | Recall target met |
 | 6 | Verified Q&A and basic UI | **First pass:** grounding targets met |
-| 7 | Vision, Office files, notes, links, study tools, export | **MVP** |
+| 7 | Vision, other file types, notes, links, study tools, export | **MVP** |
 | 7a | Azure deployment | The same images pass the same tests on Azure |
 | 8 | Spaced repetition, OIDC, packaged releases, multilingual, possibly subscriptions | Later |
 
@@ -811,7 +845,7 @@ Audio is out of scope.
 ## 19. Possible later: paid subscriptions
 
 Not in the MVP and not yet designed. The idea is a Stripe-billed subscription that includes model
-access through an API, for users who don't bring their own model.
+access through an API.
 
 It would be a separate service run by the yournotes operator, because provider and Stripe secrets
 cannot ship in a self-hosted install. To an installation it would be one more OpenAI-compatible
@@ -828,7 +862,9 @@ For the first pass:
 - **Container registry.** Which one.
 - **First request after idle.** Apps that scale to zero start slowly. Keeping
   some running uses credit. To be measured.
-- **Models.** How they are added, chosen and remembered. Not to be assumed; to be discussed.
+- **Chat models.** Decided: a shared default plus users' own. To decide: who configures the shared
+  one and where, what the 5-hour and daily limits count and their values, how a user picks, and what happens when a model is too
+  weak or unavailable.
 
 To verify on Azure:
 
