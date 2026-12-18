@@ -20,5 +20,8 @@ time.workspace = true
 unicode-normalization.workspace = true
 uuid.workspace = true
 
+[dev-dependencies]
+tokio.workspace = true
+
 [lints]
 workspace = true

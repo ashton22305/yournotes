@@ -215,8 +215,19 @@ pub enum Role {
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Answered,
+    /// The material covers part of the question.
     Partial,
     NotInMaterial,
+}
+
+/// Why an answer is "not in your material".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    /// Retrieval found nothing relevant enough to try.
+    BelowGate,
+    /// The model read the passages and said they do not answer it.
+    ModelDeclined,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

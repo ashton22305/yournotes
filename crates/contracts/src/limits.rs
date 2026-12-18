@@ -22,6 +22,7 @@ pub const GATE_MIN_SIMILARITY: f32 = 0.35;
 pub const MIN_QUOTE_CHARS: usize = 15;
 pub const MAX_QUESTION_CHARS: usize = 4000;
 pub const MIN_CONTEXT_TOKENS: u32 = 4096;
+pub const VERIFY_MAX_TOKENS: u32 = 400;
 
 pub const SESSION_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub const INVITE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);

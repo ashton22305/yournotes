@@ -46,6 +46,9 @@ pub enum Error {
     /// The message is safe to show and never echoes an upstream body.
     #[error("{message}")]
     Upstream { dependency: Dependency, message: String },
+    /// Every claim of an answer failed checking. Retryable; nothing is saved.
+    #[error("Couldn't produce an answer I could verify.")]
+    Unverified,
     /// For logs only. Must not contain document text, tokens or keys.
     #[error("internal error")]
     Internal(String),
@@ -72,7 +75,7 @@ impl Error {
             Self::Invalid(_) => 422,
             Self::RateLimited => 429,
             Self::Internal(_) => 500,
-            Self::Upstream { .. } => 502,
+            Self::Upstream { .. } | Self::Unverified => 502,
             Self::Unavailable(_) => 503,
         }
     }
@@ -89,12 +92,13 @@ impl Error {
             Self::RateLimited => "rate_limited",
             Self::Internal(_) => "internal",
             Self::Upstream { .. } => "upstream",
+            Self::Unverified => "unverified",
             Self::Unavailable(_) => "unavailable",
         }
     }
 
     pub fn retryable(&self) -> bool {
-        matches!(self, Self::RateLimited | Self::Unavailable(_))
+        matches!(self, Self::RateLimited | Self::Unavailable(_) | Self::Unverified)
     }
 
     pub fn body(&self) -> ErrorBody {
@@ -132,6 +136,7 @@ impl Error {
             ("too_large", _) => Self::TooLarge,
             ("invalid", _) => Self::Invalid(message),
             ("rate_limited", _) => Self::RateLimited,
+            ("unverified", _) => Self::Unverified,
             ("unavailable", Some(d)) => Self::Unavailable(d),
             ("upstream", Some(dependency)) => Self::Upstream { dependency, message },
             _ => Self::Internal(message),
