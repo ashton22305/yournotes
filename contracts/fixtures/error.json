@@ -1,0 +1,6 @@
+{
+  "code": "unavailable",
+  "message": "Your model isn't responding.",
+  "retryable": true,
+  "dependency": "chat_model"
+}

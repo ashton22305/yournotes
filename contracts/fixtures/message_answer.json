@@ -1,0 +1,45 @@
+{
+  "id": "00000000-0000-4000-8000-000000000007",
+  "role": "assistant",
+  "text": null,
+  "outcome": "partial",
+  "keyword_only": false,
+  "created_at": "2026-12-18T12:00:00Z",
+  "claims": [
+    {
+      "id": "a1",
+      "text": "Cells divide in four phases.",
+      "kind": "stated",
+      "steps": [],
+      "citations": [
+        {
+          "source_id": "00000000-0000-4000-8000-000000000003",
+          "source_title": "Lecture 4",
+          "locator": {
+            "page": 12
+          },
+          "quote": "Cells divide in four phases."
+        }
+      ]
+    },
+    {
+      "id": "a2",
+      "text": "Two divisions involve eight phases.",
+      "kind": "derived",
+      "steps": [
+        "Each division has 4 phases.",
+        "2 x 4 = 8"
+      ],
+      "citations": [
+        {
+          "source_id": "00000000-0000-4000-8000-000000000003",
+          "source_title": "Lecture 4",
+          "locator": {
+            "page": 12
+          },
+          "quote": "Cells divide in four phases."
+        }
+      ]
+    }
+  ]
+}

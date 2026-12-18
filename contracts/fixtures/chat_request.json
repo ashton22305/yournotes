@@ -1,0 +1,16 @@
+{
+  "messages": [
+    {
+      "role": "system",
+      "content": "Reply with JSON."
+    }
+  ],
+  "max_tokens": 600,
+  "temperature": 0.0,
+  "format": {
+    "name": "verdicts",
+    "schema": {
+      "type": "object"
+    }
+  }
+}

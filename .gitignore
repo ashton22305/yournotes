@@ -1,0 +1,8 @@
+/target/
+node_modules/
+.astro/
+/web/dist/
+__pycache__/
+.pytest_cache/
+.env
+/deploy/secrets/

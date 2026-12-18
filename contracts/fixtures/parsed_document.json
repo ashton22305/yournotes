@@ -1,0 +1,11 @@
+{
+  "producer": "pypdfium2",
+  "pages": [
+    {
+      "number": 1,
+      "text": "Mitosis\nCells divide in four phases.",
+      "unreadable_ratio": 0.0,
+      "image_ratio": 0.25
+    }
+  ]
+}

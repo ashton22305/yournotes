@@ -1,0 +1,27 @@
+[package]
+name = "yn-evals"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+yn-contracts.workspace = true
+
+[dev-dependencies]
+yn-contracts = { workspace = true, features = ["mocks"] }
+mockall.workspace = true
+wiremock.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "yn-eval"
+path = "src/main.rs"

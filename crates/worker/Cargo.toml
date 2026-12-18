@@ -1,0 +1,19 @@
+[package]
+name = "yn-worker"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+futures.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+yn-contracts.workspace = true
+
+[dev-dependencies]
+yn-contracts = { workspace = true, features = ["mocks"] }
+mockall.workspace = true
+
+[lints]
+workspace = true

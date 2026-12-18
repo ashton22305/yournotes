@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# The only way to build and test. Everything runs in memory-capped containers, one at a time,
+# so that parallel work cannot exhaust a small machine.
+#
+#   scripts/dev cargo <args...>     offline cargo, no network
+#   scripts/dev dbtest <args...>    cargo, next to a disposable Postgres
+#   scripts/dev fetch               download Rust dependencies (needs network)
+#   scripts/dev npm <args...>       offline npm in web/
+#   scripts/dev npm-install         install web dependencies from the lockfile (needs network)
+#   scripts/dev parser-test         build and test the parser image
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cache="${YN_DEV_CACHE:-$HOME/.cache/yournotes}"
+rust=rust-yn-dev
+node=node:24-trixie-slim
+pg=pgvector/pgvector:pg17
+docker=(docker)
+docker info >/dev/null 2>&1 || docker=(sudo docker)
+
+mkdir -p "$cache/cargo" "$cache/target" "$cache/npm"
+exec 9>"$cache/build.lock"
+flock -w 1500 9 || { echo "gave up waiting for the build lock" >&2; exit 75; }
+
+if ! "${docker[@]}" image inspect "$rust" >/dev/null 2>&1; then
+  "${docker[@]}" build -q -t "$rust" - >/dev/null <<'EOF'
+FROM rust:1-slim-trixie
+RUN rustup component add rustfmt clippy
+EOF
+fi
+
+run_rust() {
+  local net="$1"; shift
+  timeout --foreground 900 "${docker[@]}" run --rm --init --network "$net" \
+    --memory 750m --memory-swap 750m --cpus 3 --pids-limit 512 \
+    --user "$(id -u):$(id -g)" \
+    -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
+    -e CARGO_BUILD_JOBS=2 -e CARGO_TERM_COLOR=never -e RUST_TEST_THREADS=4 \
+    ${YN_TEST_DATABASE_URL:+-e YN_TEST_DATABASE_URL="$YN_TEST_DATABASE_URL"} \
+    -v "$cache/cargo:/cargo" -v "$cache/target:/target" -v "$root:/w" -w /w \
+    "$rust" "$@"
+}
+
+command="${1:-}"
+shift || true
+case "$command" in
+  fetch) run_rust bridge cargo fetch ;;
+  cargo)
+    if [ "$1" = fmt ]; then run_rust none cargo "$@"; else run_rust none cargo "$1" --offline "${@:2}"; fi
+    ;;
+  dbtest)
+    name="yn-devdb-$$"
+    cleanup() {
+      "${docker[@]}" rm -f "$name" >/dev/null 2>&1 || true
+      "${docker[@]}" network rm "$name" >/dev/null 2>&1 || true
+    }
+    trap cleanup EXIT
+    "${docker[@]}" network create --internal \
+      -o com.docker.network.bridge.gateway_mode_ipv4=isolated "$name" >/dev/null
+    "${docker[@]}" run -d --name "$name" --network "$name" --network-alias db \
+      --memory 256m --memory-swap 256m --tmpfs /var/lib/postgresql/data:size=200m \
+      -e POSTGRES_PASSWORD=test "$pg" \
+      -c shared_buffers=16MB -c fsync=off -c max_connections=100 >/dev/null
+    ready=
+    for _ in $(seq 120); do
+      if "${docker[@]}" exec "$name" pg_isready -q -h 127.0.0.1 -U postgres; then ready=1; break; fi
+      sleep 0.5
+    done
+    [ -n "$ready" ] || { echo "test Postgres did not start" >&2; exit 1; }
+    YN_TEST_DATABASE_URL=postgres://postgres:test@db/postgres run_rust "$name" cargo "$1" --offline "${@:2}"
+    ;;
+  npm | npm-install)
+    net=none
+    args=("$@")
+    if [ "$command" = npm-install ]; then net=bridge; args=(ci --no-audit --no-fund); fi
+    timeout --foreground 600 "${docker[@]}" run --rm --init --network "$net" \
+      --memory 700m --memory-swap 700m --cpus 2 --pids-limit 512 \
+      --user "$(id -u):$(id -g)" -e HOME=/tmp -e npm_config_cache=/npm \
+      -e ASTRO_TELEMETRY_DISABLED=1 -e NODE_OPTIONS=--max-old-space-size=512 \
+      -v "$cache/npm:/npm" -v "$root/web:/w" -w /w "$node" npm "${args[@]}"
+    ;;
+  parser-test)
+    "${docker[@]}" build -q --target test -t yn-parser-test "$root/services/parser" >/dev/null
+    timeout --foreground 300 "${docker[@]}" run --rm --init --network none \
+      --memory 400m --memory-swap 400m --cpus 2 yn-parser-test
+    ;;
+  *) sed -n '2,11p' "${BASH_SOURCE[0]}" >&2; exit 2 ;;
+esac
