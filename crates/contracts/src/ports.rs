@@ -110,8 +110,8 @@ pub trait SourceStore: Send + Sync {
     /// 2. append each `BLOB_PART_BYTES` part in its own transaction, checking the session
     /// 3. finalise atomically: hash, duplicate rule, quota again, status `queued`, ingest job
     ///
-    /// A stream error, a dead session or an idle client deletes the partial upload and is
-    /// returned (stream errors unchanged). Duplicate of a ready, queued or processing file in
+    /// A stream error, a dead session, an idle client or a refused finalise deletes the partial
+    /// upload and is returned (stream errors unchanged). Duplicate of a ready, queued or processing file in
     /// this notebook: `Conflict("That file is already in this notebook.")`. A failed or
     /// cancelled copy is replaced. Over `MAX_FILE_BYTES`: `TooLarge`. Over quota:
     /// `Conflict("You've used all your storage. Delete some files first.")`.
