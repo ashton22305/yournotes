@@ -1,226 +1,352 @@
 # yournotes design
 
-**Status: draft 2, 18 Dec 2026. Design only.** The SQL in section 9 was run once on Postgres 17 with
-draft grants and queue functions that are not part of this document. Docker networking, the
-services and grounding quality are untested.
+**Status: draft 4, 18 Dec 2026.** Design only. Nothing is built.
 
 yournotes is a study assistant that answers only from a user's own class material. It generates
 grounded answers, quizzes, flashcards and study guides, with citations to the original.
+
+## Features in the first pass
+
+A student can:
+
+1. Sign in with an account the admin created.
+2. Add their own chat model.
+3. Make notebooks and add PDF files to them.
+4. Ask questions about a notebook. Every question searches all its files.
+5. Get an answer made only from those files, or be told they don't cover the question.
+6. See which file and page each point came from, and open the PDF there.
+7. Keep many conversations in a notebook.
+8. Delete conversations, files and notebooks.
+
+An admin can manage accounts from an admin dashboard: add, disable and delete people, and set
+storage limits. Who is an admin is set in Azure only, never from the dashboard. Usage figures and
+system settings may be added later.
+
+Included in the MVP, but not this first pass:
+
+- Type notes in a notebook.
+- Add links to outside resources, which are read like files.
+
+Answers draw on notes. The user may type anything into a note.
+
+After the MVP: the model creates and changes notes, and possibly files. What it writes follows the
+same rules as an answer (only what the user's material supports, cited and checked), and answers may
+draw on it.
+
+Later: scans and handwriting, Office files, quizzes, flashcards, study guides and export (section
+18).
 
 ## 1. Decisions
 
 | Topic | Decision |
 |---|---|
-| Deployment | Self-hosted with Docker Compose, multi-user, invite-only |
+| Deployment | Docker Compose locally for development and testing; Azure for the cloud. Multi-user, invite-only |
 | Chat model | **Outside Docker.** Each user brings an OpenAI-compatible endpoint |
 | Backend | Rust and Axum: separate `auth`, `api`, `worker` and `gateway` processes |
-| Frontend | Astro, with Svelte islands |
-| Database | Postgres 17 with pgvector, including original files and the job queue |
+| Frontend | Static Astro pages with Svelte components, under a strict CSP |
+| Database | Postgres 17 with pgvector |
+| Files and queue | Azure Blob Storage and Storage Queue; the Azurite emulator locally |
 | Repositories | A shared Rust crate, not processes |
 | Parser | Separate container with no credentials and no network route out |
-| Embeddings | Small model shipped inside Docker |
+| Embeddings | An OpenAI-compatible API chosen by the operator, not tied to Azure. Local setups may run a small model in Compose |
+| Sign-in | Microsoft Entra External ID, in the cloud and locally; a fake provider in tests |
 | Language | English only for now |
 | Derived answers | Allowed, labelled, with every premise cited |
+| Storage | 2 GB per user by default, configurable by the admin |
+| Passwords | Held and reset by Entra External ID, never by us |
 | Subscriptions | Possible later, not in the MVP (section 19) |
 | Reranker | None, unless evaluation shows retrieval needs one |
 | Control flow | Code decides the steps. The model fills in schema-constrained results |
 
 ## 2. Invariants
 
-1. Every displayed claim cites passages in the user's notebook and selected scope. A derived claim
-   is labelled and cites every premise.
+1. Every displayed claim cites a source or note, and a location in it, in the user's notebook. A
+   derived claim is labelled and cites every premise.
 2. Code enforces grounding. Prompts are never the only control.
 3. A user's endpoint is used only for that user. There is no fallback endpoint.
 4. No service accepts a user id as proof of identity.
-5. "Not in your material" is a normal result. A failure is never reported as one.
+5. "Not in your material" is a normal result. A failure is never reported as one. That includes an
+   answer whose claims all fail checking.
 6. Uploaded files and model output are untrusted.
-7. Material leaves the installation only for the owner's browser or configured endpoint.
+7. Material leaves the installation only for the owner's browser, their configured model, or the
+   operator's embedding provider.
 
 ## 3. Architecture
 
-### What runs where
+### Overall
 
 ```
-                              Browser
-                                 |
-                                 | HTTPS
-                                 |
-+=== DOCKER COMPOSE =============|=====================================+
-|                                v                                     |
-|                        +---------------+                             |
-|                        | reverse proxy |                             |
-|                        +-------+-------+                             |
-|                                |                                     |
-|        +---------------+-------+-------+---------------+             |
-|        | /             | /api/auth     | /api          | /api/       |
-|        v               v               v               | endpoints   |
-|  +-----------+   +-----------+   +-----------+         |             |
-|  |    web    |   |   auth    |   |    api    |         |             |
-|  |   Astro   |   |   Axum    |   |   Axum    |         |             |
-|  +-----------+   +-----+-----+   +--+--+--+--+         |             |
-|                        |            |  |  |            |             |
-|                        |            |  |  | chat       |             |
-|                        |            |  |  +---------+  |             |
-|                        |            |  |            |  |             |
-|                        |  +---------+  | embed      |  |             |
-|                        |  |            v            |  |             |
-|                        |  |      +-----------+      |  |             |
-|                        |  |      | embedder  |      |  |             |
-|                        |  |      +-----------+      |  |             |
-|                        |  |            ^            |  |             |
-|                        |  |            | embed      |  |             |
-|                        v  v            |            v  v             |
-|  +-----------+   +-----------+   +-----+-----+   +-----------+       |
-|  |  parser   |   | Postgres  |<--+  worker   +-->|  gateway  |       |
-|  |           |   | + queue   |   |           |   |           |       |
-|  +-----------+   +-----------+   +-----+-----+   +-----+-----+       |
-|        ^                               |               |             |
-|        +-------------------------------+               |             |
-|                      parse                             |             |
-+========================================================|=============+
-                                                         |
-                                  OpenAI-compatible HTTP |
-                                                         |
-  OUTSIDE DOCKER                                         |
-                      +----------------------------------+
-                      |                                  |
-                      v                                  v
-        +---------------------------+      +---------------------------+
-        | CHAT MODEL                |  or  | CHAT MODEL                |
-        | on the Docker host or LAN |      | remote provider           |
-        | llama.cpp, Ollama, vLLM   |      | user's own URL and key    |
-        +---------------------------+      +---------------------------+
-```
-
-The gateway also reads encrypted endpoint keys from Postgres; that line is omitted for legibility.
-
-yournotes never downloads, starts or manages a chat model. The embedder is a model too, but it is
-small, runs on CPU and is part of the installation.
-
-### The API and the worker are separate processes
-
-They are separate binaries, containers and database roles, and they never call each other.
+                                        Browser
+                                           | HTTPS
+          +--------------------------------|---------------------------------+
+          |                                |                                 |
+          |                                v                                 |
+          |                           +---------+                            |
+          |       +------------+------|  proxy  |------+-------------+       |
+          |       |            |      +---------+      |             |       |
+          |       v            v           v           v             v       |
+          |  +---------+  +---------+ +---------+ +---------+   +---------+  |
+ENTRA <------|   auth  |  |   web   | |  admin  | |   api   |-->| gateway |-----> CHAT
+EXTERNAL  |  +---------+  +---------+ +---------+ +---------+   +---------+  |    MODEL
+ID        |                                          |   |            ^      |  (outside)
+          |                          job waiting     |   |            |      |
+          |                         +----------------+   |            | chat |
+          |                         |                    |            |      |
+          |                         |                    |            |      |
+          |                         v                    |            |      |
+          |                    +---------+               |            |      |
+          |                    |  queue  |               | embed      |      |
+          |                    +---------+               +------------|--------> EMBEDDING
+          |                         | wakes              |            |      |     API
+          |                         |                    |            |      |
+          |                         v                    |            |      |
+          |                    +---------+               |            |      |
+          |                    |  worker |---------------+            |      |
+          |                    +---------+----------------------------+      |
+          |                         |                 chat, for scans        |
+          |                         | parse                                  |
+          |                         |                                        |
+          |                         v                                        |
+          |                    +---------+                                   |
+          |                    |  parser |                                   |
+          |                    +---------+                                   |
+          |                                                                  |
+          |  postgres     used by auth, admin, api, gateway, worker, maintenance|
+          |  file store   used by api, worker, maintenance                   |
+          |                                                                  |
+          |  maintenance  scheduled job: cleans up, re-sends queue messages  |
+          |                                                                  |
+          +------------------------------------------------------------------+
 
 ```
-browser      api              Postgres            worker        gateway     chat model
-   |          |                   |                  |             |      (outside Docker)
-   | upload   |                   |                  |             |             |
-   |--------->| save file + job   |                  |             |             |
-   |          |------------------>|                  |             |             |
-   | 202      |                   |   claim job      |             |             |
-   |<---------|                   |<-----------------|             |             |
-   |          |                   |   lease token    |             |             |
-   |          |                   |----------------->|             |             |
-   |          |                   |                  | lease token |             |
-   |          |                   |                  |------------>| owner's     |
-   |          |                   |                  |             | endpoint    |
-   |          |                   |                  |             |------------>|
-   |          |                   |  save + finish   |             |             |
-   |          |                   |<-----------------|             |             |
-   | progress | read job state    |                  |             |             |
-   |<---------|<------------------|                  |             |             |
-```
+
+Both auth and admin talk to Entra External ID. The proxy sends model settings to the gateway. The api and worker send it chat calls.
+
+### Where each part runs
+
+| Part | Local (Compose) | Azure |
+|---|---|---|
+| proxy | container | Container App, the only public one |
+| web, auth, admin, api | containers | Container Apps, internal |
+| gateway | container | Container App, internal, at most one copy |
+| parser | container | Container App, internal |
+| sign-in | Entra External ID | Entra External ID |
+| embeddings | small local model, or a hosted API | hosted API |
+| worker | container | Container Apps job, started by the queue |
+| maintenance | container on a timer | Container Apps job, on a schedule |
+| postgres | container with pgvector | Azure Database for PostgreSQL |
+| file store | Azurite | Blob Storage |
+| queue | Azurite | Storage Queue |
+| secrets | files | Container Apps secrets or Key Vault |
+
+The same container images run in both places. Code reaches files and the queue through two small
+interfaces, so another provider would mean new adapters, not a redesign.
+
+yournotes never downloads, starts or manages a chat model. In the cloud, a model must have a public
+address: one running on the user's own computer cannot be reached.
+
+### The api and the worker are separate
+
+They never call each other. The api records a job in the database and then puts a message on the
+queue. The message wakes the worker, which claims the job from the database. The database, not the
+queue, says what state a job is in.
 
 | Work | Runs in | Why |
 |---|---|---|
-| Login, CRUD, upload, download | auth or api | Fast |
+| Sign in, notebooks, upload, download | auth or api | Fast |
 | Chat answer | api | The user is waiting |
-| Ingestion, embedding files, vision | worker | Minutes long, must survive restarts |
-| Quiz, flashcards, study guide | worker | Many model calls |
-
-Either can restart or scale without the other. With the worker down, chat and browsing still work
-and jobs wait.
+| Reading and indexing files | worker | Minutes long, must survive restarts |
+| Quiz, flashcards, study guide (later) | worker | Many model calls |
 
 ## 4. Services
 
-| Service | Responsibility | Owns or accesses | Must not access |
-|---|---|---|---|
-| proxy | TLS, routing, body limits | nothing | database |
-| web | Serves the Astro build | nothing | database, cookies (stripped by proxy) |
-| auth | Invites, login, sessions | accounts, invites, sessions | content, endpoint keys |
-| api | HTTP, authorization, chat, enqueue | current user's content | keys, session creation, job claims |
-| worker | Runs jobs | content in the leased job's notebook | keys, job creation |
-| gateway | Endpoint CRUD, all chat-model traffic | endpoint keys | content tables |
-| parser | File bytes to located text and page images | nothing | database, secrets, internet, host |
-| embedder | Text to vectors | nothing | database, secrets, internet, host |
-| postgres | Data, files, queue | everything | internet, host |
+| Service | In one line | Database role |
+|---|---|---|
+| proxy | The only way in: TLS, routing, body limits | none |
+| web | Static pages | none |
+| auth | Who you are | `auth` |
+| admin | The admin dashboard: accounts and storage limits | `admin` |
+| api | Your notebooks, files and questions | `api` |
+| worker | Turns uploaded files into searchable text | `worker` |
+| gateway | Your models, and every call to them | `gateway` |
+| parser | File to text by page | none |
+| maintenance | Cleans up what failures leave behind | `worker` |
+| postgres | All records and search data | |
 
-Notebooks, quizzes and citations are modules, not services: they share transactions.
+The route shapes are in [`contracts.md`](contracts.md).
 
-### Repository layout
+### proxy
 
-```
-crates/
-  domain/       types and rules; no I/O
-  db/           repositories (sqlx), token-scoped transactions
-  grounding/    quote checks, citation rules, verifier
-  retrieval/    hybrid search and fusion
-  clients/      gateway, parser and embedder clients
-bins/
-  auth/  api/  worker/  gateway/  admin/
-services/
-  parser/       small Python service
-web/            Astro + Svelte
-migrations/
-deploy/         compose.yaml, proxy config
-evals/          runner and format; no course material in git
-```
+- Routes `/api/auth` to auth, `/api/endpoints` to gateway, the rest of `/api` to api, and `/` to
+  web. No internal route is reachable through it.
+- Sets the client IP header, strips internal credential headers, and strips cookies sent to web.
 
-Only `db` contains content SQL. Only `grounding` can construct `Verified<T>`, and saving an answer
-or study item requires one.
+### web
 
-## 5. Docker boundary and networks
+- Serves the Astro build: sign in, notebooks, notebook (files and conversation) and settings.
+- Holds no data. The browser calls auth, api and gateway directly through the proxy.
+
+### auth
+
+- **Does:** send the browser to Entra External ID, check what comes back, start and end our
+  session, say who is signed in.
+- **Reads and writes:** local account records, sessions.
+- **Calls:** the database and Entra External ID.
+- **Never sees:** passwords, notebooks, files, answers or model keys.
+
+### admin
+
+- **Does:** lists accounts; adds, disables, re-enables and deletes them; sets storage limits.
+- **Who may use it:** only someone with the admin role in Entra. The role is granted in Azure, never
+  from the dashboard. It is read at sign-in, and admin actions need a sign-in from the last hour, so
+  removing the role takes effect within that time.
+- **Sees:** email, status, storage used and storage limit. Never notebooks, files, notes or
+  conversations. Storage used comes from a database function that returns totals only.
+- **Adding a person:** creates the account in Entra with a temporary password, shown to the admin
+  once and never stored or logged. It must be changed at first sign-in.
+- **Disable or delete:** changes Entra, then ends the account's sessions and job leases here. An
+  admin cannot do either to their own account.
+- **Calls:** the database and Entra External ID. It is the only service allowed to manage accounts
+  in Entra.
+
+### api
+
+One process with two areas.
+
+**Content** (notebooks, files, jobs):
+
+- **Does:** create, rename and delete notebooks; take uploads; list, rename, delete and serve
+  files; report and cancel processing.
+- **Upload:** checks type and size, streams the file into the file store, then finishes in one
+  database transaction: duplicate check, quota and a job. Then it puts a message on the queue.
+
+**Chat** (conversations and answers):
+
+- **Does:** create, list, rename and delete conversations, list messages, answer a question.
+- **Answering:** runs section 12 while the user waits, streaming progress. It saves the question,
+  answer and citations together, or nothing.
+- **Calls:** the database, the embedding API (the question) and the gateway (rewrite, draft, verify,
+  repair), passing on the user's session.
+
+The api never holds a model key, creates a session or claims a job.
+
+### worker
+
+- **Does:** started by a queue message; claims a job, holds a lease on it, and processes one file.
+- **Steps:** load the original; parse; save pages and chunks; embed the chunks in batches; mark the
+  file ready.
+- **Resumes:** after a restart it embeds only the chunks that have no vector. Parsing is redone only
+  if its result was not saved.
+- **Calls:** the database, the parser and the embedding API. It needs no chat model until scans are
+  supported; then it calls the gateway with its lease.
+- **Reaches:** only the file named by the job it holds.
+
+### gateway
+
+The only service that reads model keys or connects to a model. It has two listeners.
+
+- **Management** (through the proxy): list, add, change, test and delete the user's models. Adding
+  or changing one checks the URL and tries the model before saving (section 8).
+- **Internal** (api and worker only): one chat call. The api sends the user's session and the model
+  chosen; the worker sends its lease, and the job fixes the model.
+- **Keeps:** one queue per model, chat ahead of jobs.
+- **Never sees:** the content tables. It gets prompts as they pass through and stores none.
+
+### parser
+
+- **Does:** takes file bytes, returns text for each page and marks pages it could not read well.
+- **Isolation:** no credentials, database or network route out; each file in a child process with
+  time and memory limits.
+
+### Embedding API (not one of our services)
+
+- The api (questions) and worker (chunks) send text to an OpenAI-compatible embeddings endpoint.
+  The operator sets its URL, model and key. Students never choose it.
+- Locally it may be a small model in a Compose container, so no key is needed.
+- **If down:** questions fall back to keyword search; file processing waits.
+- Vectors from different models cannot be compared. Changing model means re-indexing everything,
+  and the model must give the 768 dimensions the database expects.
+
+### maintenance
+
+Runs on a timer, because nothing else is running all the time:
+
+- removes the data of accounts deleted more than 30 days ago;
+- removes abandoned uploads;
+- deletes files whose records are gone;
+- puts a new queue message for any job that is waiting or whose worker stopped.
+
+### postgres
+
+- Holds all records, and enforces who may touch what (section 9). Services do not rely on each
+  other for that.
+- Migrations and private model addresses are handled by hand: locally as a command, on Azure as a one-off job.
+
+Notebooks, quizzes and citations are parts of the api, not services: they share transactions.
+
+Answering code must not be able to save an answer that skipped verification. A verifier that lies
+would defeat that step, but not the quote checks, which run in code.
+
+## 5. Boundaries and networks
+
+The rule in both places: only the proxy is reachable from outside, only the gateway needs to reach
+chat models, and the parser needs to reach nothing. Besides the gateway, only auth and admin
+(Entra) and the api and worker (embeddings) call out.
+
+### Local
 
 | Network | Members | Type |
 |---|---|---|
 | edge | proxy | normal; publishes the HTTPS port |
-| front | proxy, web, auth, api, gateway | isolated |
-| data | postgres, auth, api, worker, gateway | isolated |
+| front | proxy, web, auth, admin, api, gateway | isolated |
+| data | postgres, Azurite, auth, admin, api, worker, gateway, maintenance | isolated |
 | parse | worker, parser | isolated |
-| embed | api, worker, embedder | isolated |
-| egress | gateway | normal; the route to chat models |
+| embed | api, worker, local embedder if used | isolated |
+| signin | auth, admin | normal; the route to Entra External ID |
+| egress | gateway, api, worker | normal; chat models (gateway) and a hosted embedding API |
 
-"Isolated" needs both settings. With `internal: true` alone, containers can still reach host
-services listening on the bridge address or `0.0.0.0`, which could include the chat model.
+"Isolated" needs `internal: true` and `gateway_mode_ipv4: isolated`, with IPv6 off. With a local
+embedder, api and worker are not on `egress`.
 
-```yaml
-networks:
-  parse:
-    internal: true
-    driver_opts:
-      com.docker.network.bridge.gateway_mode_ipv4: isolated
-```
+A model on the Docker host is reached as `http://host.docker.internal:<port>/v1`, and the admin must
+grant that host and port to the user (section 8).
 
-IPv6 stays disabled on these networks, or gets the equivalent option.
+### Azure
 
-Reaching a model on the Docker host:
-
-```yaml
-services:
-  gateway:
-    networks: [front, data, egress]
-    extra_hosts: ["host.docker.internal:host-gateway"]
-```
-
-- The user enters `http://host.docker.internal:<port>/v1`. `localhost` would mean the gateway
-  container, so the form rejects it with that explanation.
-- The admin must first grant that host and port **to that user** (section 8).
-- On Linux, expect that a model bound only to `127.0.0.1` is unreachable. Bind it to the bridge
-  address, set an API key and firewall the port. To be tested on Linux and Docker Desktop.
+- One Container Apps environment. The proxy has external ingress; every other app has internal
+  ingress.
+- Internal ingress only limits what comes in. Blocking the parser from calling out
+  needs network rules that are **not yet confirmed** (section 20). Until they are, the cloud parser
+  is less isolated than the local one.
+- Each app gets only the secrets and storage access it needs. Only the gateway has the key that
+  encrypts model keys.
+- The gateway always refuses Azure's metadata and internal addresses.
 
 ## 6. Authentication
 
-- **Bootstrap:** the `admin` CLI creates the first invite. Invites are random, hashed at rest,
-  single-use and expire after 7 days.
-- **Passwords:** Argon2id. Login is rate-limited by account and IP, with one generic error.
-  OIDC may come later.
+**Entra External ID is the source of truth for which accounts exist.** If someone has an enabled
+account there, they may use yournotes; if not, they may not. yournotes keeps a local record only to
+own that person's data.
+
+- **Invite-only:** self-service sign-up is turned off (`isSignUpAllowed: false` on the user flow).
+  The admin creates accounts in Entra. yournotes has no invitations of its own.
+- **Flow:** standard OpenID Connect. The auth service sends the browser to Entra, checks the token
+  that comes back (signature, issuer, audience, nonce) and sets our cookie. The first sign-in
+  creates the local record.
+- **Account key:** Entra's object id, not the email.
+- **Passwords:** entered and stored in Entra. A forgotten password is reset by the user with Entra's
+  self-service reset, which emails a one-time code (turn on the Email OTP method). The dashboard
+  has no password reset. Apart from the temporary one it sets for a new account, we never see them.
 - **Session:** 256-bit random token, hashed at rest, in a
-  `__Host-session; Secure; HttpOnly; SameSite=Lax; Path=/` cookie. No JWTs. Expires after 30 days.
-- **Revocation:** logout deletes the session. A password change deletes all of them. Disabling an
-  account immediately invalidates its sessions and job leases.
+  `__Host-session; Secure; HttpOnly; SameSite=Lax; Path=/` cookie. Logout deletes it.
+- **Disabling and deleting** are done from the admin dashboard, which changes Entra and takes effect
+  here at once: the account loses its sessions and job leases. A deleted account's data is removed
+  30 days later, matching Entra's restore period. Changes made directly in Azure are not detected.
+- **Local:** the same Entra tenant setup, redirecting to `localhost`. Needs internet access.
+- **Tests:** a fake provider stands in for Entra, both for sign-in and for account management. The
+  application has no switch that skips sign-in, and only test setups point at the fake.
 - **CSRF:** every write, including gateway routes, requires a matching `Origin`. No CORS.
-- **HTTPS:** required for any non-localhost install, through a domain certificate or the proxy's
-  internal CA.
+- **HTTPS:** required for any non-localhost install.
 
 ## 7. Authorization
 
@@ -236,7 +362,7 @@ Identity always comes from a secret the database can check.
 
 Three layers:
 
-1. **Queries** filter by notebook and scope.
+1. **Queries** filter by notebook.
 2. **Composite foreign keys** include `user_id` and `notebook_id`, so mismatched rows cannot be
    saved. This matters because foreign-key checks bypass row-level security.
    Unique keys on those tables include `user_id` as well. Otherwise a duplicate-key error reveals
@@ -265,7 +391,7 @@ internal listener, and the proxy strips any client-supplied internal credential 
 4. Keys are write-only. Changing the URL requires entering the key again.
 5. The UI states that material will be sent to this endpoint.
 
-The master key is a Docker secret mounted only into the gateway, versioned for rotation and backed
+The master key is a secret given only to the gateway, versioned for rotation and backed
 up separately from the database.
 
 ### Where a URL may point
@@ -296,313 +422,162 @@ have size and time limits. Upstream error bodies are not logged, because they ca
 
 ## 9. Data model
 
-SQL fits because the data is relational and the constraints are part of the security model. JSONB
-holds document-shaped bodies. Files are stored as 1 MB rows so they can be streamed, giving one
-backup and transactional deletion.
+SQL fits because the data is relational and the constraints are part of the security model. File
+bytes live in the file store; the database holds everything else and says which files exist.
 
-### Tables
+### Shape
 
-```sql
--- Bootstrap, as superuser:
---   CREATE EXTENSION vector;
---   roles: app_owner (NOLOGIN BYPASSRLS), auth, api, worker, gateway
--- Everything below runs as app_owner.
-ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
-
-CREATE TABLE account (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  login text NOT NULL UNIQUE,
-  password_hash text NOT NULL,
-  disabled boolean NOT NULL DEFAULT false
-);
-
-CREATE TABLE invite (
-  token_hash bytea PRIMARY KEY,
-  expires_at timestamptz NOT NULL,
-  used_at timestamptz
-);
-
-CREATE TABLE session (
-  token_hash bytea PRIMARY KEY,
-  user_id uuid NOT NULL REFERENCES account ON DELETE CASCADE,
-  expires_at timestamptz NOT NULL
-);
-
-CREATE TABLE private_endpoint_grant (   -- written only by the admin CLI
-  user_id uuid NOT NULL REFERENCES account ON DELETE CASCADE,
-  host text NOT NULL,
-  port integer NOT NULL,
-  PRIMARY KEY (user_id, host, port)
-);
-
-CREATE TABLE endpoint (
-  id uuid PRIMARY KEY,                  -- gateway generates it before encrypting
-  user_id uuid NOT NULL REFERENCES account ON DELETE CASCADE,
-  name text NOT NULL,
-  base_url text NOT NULL,
-  model text NOT NULL,
-  context_tokens integer NOT NULL,
-  capabilities jsonb NOT NULL DEFAULT '{}',
-  key_ciphertext bytea,                 -- NULL for endpoints without a key
-  key_version integer,
-  UNIQUE (id, user_id)
-);
-
-CREATE TABLE notebook (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid NOT NULL REFERENCES account ON DELETE CASCADE,
-  name text NOT NULL,
-  UNIQUE (id, user_id)
-);
-
-CREATE TABLE source (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  title text NOT NULL,
-  label text,                           -- e.g. "Lecture 4"
-  media_type text NOT NULL,
-  sha256 bytea NOT NULL,
-  status text NOT NULL DEFAULT 'queued'
-    CHECK (status IN ('queued','processing','ready','failed')),
-  FOREIGN KEY (notebook_id, user_id) REFERENCES notebook (id, user_id) ON DELETE CASCADE,
-  UNIQUE (user_id, notebook_id, sha256),
-  UNIQUE (id, notebook_id, user_id)
-);
-
-CREATE TABLE source_blob (
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  source_id uuid NOT NULL,
-  seq integer NOT NULL,
-  data bytea NOT NULL CHECK (octet_length(data) <= 1048576),
-  PRIMARY KEY (user_id, notebook_id, source_id, seq),
-  FOREIGN KEY (source_id, notebook_id, user_id)
-    REFERENCES source (id, notebook_id, user_id) ON DELETE CASCADE
-);
-
-CREATE TABLE segment (                  -- a page, slide or DOCX section
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  source_id uuid NOT NULL,
-  seq integer NOT NULL,
-  locator jsonb NOT NULL,               -- {"page":3}, {"slide":12}, {"heading":"...","paragraph":8}
-  method text NOT NULL CHECK (method IN ('text','vision','unreadable')),
-  producer text NOT NULL,               -- parser or model, with version
-  body text,
-  PRIMARY KEY (user_id, notebook_id, source_id, seq),
-  FOREIGN KEY (source_id, notebook_id, user_id)
-    REFERENCES source (id, notebook_id, user_id) ON DELETE CASCADE
-);
-
-CREATE TABLE chunk (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  source_id uuid NOT NULL,
-  seq integer NOT NULL,
-  locator jsonb NOT NULL,
-  heading_path text NOT NULL DEFAULT '',
-  body text NOT NULL,
-  search tsvector GENERATED ALWAYS AS
-    (to_tsvector('english'::regconfig, heading_path || ' ' || body)) STORED,
-  embedding vector(768),
-  embedding_model text,
-  FOREIGN KEY (source_id, notebook_id, user_id)
-    REFERENCES source (id, notebook_id, user_id) ON DELETE CASCADE,
-  UNIQUE (user_id, notebook_id, source_id, seq),
-  UNIQUE (id, notebook_id, user_id)
-);
-CREATE INDEX chunk_scope ON chunk (user_id, notebook_id, source_id);
-
-CREATE TABLE conversation (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  source_ids uuid[] NOT NULL,
-  FOREIGN KEY (notebook_id, user_id) REFERENCES notebook (id, user_id) ON DELETE CASCADE,
-  UNIQUE (id, notebook_id, user_id)
-);
-
-CREATE TABLE message (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  conversation_id uuid NOT NULL,
-  created_at timestamptz NOT NULL DEFAULT now(),
-  role text NOT NULL CHECK (role IN ('user','assistant')),
-  outcome text CHECK (outcome IN ('answered','partial','not_in_material','error')),
-  body jsonb NOT NULL,
-  FOREIGN KEY (conversation_id, notebook_id, user_id)
-    REFERENCES conversation (id, notebook_id, user_id) ON DELETE CASCADE,
-  UNIQUE (id, notebook_id, user_id)
-);
-
-CREATE TABLE study_item (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  kind text NOT NULL CHECK (kind IN ('quiz','deck','guide')),
-  source_ids uuid[] NOT NULL,
-  body jsonb NOT NULL,
-  FOREIGN KEY (notebook_id, user_id) REFERENCES notebook (id, user_id) ON DELETE CASCADE,
-  UNIQUE (id, notebook_id, user_id)
-);
-
-CREATE TABLE attempt (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  study_item_id uuid NOT NULL,
-  responses jsonb NOT NULL,
-  score real,
-  FOREIGN KEY (study_item_id, notebook_id, user_id)
-    REFERENCES study_item (id, notebook_id, user_id) ON DELETE CASCADE
-);
-
-CREATE TABLE citation (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  message_id uuid,
-  study_item_id uuid,
-  part text NOT NULL,                   -- claim, question or card id within body
-  chunk_id uuid,                        -- NULL once the source is deleted
-  source_title text NOT NULL,
-  locator jsonb NOT NULL,
-  quote text NOT NULL,
-  CHECK (num_nonnulls(message_id, study_item_id) = 1),
-  FOREIGN KEY (message_id, notebook_id, user_id)
-    REFERENCES message (id, notebook_id, user_id) ON DELETE CASCADE,
-  FOREIGN KEY (study_item_id, notebook_id, user_id)
-    REFERENCES study_item (id, notebook_id, user_id) ON DELETE CASCADE,
-  FOREIGN KEY (chunk_id, notebook_id, user_id)
-    REFERENCES chunk (id, notebook_id, user_id) ON DELETE SET NULL (chunk_id)
-);
-
-CREATE TABLE job (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid NOT NULL,
-  notebook_id uuid NOT NULL,
-  endpoint_id uuid,                     -- not needed for text-only ingestion
-  kind text NOT NULL CHECK (kind IN ('ingest','quiz','deck','guide')),
-  payload jsonb NOT NULL,
-  checkpoint jsonb NOT NULL DEFAULT '{}',
-  state text NOT NULL DEFAULT 'queued'
-    CHECK (state IN ('queued','running','done','failed','cancelled')),
-  attempts integer NOT NULL DEFAULT 0,
-  run_after timestamptz NOT NULL DEFAULT now(),
-  created_at timestamptz NOT NULL DEFAULT now(),
-  lease_hash bytea UNIQUE,
-  lease_until timestamptz,
-  error text,
-  FOREIGN KEY (notebook_id, user_id) REFERENCES notebook (id, user_id) ON DELETE CASCADE,
-  FOREIGN KEY (endpoint_id, user_id)
-    REFERENCES endpoint (id, user_id) ON DELETE SET NULL (endpoint_id)
-);
+```
+account
+  +-- session
+  +-- private_endpoint_grant          private addresses this user may use
+  +-- endpoint                        a chat model
+  +-- notebook
+        +-- source                    one uploaded file
+                |     +-- segment             text of one page
+        |     +-- chunk               a searchable passage, with its vector
+        |     +-- job                 processing of this file
+        +-- conversation
+              +-- message             a question or an answer
+                    +-- citation      a file and a location
 ```
 
-### Isolation
+`user_lock` has one row per account and serialises per-user limits.
 
-```sql
-CREATE FUNCTION current_lease() RETURNS job
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
-  SELECT j.* FROM public.job j JOIN public.account a ON a.id = j.user_id
-  WHERE j.lease_hash = sha256(convert_to(nullif(current_setting('app.lease', true), ''), 'UTF8'))
-    AND j.state = 'running' AND j.lease_until > now() AND NOT a.disabled
-$$;
+### What a notebook contains
 
-CREATE FUNCTION current_user_id() RETURNS uuid
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
-  SELECT CASE
-    WHEN coalesce(current_setting('app.lease', true), '') <> ''
-      THEN (SELECT user_id FROM public.current_lease())
-    ELSE (
-      SELECT s.user_id FROM public.session s JOIN public.account a ON a.id = s.user_id
-      WHERE s.token_hash =
-              sha256(convert_to(nullif(current_setting('app.session', true), ''), 'UTF8'))
-        AND s.expires_at > now() AND NOT a.disabled)
-  END
-$$;
+| Area | Holds | Written by |
+|---|---|---|
+| Sources | uploaded files and links to outside resources | the user |
+| Workspace | notes | the user; the model after the MVP |
+| Conversations | questions and answers | both |
 
-GRANT EXECUTE ON FUNCTION current_lease(), current_user_id() TO api, worker, gateway;
+The model will never write in the sources area. Saved answers are not part of this design.
 
-DO $$
-DECLARE t text;
-BEGIN
-  FOREACH t IN ARRAY ARRAY['private_endpoint_grant','endpoint','notebook','source','source_blob',
-    'segment','chunk','conversation','message','study_item','attempt','citation','job']
-  LOOP
-    EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
-    EXECUTE format('CREATE POLICY own ON %I USING (user_id = (SELECT current_user_id()))', t);
-  END LOOP;
+Answers draw on sources and notes. The tree and tables here cover only the first pass, so they do
+not yet include notes or links.
 
-  -- A lease reaches one notebook, not all of that user's notebooks.
-  FOREACH t IN ARRAY ARRAY['source','source_blob','segment','chunk','conversation','message',
-    'study_item','attempt','citation']
-  LOOP
-    EXECUTE format($p$CREATE POLICY lease_notebook ON %I AS RESTRICTIVE
-      USING (coalesce(current_setting('app.lease', true), '') = ''
-             OR notebook_id = (SELECT notebook_id FROM current_lease()))$p$, t);
-  END LOOP;
-END $$;
+### Accounts and models
 
-CREATE POLICY lease_notebook ON notebook AS RESTRICTIVE
-  USING (coalesce(current_setting('app.lease', true), '') = ''
-         OR id = (SELECT notebook_id FROM current_lease()));
+| Table | Holds |
+|---|---|
+| `account` | Entra object id, storage quota, blocked since, deleted since (both set by the admin dashboard) |
+| `session` | token hash, account, expiry |
+| `private_endpoint_grant` | account, host, port |
+| `endpoint` | name, base URL, model, context size, capabilities, encrypted key, revision |
 
-CREATE POLICY lease_endpoint ON endpoint AS RESTRICTIVE
-  USING (coalesce(current_setting('app.lease', true), '') = ''
-         OR id = (SELECT endpoint_id FROM current_lease()));
-```
+### Library
 
-### Grants
+| Table | Holds |
+|---|---|
+| `notebook` | owner, name |
+| `source` | title, label, type, size, hash, file store key, status, error, page counts |
+| `file_cleanup` | keys of stored files waiting to be deleted |
+| `segment` | page number, how it was read (`text` or `flagged`), by which version, text |
+| `chunk` | position, location, heading path, text, search index, vector, embedding model |
 
-| Table | auth | api | worker | gateway |
-|---|---|---|---|---|
-| account | select, insert, update password | - | - | - |
-| invite | select, update `used_at` | - | - | - |
-| session | select, insert, delete | - | - | - |
-| private_endpoint_grant | - | - | - | select |
-| endpoint | - | select, excluding key columns | - | all |
-| notebook | - | all | select | - |
-| source | - | all | select, update status | - |
-| source_blob | - | select, insert | select | - |
-| segment, chunk | - | select | all | - |
-| conversation, message, attempt | - | all | - | - |
-| study_item, citation | - | all | select, insert | - |
-| job | - | select except lease; insert only user, notebook, endpoint, kind, payload | through functions only | - |
+A file never changes after upload. A file's status goes `uploading` -> `queued` -> `processing` ->
+`ready` or `failed`. Only `ready` files are searched.
+
+`segment` is what was read from each page; `chunk` is how that text is cut for search. They are
+separate so that text which is expensive to read (a scan) is not read again to re-cut it.
+
+A **location** is a page number. Office files, later, use a slide number, or a heading and
+paragraph.
+
+### Conversations and answers
+
+| Table | Holds |
+|---|---|
+| `conversation` | notebook, title |
+| `message` | number, role, outcome, body |
+| `citation` | answer, claim id, order, file, file title, location |
+
+- A notebook has any number of conversations.
+- A question is message `2n` and its answer `2n+1`.
+- An answer's claims, their steps and its notes (incomplete, files not ready) are JSON in `body`.
+- A citation says where a claim came from. It holds no text from the file. It links to the file
+  while that exists, and keeps the title and location afterwards.
+- Saving a citation checks that the file is ready, is in the conversation's notebook and has that location. The
+  title comes from the database.
+
+### Jobs
+
+| Table | Holds |
+|---|---|
+| `job` | file, state, progress, failure and wait counts, next run time, lease, error |
+
+Section 10 describes the queue.
+
+Study tools have no tables yet. They are designed with build step 7.
+
+### Deletion
+
+| Deleted | Goes with it | Stays |
+|---|---|---|
+| File | stored file, pages, chunks, job | past answers; their citations lose the link |
+| Notebook | everything in it | nothing |
+| Conversation | its questions, answers and citations | files |
+| Model | its key | answers; a job using it fails |
+| Account | everything it owns | nothing |
+
+Deleting from two places is not one step. The record is removed and the file's key is added to
+`file_cleanup` in one transaction; the stored file is deleted afterwards, and maintenance retries
+until it is gone. Only the api and maintenance can reach stored files for deletion.
+
+Claim text in a past answer may repeat facts from a deleted file. That is accepted.
+
+### Who can reach what
+
+- Who the caller is comes only from a session or lease token the database can check, and each
+  service's login role decides which of the two counts.
+- Every content row carries its owner and notebook. Composite foreign keys stop a row pointing into
+  another user's or notebook's data, and row-level security limits reads and writes to your own.
+- A lease reaches its own job's file and nothing else.
+- Each role has only the columns and operations its service needs. Saved messages and citations
+  cannot be edited by any service.
+- Locks are taken in one order (user_lock, notebook, job, source, conversation, chunk/segment,
+  message, citation) to avoid deadlocks.
 
 ## 10. Job queue
 
-A job is a row in `job`. The worker has no direct table access to it and uses these
-`SECURITY DEFINER` functions, whose execute grants are limited to the role shown.
+A job is a row in `job`; a queue message only says that one is waiting. A lost or repeated message
+is harmless: the worker claims from the database, and maintenance sends messages again. State
+changes go through database functions, each callable only by the role shown.
 
 | Function | Role | Behavior |
 |---|---|---|
-| `claim_job()` | worker | Returns a new random lease token for one eligible job |
-| `current_lease()` | worker | Returns the leased job, including payload and checkpoint |
-| `assert_lease()` | worker | Locks the job row; errors if the lease is not live |
+| `start_upload`, `finish_upload` | api | Open an upload; finish it: hash, duplicate rule, quota, record the job |
+| `delete_source`, `delete_notebook` | api | Lock jobs before what they reach, then delete |
+| `cancel_job(id)` | api | The user's unfinished job; its source fails with "Cancelled." |
+| `next_exchange(conversation)` | api | Reserves the next question and answer numbers |
+| `claim_job()` | worker | A new random lease token for one eligible job, or nothing |
 | `renew_lease()` | worker | Extends by 2 minutes; called every 30 seconds |
 | `save_checkpoint(jsonb)` | worker | Records progress |
-| `release_job(delay, error)` | worker | Requeues with backoff |
-| `finish_job(state, error)` | worker | Marks done or failed and clears the lease |
-| `cancel_job(id)` | api | Only for the current user's job |
+| `release_job(why)` | worker | `waiting`, `failed` or `shutdown`, below |
+| `ingest_start`, `ingest_publish`, `ingest_fail` | worker | Source and job states, together |
+| `sweep_uploads()` | maintenance | Removes uploads idle for an hour |
 
 **Claiming.** Eligible means queued and due, or running with an expired lease, for an enabled user
-with fewer than 2 live jobs. Prefer users with the fewest running jobs, then the oldest job. Select
-with `FOR UPDATE SKIP LOCKED`. A short transaction-level advisory lock makes the per-user count safe
-with several workers.
+with fewer than 2 live jobs. Prefer users with the fewest running jobs, then the oldest due job.
+Claims for one user are serialized by that user's `user_lock` row with `SKIP LOCKED`; no service
+can take that lock, and nothing relies on an advisory lock, which any role could take.
 
-**Crashes.** Every result write calls `assert_lease()` in the same transaction and saves the
-checkpoint with it, so a worker that lost its lease cannot commit. Jobs may repeat a model call, but
-not a saved result. Five crashes fail the job. An offline endpoint does not count toward that.
+**Retries.** A failed attempt counts toward 5 failures, after which the job and its source fail
+with "This file couldn't be processed. Try uploading it again." An expired lease (a stopped
+worker) counts as a failure. An offline dependency waits with backoff (5 s doubling to 5 minutes)
+and never fails the job. Shutdown requeues immediately and counts nothing.
+
+**Crashes.** Every worker write holds the job row, so a worker that lost its lease cannot commit.
+Jobs may repeat a model call, but not a saved result.
 
 ## 11. Ingestion
 
 ```
 upload
-  |  api: check type and size, hash, save file + job in one transaction
+  |  api: check type and size, stream to the file store,
+  |       then finish: hash, duplicate rule, quota and job together,
+  |       then put a message on the queue
   v
 parse ----------------- worker -> parser
   |
@@ -613,7 +588,7 @@ parse ----------------- worker -> parser
         |  Docker), if it supports vision               |
         v                                               v
       transcription --------------------------------> chunk
-                                                        |  worker -> embedder
+                                                        |  worker -> embedding API
                                                         v
                                                 save and mark ready
 ```
@@ -627,20 +602,28 @@ parse ----------------- worker -> parser
   over half the page. These are starting values. Transcriptions are labelled in the UI.
 - **Chunks:** target 350 tokens, maximum 500, no overlap. Never cross a slide, and never split a
   table row or equation. Neighbors are fetched at answer time.
-- **Embedder:** nomic-embed-text-v1.5, 146 MB as Q8 GGUF, 768 dimensions, on llama.cpp. Baked into
+- **Local embedder:** nomic-embed-text-v1.5, 146 MB as Q8 GGUF, 768 dimensions, on llama.cpp. Baked into
   the image because the container has no internet. Use its `search_document:` and `search_query:`
   prefixes. Changing the embedding model requires re-indexing; changing the chat model does not.
-- **Limits:** 100 MB and 1,000 pages per file, plus a decompressed-size limit and a per-user quota.
+- **Until vision exists:** a flagged page keeps and indexes whatever text it has. A file with no text at all fails.
+- **Re-upload:** uploading a file again replaces a failed or cancelled copy of it. Any other
+  duplicate in the same notebook is rejected.
+- **Limits:** 100 MB and 1,000 pages per file, plus a decompressed-size limit and a per-user quota
+  (2 GB by default, configurable by the admin).
 - **Visibility:** search uses only `ready` sources.
 
 ## 12. Answering
 
-The API runs this fixed sequence.
+The api runs this fixed sequence while the user waits, streaming progress.
+
+Answers should be quick. The whole sequence has a limit of 210 seconds, under the 240 seconds after
+which Azure closes a request, and each model call has its own shorter limit. Over the limit, the
+user gets a retryable error and nothing is saved. The same limit applies locally.
 
 ```
-question + selected sources
+question
   |
-  |  1. resolve scope
+  |  1. find the notebook's ready files
   |  2. if a follow-up, rewrite it as standalone         [model]
   |  3. keyword top 30 + vector top 30, fuse, keep 8
   |  4. relevance gate ------------------------------->  not in your material
@@ -652,6 +635,17 @@ question + selected sources
   v
 save, then show: answered | partial | not in your material
 ```
+
+- **Outcomes:** these mean different things and are never merged.
+
+  | Situation | The user sees | Saved |
+  |---|---|---|
+  | The material does not cover it | "Your material doesn't cover this." | yes |
+  | The material covers part of it | "Your material only covers part of this." | yes |
+  | Some claims failed checking | "Some of the answer couldn't be verified and was left out." | yes |
+  | Every claim failed checking | "Couldn't produce an answer I could verify." | no, retryable |
+  | Some files aren't ready | The answer from the ready files, naming those skipped | yes |
+  | No file is ready | An error saying so | no |
 
 - **Search:** exact pgvector cosine search within the notebook, so no approximate index yet.
   Keyword terms are OR-joined, because requiring every word of a question loses good matches.
@@ -671,18 +665,25 @@ save, then show: answered | partial | not in your material
   question, such as applying a lecture formula to a new problem. Every premise needs its own
   citation, and the steps are shown. Arithmetic, algebra and logic are allowed; outside facts,
   formulas and constants are not. The UI labels the claim "Worked out from your material".
-- **Quote check:** the alias was issued in this request, and the quote has at least 15 characters
-  or is a whole line, and occurs in the passage after normalizing Unicode, whitespace and line-break
-  hyphens. No fuzzy match.
+- **Quote check:** the alias was issued in this request, and the quote occurs in the passage after
+  NFC and a short list of safe folds (ligatures, full-width forms, ellipsis), whitespace and
+  line-break hyphens. No fuzzy match. Both ends must fall on boundaries from an allow-list, so a
+  quote cannot drop a sign, negation, digit group or exponent (`¬P`, `2 500`, `N^2`). A quote under
+  15 characters must be a whole line with real content: an equation or a word of 6 or more letters.
+  Quotes exist only to check a draft: they are not saved or shown. A citation records the file and
+  the location in it (page, slide or section), and two from the same place are one.
 - **Verifier:** fresh context containing only claims, steps, cited passages and the question (for
   its given values, never as evidence). A derived claim passes only if every step follows. A missing verdict means
-  unsupported. If the call fails, show an error and publish nothing.
+  unsupported. A truncated or unparseable reply is retried once; then an error, and nothing is
+  saved.
 - **History:** resolves references only. It is never evidence.
 - **Streaming:** progress only. Unverified draft text is never displayed.
 - **Parameters:** low temperature and no presence or repetition penalty, which would harm exact
   quotes. Send only parameters the endpoint accepts.
 
 ## 13. Study tools
+
+Not in the first pass. Their data model is not designed yet.
 
 These are fixed sequences run by the worker, not model-driven tool loops.
 
@@ -702,7 +703,8 @@ code enqueues the job. The model has no tools.
 
 | Route | Service | Phase |
 |---|---|---|
-| `POST /api/auth/{accept-invite,login,logout,password}` | auth | First pass |
+| `GET /api/auth/{login,callback,me}`, `POST /api/auth/logout` | auth | First pass |
+| `GET POST PATCH DELETE /api/admin/accounts[/{id}]` | admin | First pass |
 | `GET POST PATCH DELETE /api/endpoints[/{id}]`, `POST .../test` | gateway | First pass |
 | `GET POST PATCH DELETE /api/notebooks[/{id}]` | api | First pass |
 | `GET POST /api/notebooks/{id}/sources` (upload returns 202) | api | First pass |
@@ -725,8 +727,13 @@ that does not exist.
 | Using another user's endpoint or local model | Owner lookup, pinned jobs, per-user private grants |
 | Probing the internal network through a URL | Gateway address checks, pinned IP, no redirects |
 | Instructions inside a document | No tools, fixed steps, validated output, verifier |
-| Data leaking through rendered output | No raw HTML or remote images, strict CSP, self-hosted fonts |
+| Data leaking through rendered output | No raw HTML or remote images, strict CSP (the build fails on inline scripts or styles), system fonts |
 | Malicious upload | Isolated parser, child-process limits, `nosniff` on downloads |
+
+Database roles cannot create objects, temporary tables or large objects. Postgres still lets a
+role change its own defaults (`ALTER ROLE ... SET`); with nothing to create, every `SECURITY
+DEFINER` function pinning its `search_path`, and the credential settings made per transaction,
+that changes only that role's own sessions.
 
 What this does not protect against:
 
@@ -735,7 +742,9 @@ What this does not protect against:
 - A compromised auth service can create a session for anyone.
 - A compromised API can act as users who are active during the compromise.
 - A compromised worker can read the notebooks of jobs it is able to claim.
-- A verifier can be wrong. Citations are guaranteed real, interpretations are not.
+- A verifier can be wrong, and a `ChatModel` implementation that lies defeats it. Citations are
+  checked against their passage in code, and the database re-checks that the file is in scope;
+  interpretations are not guaranteed.
 
 ## 16. Failures and operations
 
@@ -743,14 +752,17 @@ What this does not protect against:
 |---|---|
 | Chat endpoint offline | Chat shows a retryable error; browsing works; jobs back off up to 5 minutes |
 | Worker down | Chat and browsing work; jobs wait |
+| Queue message lost | Maintenance sends it again |
+| File store down | Upload, download and file processing fail; chat still works |
 | API down | Running jobs continue |
-| Embedder down | Chat uses keyword search and says so; ingestion waits |
+| Embedding API down | Chat uses keyword search and says so; ingestion waits |
 | Parser crashes | That file is retried once, then fails |
 | API restarts during an answer | Nothing is published; the user retries |
 
-- A one-shot migration container runs before the services start.
+- Migrations run once before the services start.
+- On Azure, set a budget alert.
 - Logs contain ids, stages, timings and token counts, never content, tokens or keys.
-- Back up with `pg_dump`. Store the gateway master key separately.
+- Back up the database and the file store together. Store the gateway master key separately.
 
 ## 17. Testing
 
@@ -761,7 +773,9 @@ CI uses real Postgres and fake model endpoints. These are release blockers:
 - Each database role against everything outside its grants
 - A lease against another notebook or endpoint; stale-worker writes; racing claims
 - Endpoint checks: private ranges, redirects, DNS rebinding, another user's grant
-- Networks: parser and embedder cannot reach the host, internet or chat model
+- Networks: the parser cannot reach the host, internet or chat model
+- Sign-in: wrong issuer or audience, replayed nonce; an account disabled or deleted from the
+  dashboard
 - Host-model connectivity on Linux and Docker Desktop
 
 Grounding evaluation uses 60 questions: 35 answerable, 10 partial, 15 absent but plausible. Tune on
@@ -773,7 +787,7 @@ Grounding evaluation uses 60 questions: 35 answerable, 10 partial, 15 absent but
 | Absent questions refused | >= 90% |
 | Answerable questions wrongly refused | <= 10% |
 | Displayed claims supported, judged by hand | >= 95% |
-| Quotes present in cited passage | 100% |
+| Drafted quotes present in cited passage, for claims shown | 100% |
 
 If the retrieval target is missed, improve chunking and keyword ranking, then consider a reranker.
 
@@ -787,7 +801,8 @@ If the retrieval target is missed, improve chunking and keyword ranking, then co
 | 4 | Queue, worker, text-PDF ingestion | Killing the worker mid-file resumes correctly |
 | 5 | Retrieval and evaluation runner | Recall target met |
 | 6 | Verified Q&A and basic UI | **First pass:** grounding targets met |
-| 7 | Vision, Office files, study tools, export | **MVP** |
+| 7 | Vision, Office files, notes, links, study tools, export | **MVP** |
+| 7a | Azure deployment | The same images pass the same tests on Azure |
 | 8 | Spaced repetition, OIDC, packaged releases, multilingual, possibly subscriptions | Later |
 
 Audio is out of scope.
@@ -804,7 +819,32 @@ terms and privacy are to be worked out then.
 
 ## 20. Open questions
 
-1. **Diagrams.** Should pages that have text and a diagram also go through vision? Decide at MVP.
+For the first pass:
+
+- **Upload time on Azure.** The 240-second limit applies to uploads too: a 100 MB file needs about
+  3.5 Mbit/s. Lower the size limit, or have the browser upload straight to Blob Storage?
+- **Embedding provider.** Which one for the cloud. It receives all uploaded text.
+- **Container registry.** Which one.
+- **First request after idle.** Apps that scale to zero start slowly. Keeping
+  some running uses credit. To be measured.
+- **Models.** How they are added, chosen and remembered. Not to be assumed; to be discussed.
+
+To verify on Azure:
+
+- pgvector on the free database size (B1MS), and enough connections for all services.
+- Blocking outbound traffic from the parser.
+- In a test tenant: that a temporary password must be changed at first sign-in, that disabling
+  and deleting work on customer accounts, and that self-service password reset works for
+  admin-created accounts while sign-up is off. Google sign-in for admin-created accounts is unconfirmed; start with email.
+- The gateway's two listeners, and passing the client's address through Azure's ingress.
+
+For the MVP:
+
+- **Citing a note that changes.** A citation stores no text. After the user edits a note, it may no
+  longer say what an answer cited it for.
+- **Reading links.** Which service fetches them (only the gateway can reach the internet today),
+  whether a copy is saved, and when it is refreshed.
+- **Diagrams.** Should pages that have text and a diagram also go through vision?
 
 ## References
 

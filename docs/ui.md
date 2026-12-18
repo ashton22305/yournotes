@@ -1,0 +1,93 @@
+# UI rules
+
+Simple and quiet. It should look like a tool someone made on purpose: closer to a well-set document
+than to a landing page. When in doubt, remove it.
+
+## Screens (there are only four)
+
+1. **Sign in.** A button that goes to the sign-in provider. Product name in plain text, no tagline.
+2. **Notebooks.** A list of names and dates, and one way to make another.
+3. **Notebook.** Files on the left, conversation on the right. On a phone, two plain tabs.
+4. **Settings.** Your models (endpoints), sign out. Passwords are handled by the sign-in provider.
+
+There is no landing page, dashboard, onboarding tour or welcome hero. With no model configured, the
+question box is replaced by one sentence and a link to Settings.
+
+## Settings: models
+
+- Adding a model says, once, above the save button: "Questions and passages from your files are sent
+  to this model." Saving is the consent; there is no checkbox.
+- A model on your own computer is not `localhost` from inside yournotes. When a URL points at
+  `localhost` or `127.0.0.1`, say: "From yournotes, your computer is host.docker.internal. Your
+  admin must allow that address for you." Do not suggest other workarounds.
+- Saving after changing the URL asks for the key again when one was stored.
+
+## Files
+
+- Each file shows its name, label and state in words: "Uploading", "Waiting", "Reading",
+  "Ready", or its error text. A failed file offers "Delete"; uploading the same file again
+  replaces it.
+
+## Never
+
+- Gradients, glows, glass, drop shadows, decorative blobs or illustrations
+- Emoji, sparkle or robot icons, the words "AI-powered", "magic", "supercharge", "unlock", "seamless"
+- Cards inside cards, pill badges, stat tiles, icon-above-heading feature blocks
+- Chat bubbles, avatars, fake typing, shimmer skeletons, entrance animation
+- Exclamation marks, cheerleading, apologies ("Oops"), explanatory subtitles under every heading
+- Suggested prompts, marketing copy, placeholder features, disabled "coming soon" controls
+- Component libraries, icon packs, CSS frameworks, web fonts
+
+## Visual
+
+- System font stack. 16px body, 14px secondary, at most one larger heading per screen. Weights 400
+  and 600 only.
+- Neutral background and text, hairline dividers, **one** restrained accent for links, focus and the
+  primary button. One error color. Light and dark through `prefers-color-scheme`, from one set of
+  tokens.
+- Spacing on a 4px scale. Corner radius 4px at most. Left-aligned. Reading column about 68ch.
+- Everything is a real `button`, `a`, `label`, `input` or `dialog`, with visible focus and AA
+  contrast. 44px touch targets on phones. No horizontal scrolling at 320px.
+
+## Answers are the product
+
+- The question is a short bold line. The answer is plain paragraphs beneath it, one per claim.
+- Each claim ends in citation links that name the file and location ("Lecture 4.pdf, page 12").
+  A PDF opens at that page; other types open the file and leave the slide or section to the
+  reader. A citation to a deleted file keeps its name and location, without a link.
+- A derived claim carries the words "Worked out from your material" and its steps in a `details`.
+- `not_in_material`: "Your material doesn't cover this." in normal text. It is not an error.
+- `partial`: one line before the claims: "Your material only covers part of this."
+- `keyword_only`: one secondary line: "Search was limited, so this may have missed something."
+- `incomplete`: one line, separate from `partial`: "Some of the answer couldn't be verified and was
+  left out." Both lines can appear.
+- `skipped_sources`: one secondary line naming them: "Not ready yet, so not used: Lecture 5." A
+  deleted file is "a deleted file".
+- `Unverified` error: "Couldn't produce an answer I could verify." with "Ask again".
+  It is never shown as `not_in_material`.
+- While working, one changing line of text: "Searching your files", "Reading 6 passages",
+  "Checking 4 claims". No spinner is needed.
+- Errors say what happened and what to do, next to what failed, and keep what the user typed.
+
+## Copy
+
+Sentence case. Verbs on buttons: "Sign in", "Add file", "New notebook", "Ask", "Delete". Say
+"file", "model" and "notebook"; never "source", "endpoint", "ingest", "chunk", "job" or "embedding".
+Model output and file names are always rendered as text, never as HTML.
+
+## Pages and the CSP
+
+Pages are static Astro files under a strict Content Security Policy: no inline scripts or styles,
+no `style=""` or `on*=""` attributes, and no `client:*` islands (they emit inline scripts). A page
+mounts its Svelte component from a processed `<script>`:
+
+```astro
+<div id="app"></div>
+<script>
+  import { mount } from 'svelte';
+  import Notebook from '../components/Notebook.svelte';
+  mount(Notebook, { target: document.getElementById('app')! });
+</script>
+```
+
+The build should fail if any built page breaks these rules.

@@ -9,5 +9,7 @@ Status: design phase. No implementation yet.
 
 ## Design
 
-- [`docs/DESIGN.md`](docs/DESIGN.md): system design draft (architecture, authentication and
+- [`docs/DESIGN.md`](docs/DESIGN.md): system design (architecture, authentication and
   isolation, data model, job queue, ingestion, grounding, build order).
+- [`docs/contracts.md`](docs/contracts.md): how the parts fit: calls, HTTP, errors, limits.
+- [`docs/ui.md`](docs/ui.md): UI rules.
