@@ -1,0 +1,150 @@
+// The browser's view of docs/contracts.md.
+
+export type Account = { id: string; email: string; is_admin: boolean };
+export type Notebook = { id: string; name: string; created: string };
+export type SourceFile = {
+  id: string;
+  title: string;
+  label: string | null;
+  status: 'uploading' | 'queued' | 'processing' | 'ready' | 'failed';
+  progress: { parsed: boolean; chunks_total: number; chunks_embedded: number };
+  error: string | null;
+};
+export type Conversation = { id: string; title: string | null; created: string };
+export type Citation = { number: number; file: string | null; title: string; location: { page: number } };
+export type Claim = { id: string; text: string; kind: 'stated' | 'derived'; steps: string[]; citations: number[] };
+export type Message = {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string | null;
+  outcome: 'answered' | 'partial' | 'not_in_material' | null;
+  claims: Claim[];
+  citations: Citation[];
+  incomplete: boolean;
+  files_not_ready: string[];
+};
+export type Model = {
+  id: string;
+  name: string;
+  base_url: string;
+  model: string;
+  context_size: number;
+  has_key: boolean;
+  revision: number;
+};
+export type Models = {
+  models: Model[];
+  shared: (Partial<Model> & { name: string; model: string }) | null;
+  choice: string | null;
+};
+export type ModelInput = {
+  name: string;
+  base_url: string;
+  model: string;
+  context_size: number;
+  key?: string;
+  revision?: number;
+};
+export type AccountRow = {
+  id: string;
+  email: string;
+  status: 'active' | 'disabled';
+  storage_used: number;
+  storage_limit: number;
+};
+
+export class ApiError extends Error {
+  constructor(
+    public code: string,
+    message: string,
+    public retryable = false,
+    public retryAt: string | null = null,
+  ) {
+    super(message);
+  }
+}
+
+type ErrorBody = { code?: string; message?: string; retryable?: boolean; retry_at?: string };
+
+function toError(body: ErrorBody): ApiError {
+  let message = body.message ?? 'Something went wrong.';
+  if (body.retry_at) {
+    const at = new Date(body.retry_at);
+    const today = at.toDateString() === new Date().toDateString();
+    message += ` You can use it again at ${today ? at.toLocaleTimeString() : at.toLocaleString()}.`;
+  }
+  return new ApiError(body.code ?? 'internal', message, body.retryable, body.retry_at ?? null);
+}
+
+async function send(path: string, init: RequestInit = {}): Promise<Response> {
+  let response: Response;
+  try {
+    response = await fetch(path, { credentials: 'same-origin', ...init });
+  } catch {
+    throw new ApiError('unavailable', "Couldn't reach yournotes. Check your connection.", true);
+  }
+  if (response.ok) return response;
+  if (response.status === 401 && location.pathname !== '/signin') {
+    location.assign('/signin');
+  }
+  // The proxy refuses an oversized body itself, without our error shape.
+  const fallback = response.status === 413 ? { code: 'too_large', message: 'That file is too large.' } : {};
+  throw toError(await response.json().catch(() => fallback));
+}
+
+export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const init: RequestInit = { method };
+  if (body !== undefined) {
+    init.body = JSON.stringify(body);
+    init.headers = { 'content-type': 'application/json' };
+  }
+  const response = await send(path, init);
+  return (response.status === 204 ? undefined : await response.json()) as T;
+}
+
+export async function upload(notebook: string, file: File): Promise<SourceFile> {
+  const response = await send(`/api/notebooks/${notebook}/sources?filename=${encodeURIComponent(file.name)}`, {
+    method: 'POST',
+    body: file,
+    headers: { 'content-type': 'application/pdf' },
+  });
+  return response.json();
+}
+
+export type Stage = { stage: string; count: number | null };
+
+/** Asks, reporting progress, and returns the saved question and answer. */
+export async function ask(
+  conversation: string,
+  question: string,
+  onProgress: (p: Stage) => void,
+): Promise<Message[]> {
+  const response = await send(`/api/conversations/${conversation}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ question }),
+    headers: { 'content-type': 'application/json' },
+  });
+  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  for (;;) {
+    const { value, done } = await reader.read().catch(() => ({ value: undefined, done: true }));
+    if (done) break;
+    buffer += value;
+    let end: number;
+    while ((end = buffer.indexOf('\n\n')) >= 0) {
+      const block = buffer.slice(0, end);
+      buffer = buffer.slice(end + 2);
+      const lines = block.split('\n');
+      const name = lines.find((l) => l.startsWith('event:'))?.slice(6).trim();
+      const data = lines.filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trimStart()).join('\n');
+      if (!name || !data) continue;
+      const parsed = JSON.parse(data);
+      if (name === 'progress') onProgress(parsed);
+      if (name === 'result') return parsed.messages;
+      if (name === 'error') throw toError(parsed);
+    }
+  }
+  throw new ApiError('unavailable', 'The connection dropped. Reload to see whether the answer was saved.', true);
+}
+
+export const message = (e: unknown) => (e instanceof Error ? e.message : 'Something went wrong.');

@@ -1,0 +1,48 @@
+# The only way in. No internal route is reachable through it.
+{
+	admin off
+	auto_https disable_redirects
+}
+
+{$PUBLIC_ORIGIN} {
+	tls internal
+
+	# The request id starts here; whatever the client sent is replaced.
+	request_header X-Request-Id {http.request.uuid}
+
+	@upload {
+		method POST
+		path_regexp ^/api/notebooks/[^/]+/sources$
+	}
+	handle @upload {
+		request_body {
+			# A little over max_file_mb, in the same units, so the app is the one to refuse.
+			max_size 101MiB
+		}
+		reverse_proxy api:8080
+	}
+	handle /api/* {
+		request_body {
+			max_size 64KB
+		}
+		handle /api/auth/* {
+			reverse_proxy auth:8080
+		}
+		handle /api/admin/* {
+			reverse_proxy admin:8080
+		}
+		handle /api/endpoints* {
+			reverse_proxy gateway:8080
+		}
+		handle {
+			reverse_proxy api:8080 {
+				flush_interval -1
+			}
+		}
+	}
+	handle {
+		reverse_proxy web:8080 {
+			header_up -Cookie
+		}
+	}
+}

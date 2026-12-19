@@ -10,6 +10,9 @@ than to a landing page. When in doubt, remove it.
 3. **Notebook.** Files on the left, conversation on the right. On a phone, two plain tabs.
 4. **Settings.** Which model you use, your own models, sign out. Passwords are handled by the sign-in provider.
 
+Admins also have **Admin**: a plain list of people with their status and storage, one way to add
+another, and the shared model.
+
 There is no landing page, dashboard, onboarding tour or welcome hero. New users are on the shared
 model, so the question box works from the first sign-in. With no usable model, it is replaced by one
 sentence and a link to Settings.

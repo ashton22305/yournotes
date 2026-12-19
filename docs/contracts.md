@@ -1,7 +1,7 @@
 # Contracts
 
-What the services promise each other and the browser. [`DESIGN.md`](DESIGN.md) says why. Nothing
-here is built. The scope is the first pass. Values are starting points. The admin dashboard is part
+What the services promise each other and the browser. [`DESIGN.md`](DESIGN.md) says why. The scope
+is the first pass, which is built. Values are starting points. The admin dashboard is part
 of it. Notes and links are in the MVP, but not this first pass.
 
 ## Who may call what
@@ -34,7 +34,8 @@ Each check has one owner. Others rely on it and do not repeat it.
 
 ## Errors
 
-Every failure, public or internal, is `{code, message, retryable, dependency?}`.
+Every failure, public or internal, is `{code, message, retryable, dependency?, retry_at?}`.
+`retry_at` says when a usage limit frees up.
 
 | Code | Status | When | Retryable |
 |---|---|---|---|
@@ -64,7 +65,7 @@ its callback needs the session cookie.
 |---|---|
 | `GET /api/auth/login` | redirect to Entra |
 | `GET /api/auth/callback` | checks Entra's reply, sets the cookie, redirects to the app |
-| `GET /api/auth/me` | the signed-in account |
+| `GET /api/auth/me` | the signed-in account, and whether it is an admin |
 | `POST /api/auth/logout` | 204, clears the cookie |
 
 ### admin
@@ -74,7 +75,7 @@ Every route needs the admin role and a sign-in from the last hour, else 403.
 | Route | Request | Result |
 |---|---|---|
 | `GET /api/admin/accounts` | | id, email, status, storage used, storage limit |
-| `POST /api/admin/accounts` | email | 201, with the temporary password, this once |
+| `POST /api/admin/accounts` | email | 201, `{id, email, temporary_password}`, the password this once |
 | `PATCH /api/admin/accounts/{id}` | enabled, storage limit | the account |
 | `DELETE /api/admin/accounts/{id}` | | 204; data removed 30 days later |
 
@@ -84,7 +85,7 @@ Disabling or deleting your own account is a `conflict`.
 
 | Route | Request | Result |
 |---|---|---|
-| `GET /api/endpoints` | | the user's models, never their keys |
+| `GET /api/endpoints` | | `{models, shared, choice}`: never keys; only admins see where the shared model is |
 | `POST /api/endpoints` | name, base URL, model, context size, key | 201, after a test call |
 | `PATCH /api/endpoints/{id}` | the same, with `revision` | 200; a changed URL needs the key again |
 | `DELETE /api/endpoints/{id}` | | 204 |
@@ -110,7 +111,7 @@ A citation links to `/api/sources/{id}/original#page=<n>`.
 
 | Route | Request | Result |
 |---|---|---|
-| `GET`, `POST /api/notebooks/{id}/conversations` | | list, or 201 |
+| `GET`, `POST /api/notebooks/{id}/conversations` | no body | list, or 201 |
 | `GET`, `PATCH`, `DELETE /api/conversations/{id}` | title | conversation, or 204 |
 | `GET /api/conversations/{id}/messages` | | messages |
 | `POST /api/conversations/{id}/messages` | question | stream |
@@ -140,7 +141,7 @@ A filled diamond means "belongs to": deleting the owner deletes it. A citation o
 
 | Shape | Belongs to | Fields |
 |---|---|---|
-| account | | id, email |
+| account | | id, email, is admin |
 | model | account | id, name, base URL, model, context size, has key, capabilities, revision |
 | notebook | account | id, name, created |
 | file | notebook | id, title, label, type, size, status, progress (parsed, chunks total, chunks embedded), error, pages, created |
@@ -157,6 +158,7 @@ one.
 
 | Call | Caller | Contract |
 |---|---|---|
+| gateway model | api | the context size of the user's chosen model |
 | gateway chat | api, worker | messages, max tokens, temperature, optional JSON schema; returns content and whether it was cut off. The api sends the session; the worker sends its lease |
 | parser | worker | file bytes; returns text per page with how much was unreadable or image |
 | embedding API | api, worker | OpenAI-compatible; returns vectors of whatever size the model uses |

@@ -1,0 +1,20 @@
+# Tests only: a fake sign-in provider, chat model and embedding API. Anyone can sign in as anyone.
+services:
+  fake:
+    image: yournotes-fake
+    build: {context: ., target: service, args: {FEATURES: testkit}}
+    command: [fake-provider]
+    environment:
+      FAKE_URL: http://fake:8080
+      FAKE_PUBLIC_URL: http://localhost:8090
+    ports: ["127.0.0.1:8090:8080"]
+    networks: [faketest]
+  auth: {networks: [faketest]}
+  admin: {networks: [faketest]}
+  api: {networks: [faketest]}
+  worker: {networks: [faketest]}
+  gateway: {networks: [faketest]}
+
+networks:
+  # Outside the blocked Compose range, so the gateway may be granted access to the fake model.
+  faketest: {ipam: {config: [{subnet: 10.213.0.0/24}]}}

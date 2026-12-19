@@ -1,0 +1,373 @@
+//! api: notebooks and files.
+
+use super::api::Api;
+use crate::db::{self, Tx};
+use crate::error::{Dependency, Error, Result};
+use crate::web::{Body, Session, clean_line};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use bytes::BytesMut;
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use std::time::Duration;
+use uuid::Uuid;
+
+const BLOCK: usize = 4 * 1024 * 1024;
+/// An upload that sends nothing for this long is abandoned.
+const IDLE: Duration = Duration::from_secs(60);
+
+pub fn routes() -> Router<Arc<Api>> {
+    Router::new()
+        .route("/api/notebooks", get(list_notebooks).post(add_notebook))
+        .route("/api/notebooks/{id}", get(notebook).patch(rename_notebook).delete(delete_notebook))
+        .route(
+            "/api/notebooks/{id}/sources",
+            get(list_files).post(upload).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route("/api/sources/{id}", get(file).patch(change_file).delete(delete_file))
+        .route("/api/sources/{id}/original", get(original))
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct Notebook {
+    id: Uuid,
+    name: String,
+    #[serde(with = "time::serde::rfc3339")]
+    created: time::OffsetDateTime,
+}
+
+const NOTEBOOK: &str = "SELECT id, name, created_at AS created FROM notebook";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Named {
+    name: String,
+}
+
+async fn list_notebooks(State(app): State<Arc<Api>>, Session(token): Session) -> Result<Json<Vec<Notebook>>> {
+    let mut tx = db::as_session(&app.db, &token).await?;
+    app.signed_in(&mut tx).await?;
+    let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!("{NOTEBOOK} ORDER BY created_at DESC")))
+        .fetch_all(&mut *tx)
+        .await?;
+    Ok(Json(rows))
+}
+
+pub async fn find_notebook(tx: &mut Tx, id: Uuid) -> Result<()> {
+    let found: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM notebook WHERE id = $1").bind(id).fetch_optional(&mut **tx).await?;
+    found.map(|_| ()).ok_or_else(Error::not_found)
+}
+
+async fn read_notebook(tx: &mut Tx, id: Uuid) -> Result<Notebook> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("{NOTEBOOK} WHERE id = $1")))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(Error::not_found)
+}
+
+async fn notebook(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<Json<Notebook>> {
+    let mut tx = db::as_session(&app.db, &token).await?;
+    app.signed_in(&mut tx).await?;
+    Ok(Json(read_notebook(&mut tx, id).await?))
+}
+
+async fn add_notebook(
+    State(app): State<Arc<Api>>,
+    Session(token): Session,
+    Body(body): Body<Named>,
+) -> Result<(StatusCode, Json<Notebook>)> {
+    let name = clean_line(&body.name, 200)?;
+    let mut tx = db::as_session(&app.db, &token).await?;
+    let me = app.signed_in(&mut tx).await?;
+    let (id,): (Uuid,) = sqlx::query_as("INSERT INTO notebook (account_id, name) VALUES ($1, $2) RETURNING id")
+        .bind(me)
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
+    let made = read_notebook(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(made)))
+}
+
+async fn rename_notebook(
+    State(app): State<Arc<Api>>,
+    Session(token): Session,
+    Path(id): Path<Uuid>,
+    Body(body): Body<Named>,
+) -> Result<Json<Notebook>> {
+    let name = clean_line(&body.name, 200)?;
+    let mut tx = db::as_session(&app.db, &token).await?;
+    app.signed_in(&mut tx).await?;
+    sqlx::query("UPDATE notebook SET name = $2 WHERE id = $1").bind(id).bind(name).execute(&mut *tx).await?;
+    let renamed = read_notebook(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(Json(renamed))
+}
+
+/// Runs one of the delete functions. The stored files are queued in file_cleanup; maintenance
+/// removes them.
+async fn delete(app: &Api, token: &str, sql: &'static str, id: Uuid) -> Result<StatusCode> {
+    let mut tx = db::as_session(&app.db, token).await?;
+    app.signed_in(&mut tx).await?;
+    sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_notebook(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<StatusCode> {
+    delete(&app, &token, "SELECT delete_notebook($1)", id).await
+}
+
+async fn delete_file(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<StatusCode> {
+    delete(&app, &token, "SELECT delete_source($1)", id).await
+}
+
+#[derive(Serialize)]
+struct Progress {
+    parsed: bool,
+    chunks_total: i32,
+    chunks_embedded: i32,
+}
+
+#[derive(Serialize)]
+struct FileView {
+    id: Uuid,
+    notebook: Uuid,
+    title: String,
+    label: Option<String>,
+    #[serde(rename = "type")]
+    media_type: String,
+    size: i64,
+    status: String,
+    progress: Progress,
+    error: Option<String>,
+    pages: i32,
+    #[serde(with = "time::serde::rfc3339")]
+    created: time::OffsetDateTime,
+}
+
+#[derive(sqlx::FromRow)]
+struct FileRow {
+    id: Uuid,
+    notebook_id: Uuid,
+    title: String,
+    label: Option<String>,
+    media_type: String,
+    size_bytes: i64,
+    status: String,
+    error: Option<String>,
+    pages: i32,
+    parsed: bool,
+    chunks_total: i32,
+    chunks_embedded: i32,
+    created_at: time::OffsetDateTime,
+}
+
+impl From<FileRow> for FileView {
+    fn from(r: FileRow) -> Self {
+        Self {
+            id: r.id,
+            notebook: r.notebook_id,
+            title: r.title,
+            label: r.label,
+            media_type: r.media_type,
+            size: r.size_bytes,
+            status: r.status,
+            progress: Progress { parsed: r.parsed, chunks_total: r.chunks_total, chunks_embedded: r.chunks_embedded },
+            error: r.error,
+            pages: r.pages,
+            created: r.created_at,
+        }
+    }
+}
+
+const FILE: &str = "SELECT id, notebook_id, title, label, media_type, size_bytes, status, error, pages, parsed,
+    chunks_total, chunks_embedded, created_at FROM source";
+
+async fn read_file(tx: &mut Tx, id: Uuid) -> Result<FileView> {
+    let row: Option<FileRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("{FILE} WHERE id = $1")))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(row.ok_or_else(Error::not_found)?.into())
+}
+
+async fn file(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<Json<FileView>> {
+    let mut tx = db::as_session(&app.db, &token).await?;
+    app.signed_in(&mut tx).await?;
+    Ok(Json(read_file(&mut tx, id).await?))
+}
+
+async fn list_files(State(app): State<Arc<Api>>, Session(token): Session, Path(notebook): Path<Uuid>) -> Result<Json<Vec<FileView>>> {
+    let mut tx = db::as_session(&app.db, &token).await?;
+    app.signed_in(&mut tx).await?;
+    find_notebook(&mut tx, notebook).await?;
+    let rows: Vec<FileRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{FILE} WHERE notebook_id = $1 AND status <> 'uploading' ORDER BY created_at"
+    )))
+    .bind(notebook)
+    .fetch_all(&mut *tx)
+    .await?;
+    Ok(Json(rows.into_iter().map(FileView::from).collect()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileChange {
+    title: Option<String>,
+    /// An empty string clears it.
+    label: Option<String>,
+}
+
+async fn change_file(
+    State(app): State<Arc<Api>>,
+    Session(token): Session,
+    Path(id): Path<Uuid>,
+    Body(body): Body<FileChange>,
+) -> Result<Json<FileView>> {
+    let title = body.title.map(|t| clean_line(&t, 200)).transpose()?;
+    let relabel = body.label.is_some();
+    let label = body.label.filter(|l| !l.trim().is_empty()).map(|l| clean_line(&l, 100)).transpose()?;
+    let mut tx = db::as_session(&app.db, &token).await?;
+    app.signed_in(&mut tx).await?;
+    sqlx::query("UPDATE source SET title = coalesce($2, title), label = CASE WHEN $3 THEN $4 ELSE label END WHERE id = $1")
+        .bind(id)
+        .bind(title)
+        .bind(relabel)
+        .bind(label)
+        .execute(&mut *tx)
+        .await?;
+    let changed = read_file(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(Json(changed))
+}
+
+#[derive(Deserialize)]
+struct Upload {
+    filename: String,
+}
+
+/// The body is the PDF itself. It goes to the file store in blocks; then one transaction applies
+/// the duplicate rule and quota and records the job.
+async fn upload(
+    State(app): State<Arc<Api>>,
+    Session(token): Session,
+    Path(notebook): Path<Uuid>,
+    Query(q): Query<Upload>,
+    request: Request,
+) -> Result<(StatusCode, Json<FileView>)> {
+    let title = clean_line(&q.filename, 200)?;
+    let declared = request.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > app.max_file_bytes) {
+        return Err(Error::too_large());
+    }
+    let mut tx = db::as_session(&app.db, &token).await?;
+    app.signed_in(&mut tx).await?;
+    let (id,): (Uuid,) = sqlx::query_as("SELECT start_upload($1, $2, 'application/pdf')")
+        .bind(notebook)
+        .bind(&title)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let result = receive(&app, &token, id, request).await;
+    if result.is_err() {
+        // Best effort: maintenance sweeps what this misses.
+        let mut tx = db::as_session(&app.db, &token).await?;
+        sqlx::query("DELETE FROM source WHERE id = $1 AND status = 'uploading'").bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
+    }
+    let (job, view) = result?;
+    // A lost message is sent again by maintenance, so a failure here is not the upload's.
+    if let Err(e) = app.queue.send(&job.to_string()).await {
+        crate::log::error("queue_send_failed", serde_json::json!({"file_id": id, "detail": e.detail}));
+    }
+    crate::log::info("job_queued", serde_json::json!({"file_id": id}));
+    Ok((StatusCode::ACCEPTED, Json(view)))
+}
+
+async fn receive(app: &Api, token: &str, id: Uuid, request: Request) -> Result<(Uuid, FileView)> {
+    let mut body = request.into_body().into_data_stream();
+    let (mut buffer, mut hash, mut size, mut blocks) = (BytesMut::new(), Sha256::new(), 0u64, 0u32);
+    let mut checked = false;
+    loop {
+        let part = tokio::time::timeout(IDLE, body.next())
+            .await
+            .map_err(|_| Error::invalid("The upload stalled. Try again."))?;
+        let end = part.is_none();
+        if let Some(part) = part {
+            let part = part.map_err(|_| Error::invalid("The upload was interrupted."))?;
+            size += part.len() as u64;
+            if size > app.max_file_bytes {
+                return Err(Error::too_large());
+            }
+            hash.update(&part);
+            buffer.extend_from_slice(&part);
+        }
+        if !checked && (buffer.len() >= 5 || end) {
+            if !buffer.starts_with(b"%PDF-") {
+                return Err(Error::invalid("Only PDF files can be added."));
+            }
+            checked = true;
+        }
+        while buffer.len() >= BLOCK || (end && !buffer.is_empty()) {
+            let block = buffer.split_to(buffer.len().min(BLOCK)).freeze();
+            app.blobs.put_block(&id.to_string(), blocks, block).await?;
+            blocks += 1;
+        }
+        if end {
+            break;
+        }
+    }
+    app.blobs.commit(&id.to_string(), blocks).await?;
+    let mut tx = db::as_session(&app.db, token).await?;
+    let finished: Result<(Uuid,)> = sqlx::query_as("SELECT finish_upload($1, $2, $3, $4)")
+        .bind(id)
+        .bind(hash.finalize().to_vec())
+        .bind(size as i64)
+        .bind(crate::log::request_id())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(Error::from);
+    let (job,) = match finished {
+        Ok(job) => job,
+        Err(e) => {
+            app.blobs.delete(&id.to_string()).await.ok();
+            return Err(e);
+        }
+    };
+    let view = read_file(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok((job, view))
+}
+
+async fn original(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<Response> {
+    let mut tx = db::as_session(&app.db, &token).await?;
+    app.signed_in(&mut tx).await?;
+    let view = read_file(&mut tx, id).await?;
+    drop(tx);
+    if view.status == "uploading" {
+        return Err(Error::not_found());
+    }
+    let stored = app.blobs.get(&id.to_string()).await.map_err(|e| {
+        if e.code == crate::error::Code::NotFound { Error::unavailable(Dependency::FileStore) } else { e }
+    })?;
+    // The name is percent-encoded, so nothing in it can break out of the header.
+    let name: String = url::form_urlencoded::byte_serialize(view.title.as_bytes()).collect::<String>().replace('+', "%20");
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/pdf".to_owned()),
+            (header::CONTENT_DISPOSITION, format!("inline; filename*=UTF-8''{name}")),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+            (header::CACHE_CONTROL, "private, no-store".to_owned()),
+        ],
+        axum::body::Body::from_stream(stored.bytes_stream()),
+    )
+        .into_response())
+}

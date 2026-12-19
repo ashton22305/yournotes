@@ -1,0 +1,192 @@
+//! The admin dashboard: accounts and storage limits. It never sees content.
+
+use crate::db::{self, Tx};
+use crate::error::{Error, Result};
+use crate::oidc::Directory;
+use crate::web::{Body, Session};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::{get, patch};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use std::sync::Arc;
+use uuid::Uuid;
+
+pub struct Admin {
+    pub db: PgPool,
+    pub directory: Directory,
+}
+
+pub fn router(state: Arc<Admin>) -> Router {
+    Router::new()
+        .route("/api/admin/accounts", get(list).post(add))
+        .route("/api/admin/accounts/{id}", patch(change).delete(remove))
+        .with_state(state)
+}
+
+/// The admin's own account id, or an error: an admin role and a sign-in from the last hour.
+async fn admin(app: &Admin, token: &str) -> Result<(Tx, Uuid)> {
+    let mut tx = db::as_session(&app.db, token).await?;
+    let (id, recent): (Option<Uuid>, bool) = sqlx::query_as("SELECT current_account(), is_recent_admin()")
+        .fetch_one(&mut *tx)
+        .await?;
+    let id = id.ok_or_else(Error::unauthenticated)?;
+    if !recent {
+        return Err(Error::forbidden("Sign out and in again to use the admin dashboard."));
+    }
+    Ok((tx, id))
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct Row {
+    id: Uuid,
+    email: String,
+    status: String,
+    storage_used: i64,
+    storage_limit: i64,
+}
+
+const ROWS: &str = "SELECT a.id, a.email,
+    CASE WHEN a.blocked_at IS NULL THEN 'active' ELSE 'disabled' END AS status,
+    coalesce(u.bytes, 0) AS storage_used,
+    coalesce(a.quota_bytes, s.default_quota_bytes) AS storage_limit
+  FROM account a CROSS JOIN settings s LEFT JOIN storage_used() u ON u.account_id = a.id
+  WHERE a.deleted_at IS NULL AND ($1::uuid IS NULL OR a.id = $1) ORDER BY a.email";
+
+async fn list(State(app): State<Arc<Admin>>, Session(token): Session) -> Result<Json<Vec<Row>>> {
+    let (mut tx, _) = admin(&app, &token).await?;
+    let rows = sqlx::query_as(ROWS).bind(None::<Uuid>).fetch_all(&mut *tx).await?;
+    Ok(Json(rows))
+}
+
+async fn audit(tx: &mut Tx, admin: Uuid, action: &str, target: Uuid) -> Result<()> {
+    sqlx::query("INSERT INTO audit (admin_id, action, target_id) VALUES ($1, $2, $3)")
+        .bind(admin)
+        .bind(action)
+        .bind(target)
+        .execute(&mut **tx)
+        .await?;
+    crate::log::info("admin_action", serde_json::json!({"account_id": admin, "action": action, "target_id": target}));
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewAccount {
+    email: String,
+}
+
+fn temporary_password() -> String {
+    // Upper, lower, digit and symbol, as Entra requires, then 96 random bits.
+    format!("Aa1-{}", &crate::web::new_token()[..24])
+}
+
+fn clean_email(email: &str) -> Result<String> {
+    let email = email.trim().to_lowercase();
+    let ok = email.len() <= 254
+        && email.split_once('@').is_some_and(|(name, domain)| !name.is_empty() && domain.contains('.'))
+        && !email.chars().any(|c| c.is_whitespace() || c.is_control());
+    ok.then_some(email).ok_or_else(|| Error::invalid("Enter an email address."))
+}
+
+async fn add(
+    State(app): State<Arc<Admin>>,
+    Session(token): Session,
+    Body(new): Body<NewAccount>,
+) -> Result<(StatusCode, Json<serde_json::Value>)> {
+    let email = clean_email(&new.email)?;
+    let (mut tx, me) = admin(&app, &token).await?;
+    let password = temporary_password();
+    let oid = app.directory.create(&email, &password).await?;
+    let saved: Result<(Uuid,)> = sqlx::query_as("INSERT INTO account (entra_oid, email) VALUES ($1, $2) RETURNING id")
+        .bind(&oid)
+        .bind(&email)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(Error::from);
+    let id = match saved {
+        Ok((id,)) => id,
+        Err(e) => {
+            // Do not leave an account nobody knows the password of.
+            app.directory.delete(&oid).await.ok();
+            return Err(e);
+        }
+    };
+    audit(&mut tx, me, "add", id).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(serde_json::json!({"id": id, "email": email, "temporary_password": password}))))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    enabled: Option<bool>,
+    storage_limit: Option<i64>,
+}
+
+async fn target(tx: &mut Tx, id: Uuid) -> Result<String> {
+    let found: Option<(String,)> = sqlx::query_as("SELECT entra_oid FROM account WHERE id = $1 AND deleted_at IS NULL")
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(found.ok_or_else(Error::not_found)?.0)
+}
+
+fn not_yourself(me: Uuid, id: Uuid) -> Result<()> {
+    if me == id {
+        return Err(Error::conflict("You can't disable or delete your own account."));
+    }
+    Ok(())
+}
+
+async fn change(
+    State(app): State<Arc<Admin>>,
+    Session(token): Session,
+    Path(id): Path<Uuid>,
+    Body(change): Body<Change>,
+) -> Result<Json<Row>> {
+    let (mut tx, me) = admin(&app, &token).await?;
+    let oid = target(&mut tx, id).await?;
+    if let Some(limit) = change.storage_limit {
+        if limit < 0 {
+            return Err(Error::invalid("A storage limit can't be negative."));
+        }
+        sqlx::query("UPDATE account SET quota_bytes = $2 WHERE id = $1")
+            .bind(id)
+            .bind(limit)
+            .execute(&mut *tx)
+            .await?;
+        audit(&mut tx, me, "storage_limit", id).await?;
+    }
+    if let Some(enabled) = change.enabled {
+        if !enabled {
+            not_yourself(me, id)?;
+        }
+        app.directory.set_enabled(&oid, enabled).await?;
+        sqlx::query("UPDATE account SET blocked_at = CASE WHEN $2 THEN NULL ELSE now() END WHERE id = $1")
+            .bind(id)
+            .bind(enabled)
+            .execute(&mut *tx)
+            .await?;
+        audit(&mut tx, me, if enabled { "enable" } else { "disable" }, id).await?;
+    }
+    let row = sqlx::query_as(ROWS).bind(Some(id)).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(row))
+}
+
+async fn remove(State(app): State<Arc<Admin>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<StatusCode> {
+    let (mut tx, me) = admin(&app, &token).await?;
+    not_yourself(me, id)?;
+    let oid = target(&mut tx, id).await?;
+    app.directory.delete(&oid).await?;
+    // Sessions and leases end now; the data is removed 30 days later.
+    sqlx::query("UPDATE account SET deleted_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    audit(&mut tx, me, "delete", id).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}

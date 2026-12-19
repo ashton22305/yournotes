@@ -1,0 +1,74 @@
+<script lang="ts">
+  import { message, type Model, type ModelInput } from '../lib/api';
+
+  let {
+    model,
+    notice,
+    save,
+    cancel,
+  }: {
+    model: Partial<Model> | null;
+    notice: string;
+    save: (input: ModelInput) => Promise<void>;
+    cancel: () => void;
+  } = $props();
+
+  // A form edits a copy taken when it opens.
+  // svelte-ignore state_referenced_locally
+  const start = model;
+  let name = $state(start?.name ?? '');
+  let baseUrl = $state(start?.base_url ?? '');
+  let modelName = $state(start?.model ?? '');
+  let context = $state(start?.context_size ?? 8192);
+  let key = $state('');
+  let removeKey = $state(false);
+  let error = $state('');
+  let saving = $state(false);
+
+  const local = $derived(/\/\/(localhost|127\.0\.0\.1)([:/]|$)/i.test(baseUrl));
+  const needsKey = $derived(!!start?.has_key && !removeKey && baseUrl !== start.base_url);
+
+  async function submit(event: SubmitEvent) {
+    event.preventDefault();
+    saving = true;
+    error = '';
+    try {
+      await save({
+        name,
+        base_url: baseUrl,
+        model: modelName,
+        context_size: context,
+        // An empty key means none; leaving it out keeps the stored one.
+        ...(removeKey ? { key: '' } : key ? { key } : {}),
+        ...(start?.revision ? { revision: start.revision } : {}),
+      });
+    } catch (e) {
+      error = message(e);
+    }
+    saving = false;
+  }
+</script>
+
+<form onsubmit={submit}>
+  <label>Name <input bind:value={name} required maxlength="100" /></label>
+  <label>URL <input bind:value={baseUrl} required type="url" placeholder="https://api.example.com/v1" /></label>
+  {#if local}
+    <p>From yournotes, your computer is host.docker.internal. Your admin must allow that address for you.</p>
+  {/if}
+  <label>Model <input bind:value={modelName} required maxlength="200" /></label>
+  <label>Context size in tokens <input type="number" bind:value={context} required min="4096" max="2000000" /></label>
+  <label>
+    Key
+    <input type="password" bind:value={key} required={needsKey} disabled={removeKey} autocomplete="off" />
+    {#if start?.has_key}<span class="secondary">Leave empty to keep the stored key.</span>{/if}
+  </label>
+  {#if start?.has_key}
+    <label class="row"><input type="checkbox" bind:checked={removeKey} /> Remove the stored key</label>
+  {/if}
+  <p>{notice}</p>
+  {#if error}<p class="error" role="alert">{error}</p>{/if}
+  <div class="row">
+    <button class="primary" disabled={saving}>Save</button>
+    <button type="button" onclick={cancel}>Cancel</button>
+  </div>
+</form>

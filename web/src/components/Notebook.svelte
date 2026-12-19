@@ -1,0 +1,220 @@
+<script lang="ts">
+  import {
+    api, ask, message, upload, ApiError,
+    type Conversation, type Message, type Models, type Notebook, type SourceFile, type Stage,
+  } from '../lib/api';
+  import Answer from './Answer.svelte';
+
+  const id = new URLSearchParams(location.search).get('id') ?? '';
+
+  let notebook = $state<Notebook | null>(null);
+  let files = $state<SourceFile[]>([]);
+  let conversations = $state<Conversation[]>([]);
+  let current = $state<string | null>(null);
+  let messages = $state<Message[]>([]);
+  let question = $state('');
+  let working = $state('');
+  let usable = $state(true);
+  let tab = $state<'files' | 'conversation'>('conversation');
+  let fileError = $state('');
+  let askError = $state<ApiError | null>(null);
+  let pageError = $state('');
+  let uploading = $state<string[]>([]);
+
+  const states = { uploading: 'Uploading', queued: 'Waiting', processing: 'Reading', ready: 'Ready', failed: '' };
+  const busy = $derived(files.some((f) => f.status === 'queued' || f.status === 'processing'));
+  const ready = $derived(files.some((f) => f.status === 'ready'));
+
+  async function loadFiles() {
+    files = await api('GET', `/api/notebooks/${id}/sources`);
+  }
+  async function load() {
+    try {
+      notebook = await api('GET', `/api/notebooks/${id}`);
+      await loadFiles();
+      conversations = await api('GET', `/api/notebooks/${id}/conversations`);
+      const models = await api<Models>('GET', '/api/endpoints');
+      usable = models.choice === 'shared' ? models.shared !== null : models.choice !== null;
+      if (conversations[0]) await open(conversations[0].id);
+    } catch (e) {
+      pageError = message(e);
+    }
+  }
+  async function open(conversation: string | null) {
+    current = conversation;
+    askError = null;
+    messages = conversation ? await api('GET', `/api/conversations/${conversation}/messages`) : [];
+  }
+
+  // While any file is being processed, look again every few seconds.
+  $effect(() => {
+    if (!busy) return;
+    const timer = setInterval(() => loadFiles().catch(() => {}), 3000);
+    return () => clearInterval(timer);
+  });
+
+  async function add(event: Event) {
+    const input = event.target as HTMLInputElement;
+    fileError = '';
+    for (const file of Array.from(input.files ?? [])) {
+      uploading = [...uploading, file.name];
+      try {
+        await upload(id, file);
+      } catch (e) {
+        fileError = `${file.name}: ${message(e)}`;
+      }
+      uploading = uploading.filter((n) => n !== file.name);
+      await loadFiles().catch(() => {});
+    }
+    input.value = '';
+  }
+
+  async function fileAction(work: () => Promise<unknown>) {
+    fileError = '';
+    try {
+      await work();
+      await loadFiles();
+    } catch (e) {
+      fileError = message(e);
+    }
+  }
+  function renameFile(f: SourceFile) {
+    const title = prompt('Name', f.title);
+    if (title) fileAction(() => api('PATCH', `/api/sources/${f.id}`, { title }));
+  }
+  function labelFile(f: SourceFile) {
+    const label = prompt('Label', f.label ?? '');
+    if (label !== null) fileAction(() => api('PATCH', `/api/sources/${f.id}`, { label }));
+  }
+  function removeFile(f: SourceFile) {
+    if (confirm(`Delete "${f.title}"?`)) fileAction(() => api('DELETE', `/api/sources/${f.id}`));
+  }
+
+  async function removeConversation() {
+    if (!current || !confirm('Delete this conversation?')) return;
+    try {
+      await api('DELETE', `/api/conversations/${current}`);
+      conversations = conversations.filter((c) => c.id !== current);
+      await open(conversations[0]?.id ?? null);
+    } catch (e) {
+      askError = e as ApiError;
+    }
+  }
+
+  async function submit(event?: Event) {
+    event?.preventDefault();
+    if (!question.trim() || working || !ready) return;
+    askError = null;
+    working = 'Searching your files';
+    try {
+      if (!current) {
+        const made = await api<Conversation>('POST', `/api/notebooks/${id}/conversations`);
+        conversations = [made, ...conversations];
+        current = made.id;
+      }
+      const saved = await ask(current, question, (p: Stage) => {
+        working =
+          p.stage === 'understanding' ? 'Reading your question'
+          : p.stage === 'reading' ? `Reading ${p.count} passages`
+          : p.stage === 'checking' ? `Checking ${p.count} claims`
+          : p.stage === 'repairing' ? `Rechecking ${p.count} claims`
+          : 'Searching your files';
+      });
+      messages = [...messages, ...saved];
+      question = '';
+      conversations = await api('GET', `/api/notebooks/${id}/conversations`);
+    } catch (e) {
+      askError = e instanceof ApiError ? e : new ApiError('internal', message(e));
+    }
+    working = '';
+  }
+  load();
+</script>
+
+{#if pageError}
+  <p class="error" role="alert">{pageError}</p>
+{:else if notebook}
+  <h1>{notebook.name}</h1>
+  <div class="tabs row">
+    <button aria-pressed={tab === 'files'} onclick={() => (tab = 'files')}>Files</button>
+    <button aria-pressed={tab === 'conversation'} onclick={() => (tab = 'conversation')}>Conversation</button>
+  </div>
+  <div class="columns">
+    <section class:hidden={tab !== 'files'} aria-label="Files">
+      <label class="file">Add file <input type="file" accept="application/pdf" multiple onchange={add} /></label>
+      {#if fileError}<p class="error" role="alert">{fileError}</p>{/if}
+      <ul class="list">
+        {#each uploading as name}<li>{name}<br /><span class="secondary">Uploading</span></li>{/each}
+        {#each files as f (f.id)}
+          <li>
+            <a href={`/api/sources/${f.id}/original`} target="_blank" rel="noopener">{f.title}</a>
+            {#if f.label}<span class="secondary">{f.label}</span>{/if}
+            <br />
+            {#if f.status === 'failed'}
+              <span class="error">{f.error}</span>
+            {:else}
+              <span class="secondary">
+                {states[f.status]}{#if f.status === 'processing' && f.progress.chunks_total}, {f.progress.chunks_embedded}
+                  of {f.progress.chunks_total}{/if}
+              </span>
+            {/if}
+            <div class="row">
+              {#if f.status !== 'failed'}
+                <button onclick={() => renameFile(f)}>Rename</button>
+                <button onclick={() => labelFile(f)}>Label</button>
+              {/if}
+              <button onclick={() => removeFile(f)}>Delete</button>
+            </div>
+          </li>
+        {:else}
+          <li class="secondary">No files yet.</li>
+        {/each}
+      </ul>
+    </section>
+    <section class:hidden={tab !== 'conversation'} aria-label="Conversation">
+      <div class="row">
+        <label class="grow">
+          Conversation
+          <select value={current ?? ''} onchange={(e) => open(e.currentTarget.value || null)} disabled={!!working}>
+            <option value="">New conversation</option>
+            {#each conversations as c (c.id)}<option value={c.id}>{c.title ?? 'Untitled'}</option>{/each}
+          </select>
+        </label>
+        {#if current}<button onclick={removeConversation} disabled={!!working}>Delete</button>{/if}
+      </div>
+      {#each messages as m (m.id)}
+        {#if m.role === 'user'}
+          <p class="question">{m.text}</p>
+        {:else}
+          <Answer answer={m} />
+        {/if}
+      {/each}
+      {#if working}<p class="secondary" role="status">{working}</p>{/if}
+      {#if askError}
+        <p class="error" role="alert">
+          {askError.message}
+          {#if askError.retryable && !askError.retryAt}<button onclick={() => submit()}>Ask again</button>{/if}
+        </p>
+      {/if}
+      {#if !usable}
+        <p><a href="/settings">Choose a model in Settings</a> before asking.</p>
+      {:else}
+        <form onsubmit={submit}>
+          <label>
+            Question
+            <textarea
+              bind:value={question}
+              rows="3"
+              maxlength="2000"
+              required
+              onkeydown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) submit(e);
+              }}></textarea>
+          </label>
+          <button class="primary" disabled={!ready || !!working}>Ask</button>
+          {#if !ready}<span class="secondary">Add a file and wait for it to be ready.</span>{/if}
+        </form>
+      {/if}
+    </section>
+  </div>
+{/if}

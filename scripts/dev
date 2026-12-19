@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Build and test inside containers; nothing but Docker is needed on the host.
+#   scripts/dev cargo <args>    cargo, with a disposable Postgres at $TEST_DATABASE_URL
+#   scripts/dev npm <args>      npm in web/
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+docker=(docker); [ -w /var/run/docker.sock ] || docker=(sudo docker)
+user="$(id -u):$(id -g)"
+cache="$HOME/.cache/yournotes-dev"
+mkdir -p "$cache/cargo" "$cache/target" "$cache/npm"
+cmd="${1:?cargo or npm}"; shift
+
+case "$cmd" in
+  cargo)
+    printf 'FROM rust:1-slim-trixie\nRUN rustup component add clippy rustfmt\n' \
+      | "${docker[@]}" build -q -t yn-rust-tools - >/dev/null
+    name="yn-test-$$"
+    trap '"${docker[@]}" rm -f -v "$name-db" >/dev/null 2>&1; "${docker[@]}" network rm "$name" >/dev/null 2>&1' EXIT
+    "${docker[@]}" network create "$name" >/dev/null
+    "${docker[@]}" run -d --name "$name-db" --network "$name" --network-alias db \
+      -e POSTGRES_PASSWORD=test pgvector/pgvector:pg17 -c fsync=off >/dev/null
+    until "${docker[@]}" exec "$name-db" pg_isready -q -h 127.0.0.1 -U postgres; do sleep 0.5; done
+    "${docker[@]}" run --rm --network "$name" --user "$user" \
+      -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=3 \
+      -e TEST_DATABASE_URL=postgres://postgres:test@db/postgres \
+      -v "$cache/cargo:/cargo" -v "$cache/target:/target" -v "$root:/w" -w /w \
+      yn-rust-tools sh -c 'PATH=$PATH:/usr/local/cargo/bin; exec cargo "$@"' sh "$@"
+    ;;
+  npm)
+    "${docker[@]}" run --rm --user "$user" -e HOME=/tmp -e npm_config_cache=/npm \
+      -e ASTRO_TELEMETRY_DISABLED=1 -v "$cache/npm:/npm" -v "$root/web:/w" -w /w \
+      node:24-trixie-slim npm "$@"
+    ;;
+  *) echo "unknown command $cmd" >&2; exit 2 ;;
+esac

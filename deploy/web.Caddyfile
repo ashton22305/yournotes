@@ -1,0 +1,14 @@
+{
+	admin off
+	auto_https off
+}
+:8080 {
+	root * /srv
+	header {
+		Content-Security-Policy "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+	}
+	try_files {path} {path}.html
+	file_server
+}

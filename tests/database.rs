@@ -1,0 +1,411 @@
+//! The database is the last line between users, so it is tested directly, as each service's role.
+//! Needs TEST_DATABASE_URL (scripts/dev provides one).
+
+use sqlx::{AssertSqlSafe, PgPool};
+use uuid::Uuid;
+use yournotes::config::Limits;
+use yournotes::error::Code;
+use yournotes::{db, setup};
+
+struct World {
+    owner: PgPool,
+    auth: PgPool,
+    admin: PgPool,
+    api: PgPool,
+    worker: PgPool,
+    gateway: PgPool,
+}
+
+struct User {
+    id: Uuid,
+    token: String,
+    notebook: Uuid,
+}
+
+/// A fresh database per test.
+async fn world() -> World {
+    let base = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
+    let server = db::pool(&base, 1).unwrap();
+    let name = format!("t{}", Uuid::new_v4().simple());
+    // Roles are shared by the whole server, so migrations run one at a time.
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = LOCK.lock().await;
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&server).await.unwrap();
+    let url = |user: &str, password: &str| {
+        let mut u = url::Url::parse(&base).unwrap();
+        u.set_username(user).unwrap();
+        u.set_password(Some(password)).unwrap();
+        u.set_path(&name);
+        db::pool(u.as_str(), 4).unwrap()
+    };
+    let owner = url("postgres", "test");
+    let passwords: Vec<_> = setup::ROLES.iter().map(|r| (*r, "pw".to_owned())).collect();
+    setup::migrate(&owner, &Limits::defaults(), &passwords).await.unwrap();
+    World {
+        owner,
+        auth: url("auth", "pw"),
+        admin: url("admin", "pw"),
+        api: url("api", "pw"),
+        worker: url("worker", "pw"),
+        gateway: url("gateway", "pw"),
+    }
+}
+
+async fn exec(pool: &PgPool, sql: &str) {
+    sqlx::query(AssertSqlSafe(sql.to_owned())).execute(pool).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+async fn session(w: &World, account: Uuid, admin: bool) -> String {
+    let token = yournotes::web::new_token();
+    sqlx::query(
+        "INSERT INTO session (token_hash, account_id, is_admin, expires_at)
+         VALUES (sha256(convert_to($1, 'UTF8')), $2, $3, now() + interval '1 day')",
+    )
+    .bind(&token)
+    .bind(account)
+    .bind(admin)
+    .execute(&w.auth)
+    .await
+    .unwrap();
+    token
+}
+
+async fn user(w: &World, name: &str) -> User {
+    let (id,): (Uuid,) = sqlx::query_as("INSERT INTO account (entra_oid, email) VALUES ($1, $1) RETURNING id")
+        .bind(name)
+        .fetch_one(&w.auth)
+        .await
+        .unwrap();
+    let token = session(w, id, false).await;
+    let mut tx = db::as_session(&w.api, &token).await.unwrap();
+    let (notebook,): (Uuid,) = sqlx::query_as("INSERT INTO notebook (account_id, name) VALUES ($1, 'n') RETURNING id")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    User { id, token, notebook }
+}
+
+async fn upload(w: &World, u: &User, hash: u8) -> yournotes::error::Result<(Uuid, Uuid)> {
+    let mut tx = db::as_session(&w.api, &u.token).await?;
+    let (source,): (Uuid,) = sqlx::query_as("SELECT start_upload($1, 'f.pdf', 'application/pdf')")
+        .bind(u.notebook)
+        .fetch_one(&mut *tx)
+        .await?;
+    let (job,): (Uuid,) = sqlx::query_as("SELECT finish_upload($1, $2, 10, 'req')")
+        .bind(source)
+        .bind(vec![hash; 32])
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok((source, job))
+}
+
+/// How many rows of `table` this session can see.
+async fn seen(pool: &PgPool, token: &str, table: &str) -> i64 {
+    let mut tx = db::as_session(pool, token).await.unwrap();
+    sqlx::query_as::<_, (i64,)>(AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+        .0
+}
+
+async fn claim(w: &World) -> Option<(String, Uuid)> {
+    sqlx::query_as("SELECT lease, job_id FROM claim_job()").fetch_optional(&w.worker).await.unwrap()
+}
+
+/// Gets one file to `ready` the way the worker does.
+async fn make_ready(w: &World, u: &User, source: Uuid, lease: &str) {
+    let mut tx = db::as_lease(&w.worker, lease).await.unwrap();
+    exec_tx(&mut tx, "SELECT ingest_start()").await;
+    sqlx::query("INSERT INTO chunk (account_id, notebook_id, source_id, seq, page, body) VALUES ($1, $2, $3, 0, 1, 'text')")
+        .bind(u.id)
+        .bind(u.notebook)
+        .bind(source)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    exec_tx(&mut tx, "UPDATE chunk SET embedding = '[1,0]', embedding_model = 'm'").await;
+    exec_tx(&mut tx, "UPDATE source SET pages = 1").await;
+    exec_tx(&mut tx, "SELECT ingest_publish()").await;
+    tx.commit().await.unwrap();
+}
+
+async fn exec_tx(tx: &mut db::Tx, sql: &str) {
+    sqlx::query(AssertSqlSafe(sql.to_owned())).execute(&mut **tx).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+#[tokio::test]
+async fn one_user_never_reaches_anothers_rows() {
+    let w = world().await;
+    let (a, b) = (user(&w, "a").await, user(&w, "b").await);
+    let (source, _) = upload(&w, &b, 1).await.unwrap();
+    for table in ["notebook", "source", "job"] {
+        let expected = i64::from(table == "notebook");
+        if table != "job" {
+            assert_eq!(seen(&w.api, &a.token, table).await, expected, "{table}");
+        }
+    }
+    let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
+    for sql in [
+        format!("UPDATE notebook SET name = 'x' WHERE id = '{}'", b.notebook),
+        format!("DELETE FROM source WHERE id = '{source}'"),
+    ] {
+        let done = sqlx::query(AssertSqlSafe(sql.clone())).execute(&mut *tx).await.unwrap();
+        assert_eq!(done.rows_affected(), 0, "{sql}");
+    }
+    drop(tx);
+    // Writing a row that claims to be B's, or that points into B's notebook, is refused.
+    for (owner, notebook) in [(b.id, b.notebook), (a.id, b.notebook)] {
+        let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
+        let r = sqlx::query("INSERT INTO conversation (account_id, notebook_id) VALUES ($1, $2)")
+            .bind(owner)
+            .bind(notebook)
+            .execute(&mut *tx)
+            .await;
+        assert!(r.is_err());
+    }
+    for (sql, id) in [("SELECT delete_source($1)", source), ("SELECT delete_notebook($1)", b.notebook)] {
+        let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
+        let r = sqlx::query(sql).bind(id).execute(&mut *tx).await;
+        assert_eq!(yournotes::error::Error::from(r.unwrap_err()).code, Code::NotFound);
+    }
+    let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
+    let r = sqlx::query("SELECT start_upload($1, 'f', 't')").bind(b.notebook).execute(&mut *tx).await;
+    assert_eq!(yournotes::error::Error::from(r.unwrap_err()).code, Code::NotFound);
+}
+
+#[tokio::test]
+async fn only_a_live_session_of_an_enabled_account_counts() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    assert_eq!(seen(&w.api, &a.token, "notebook").await, 1);
+    assert_eq!(seen(&w.api, "forged", "notebook").await, 0);
+    assert_eq!(seen(&w.api, "", "notebook").await, 0);
+    // The setting is per transaction, so the pooled connection keeps nothing.
+    let (left,): (i64,) = sqlx::query_as("SELECT count(*) FROM notebook").fetch_one(&w.api).await.unwrap();
+    assert_eq!(left, 0);
+    exec(&w.owner, "UPDATE session SET expires_at = now() - interval '1 second'").await;
+    assert_eq!(seen(&w.api, &a.token, "notebook").await, 0);
+    let fresh = session(&w, a.id, false).await;
+    exec(&w.admin, "UPDATE account SET blocked_at = now()").await;
+    assert_eq!(seen(&w.api, &fresh, "notebook").await, 0);
+    let (sessions,): (i64,) = sqlx::query_as("SELECT count(*) FROM session").fetch_one(&w.auth).await.unwrap();
+    assert_eq!(sessions, 0, "disabling ends every session");
+}
+
+#[tokio::test]
+async fn roles_are_held_to_their_grants() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    let denied = |pool: &PgPool, sql: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let r = sqlx::query(sql).execute(&pool).await;
+            let code = r.err().and_then(|e| e.as_database_error().and_then(|d| d.code().map(|c| c.into_owned())));
+            assert_eq!(code.as_deref(), Some("42501"), "{sql}");
+        }
+    };
+    for (pool, sql) in [
+        (&w.admin, "SELECT * FROM notebook"),
+        (&w.admin, "SELECT * FROM source"),
+        (&w.admin, "SELECT * FROM message"),
+        (&w.auth, "SELECT * FROM notebook"),
+        (&w.api, "SELECT key_cipher FROM endpoint"),
+        (&w.api, "SELECT * FROM session"),
+        (&w.api, "SELECT claim_job()"),
+        (&w.api, "UPDATE account SET quota_bytes = 0"),
+        (&w.api, "UPDATE message SET body = '{}'"),
+        (&w.gateway, "SELECT * FROM source"),
+        (&w.gateway, "SELECT * FROM chunk"),
+        (&w.gateway, "INSERT INTO private_grant VALUES (NULL, 'x', 1)"),
+        (&w.worker, "SELECT * FROM session"),
+        (&w.worker, "SELECT * FROM message"),
+        (&w.worker, "SELECT * FROM endpoint"),
+        (&w.auth, "SELECT sweep()"),
+        (&w.api, "CREATE TABLE t (x int)"),
+        (&w.api, "CREATE TEMP TABLE t (x int)"),
+    ] {
+        denied(pool, sql).await;
+    }
+    // Without a lease the worker sees no content.
+    upload(&w, &a, 1).await.unwrap();
+    let (rows,): (i64,) = sqlx::query_as("SELECT count(*) FROM source").fetch_one(&w.worker).await.unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
+async fn the_shared_model_is_only_for_a_recent_admin_to_set() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    let insert = "INSERT INTO endpoint (id, account_id, name, base_url, model, context_tokens, json_schema, vision)
+                  VALUES (gen_random_uuid(), NULL, 'n', 'https://x', 'm', 8000, false, false)";
+    let mut tx = db::as_session(&w.gateway, &a.token).await.unwrap();
+    assert!(sqlx::query(insert).execute(&mut *tx).await.is_err());
+    let admin = session(&w, a.id, true).await;
+    let mut tx = db::as_session(&w.gateway, &admin).await.unwrap();
+    exec_tx(&mut tx, insert).await;
+    tx.commit().await.unwrap();
+    // Everyone sees it; nobody else can change it, and an old sign-in is not enough.
+    let b = user(&w, "b").await;
+    assert_eq!(seen(&w.gateway, &b.token, "endpoint").await, 1);
+    let mut tx = db::as_session(&w.gateway, &b.token).await.unwrap();
+    let done = sqlx::query("UPDATE endpoint SET name = 'stolen'").execute(&mut *tx).await.unwrap();
+    assert_eq!(done.rows_affected(), 0);
+    drop(tx);
+    exec(&w.owner, "UPDATE session SET signed_in_at = now() - interval '2 hours'").await;
+    let mut tx = db::as_session(&w.gateway, &admin).await.unwrap();
+    let done = sqlx::query("DELETE FROM endpoint").execute(&mut *tx).await.unwrap();
+    assert_eq!(done.rows_affected(), 0);
+}
+
+#[tokio::test]
+async fn upload_rules() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    upload(&w, &a, 1).await.unwrap();
+    assert_eq!(upload(&w, &a, 1).await.unwrap_err().code, Code::Conflict, "duplicate");
+    exec(&w.admin, "UPDATE account SET quota_bytes = 15").await;
+    assert_eq!(upload(&w, &a, 2).await.unwrap_err().code, Code::Conflict, "quota");
+    exec(&w.admin, "UPDATE account SET quota_bytes = 0").await;
+    assert_eq!(upload(&w, &a, 3).await.unwrap_err().code, Code::Conflict);
+    // Deleting queues the stored file for removal.
+    let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
+    sqlx::query("SELECT delete_notebook($1)").bind(a.notebook).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let (queued,): (i64,) = sqlx::query_as("SELECT count(*) FROM file_cleanup").fetch_one(&w.worker).await.unwrap();
+    assert_eq!(queued, 1);
+}
+
+#[tokio::test]
+async fn a_lease_reaches_one_file_and_a_lost_lease_writes_nothing() {
+    let w = world().await;
+    let (a, b) = (user(&w, "a").await, user(&w, "b").await);
+    let (first, job) = upload(&w, &a, 1).await.unwrap();
+    let (other, _) = upload(&w, &b, 2).await.unwrap();
+    let (lease, claimed) = claim(&w).await.unwrap();
+    assert_eq!(claimed, job);
+    let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
+    let ids: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM source").fetch_all(&mut *tx).await.unwrap();
+    assert_eq!(ids, [(first,)]);
+    let r = sqlx::query("INSERT INTO chunk (account_id, notebook_id, source_id, seq, page, body) VALUES ($1, $2, $3, 0, 1, 'x')")
+        .bind(b.id)
+        .bind(b.notebook)
+        .bind(other)
+        .execute(&mut *tx)
+        .await;
+    assert!(r.is_err(), "another file");
+    drop(tx);
+    // Disabling the account takes the lease away.
+    sqlx::query("UPDATE account SET blocked_at = now() WHERE id = $1").bind(a.id).execute(&w.admin).await.unwrap();
+    let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
+    let r = sqlx::query("SELECT renew_lease()").execute(&mut *tx).await;
+    assert_eq!(yournotes::error::Error::from(r.unwrap_err()).code, Code::LeaseLost);
+}
+
+#[tokio::test]
+async fn jobs_are_claimed_once_retried_and_given_up_on() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    let (source, _) = upload(&w, &a, 1).await.unwrap();
+    let (one, two) = tokio::join!(claim(&w), claim(&w));
+    assert!(one.is_some() != two.is_some(), "claimed exactly once");
+    // Stopped workers count, and the fifth failure fails the file.
+    for _ in 0..5 {
+        exec(&w.owner, "UPDATE job SET lease_until = now() - interval '1 second' WHERE state = 'running'").await;
+        claim(&w).await;
+    }
+    let (status, error): (String, Option<String>) = sqlx::query_as("SELECT status, error FROM source WHERE id = $1")
+        .bind(source)
+        .fetch_one(&w.owner)
+        .await
+        .unwrap();
+    assert_eq!(status, "failed");
+    assert!(error.unwrap().starts_with("This file couldn't be processed"));
+    // The same file again replaces the failed copy.
+    upload(&w, &a, 1).await.unwrap();
+    assert_eq!(seen(&w.api, &a.token, "source").await, 1);
+}
+
+#[tokio::test]
+async fn citations_must_point_at_a_ready_file_of_the_notebook() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    let (source, _) = upload(&w, &a, 1).await.unwrap();
+    let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
+    let (conversation,): (Uuid,) = sqlx::query_as("INSERT INTO conversation (account_id, notebook_id) VALUES ($1, $2) RETURNING id")
+        .bind(a.id)
+        .bind(a.notebook)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let (message,): (Uuid,) = sqlx::query_as(
+        "INSERT INTO message (account_id, notebook_id, conversation_id, seq, role, outcome, body)
+         VALUES ($1, $2, $3, 1, 'assistant', 'answered', '{}') RETURNING id",
+    )
+    .bind(a.id)
+    .bind(a.notebook)
+    .bind(conversation)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let cite = async |page: i32| {
+        let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
+        let r = sqlx::query(
+            "INSERT INTO citation (account_id, notebook_id, message_id, number, source_id, source_title, page)
+             VALUES ($1, $2, $3, 1, $4, 'forged title', $5)",
+        )
+        .bind(a.id)
+        .bind(a.notebook)
+        .bind(message)
+        .bind(source)
+        .bind(page)
+        .execute(&mut *tx)
+        .await;
+        if r.is_ok() {
+            tx.commit().await.unwrap();
+        }
+        r.map_err(yournotes::error::Error::from)
+    };
+    assert_eq!(cite(1).await.unwrap_err().code, Code::Conflict, "not ready yet");
+    let (lease, _) = claim(&w).await.unwrap();
+    make_ready(&w, &a, source, &lease).await;
+    assert_eq!(cite(2).await.unwrap_err().code, Code::Conflict, "no such page");
+    cite(1).await.unwrap();
+    // The title is the database's, and the citation outlives the file.
+    let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
+    sqlx::query("SELECT delete_source($1)").bind(source).execute(&mut *tx).await.unwrap();
+    let (file, title): (Option<Uuid>, String) =
+        sqlx::query_as("SELECT source_id, source_title FROM citation").fetch_one(&mut *tx).await.unwrap();
+    assert_eq!((file, title.as_str()), (None, "f.pdf"));
+}
+
+#[tokio::test]
+async fn one_file_that_will_not_delete_does_not_stop_cleanup() {
+    use axum::http::{StatusCode, Uri};
+    use yournotes::storage::{Account, Blobs, Queue};
+
+    let w = world().await;
+    let (stuck, fine) = (Uuid::new_v4(), Uuid::new_v4());
+    exec(&w.owner, &format!("INSERT INTO file_cleanup (source_id, queued_at) VALUES ('{stuck}', now() - interval '1 hour'), ('{fine}', now())")).await;
+    // A file store that refuses to delete one of the two.
+    let refuse = stuck.to_string();
+    let store = axum::Router::new().fallback(move |uri: Uri| {
+        let code = if uri.path().contains(&refuse) { StatusCode::FORBIDDEN } else { StatusCode::ACCEPTED };
+        async move { code }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, store).await });
+    let account = Account::new("test", "c2VjcmV0").unwrap();
+    let blobs = Blobs::new(account.clone(), &url, "files");
+    let queue = Queue::new(account, &url, "jobs");
+
+    let result = yournotes::services::maintenance::run(&w.worker, &blobs, &queue).await;
+    assert!(result.is_err(), "the failure is still reported");
+    let left: Vec<(Uuid,)> = sqlx::query_as("SELECT source_id FROM file_cleanup").fetch_all(&w.owner).await.unwrap();
+    assert_eq!(left, vec![(stuck,)]);
+}

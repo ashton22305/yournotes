@@ -1,0 +1,12 @@
+---
+import Page from '../components/Page.astro';
+---
+
+<Page title="Settings">
+  <div id="app"></div>
+</Page>
+<script>
+  import { mount } from 'svelte';
+  import Settings from '../components/Settings.svelte';
+  mount(Settings, { target: document.getElementById('app')! });
+</script>

@@ -1,0 +1,32 @@
+# Limits for one installation. Apply a change with `docker compose up -d --force-recreate`, which
+# also reruns `migrate` to copy the database ones in. Raising max_file_mb past 100 also needs the
+# upload limit in deploy/proxy.Caddyfile raised.
+max_file_mb = 100
+max_pages = 1000
+max_text_mb = 20
+storage_per_user_gb = 2
+uploads_per_user = 2
+jobs_per_user = 2
+max_question_chars = 2000
+# Shared model, per user. Far above normal use: they only stop abuse.
+# Calls to the shared model at once. A person's own model always takes one at a time.
+shared_model_concurrency = 4
+shared_tokens_per_5h = 2000000
+shared_tokens_per_day = 5000000
+session_days = 30
+answer_seconds = 210
+model_call_seconds = 90
+model_wait_seconds = 30
+embed_query_seconds = 15
+parse_seconds = 240
+parse_memory_mb = 1024
+job_lease_seconds = 120
+job_max_failures = 5
+# Below this cosine similarity, with no keyword match, a question is "not in your material".
+# It depends on the embedding model.
+min_similarity = 0.50
+# Put before the text when embedding. These are what nomic-embed-text-v1.5 expects.
+embed_query_prefix = "search_query: "
+embed_document_prefix = "search_document: "
+# Addresses a model URL may never reach, besides cloud metadata. The Compose subnets.
+blocked_ranges = ["172.30.0.0/16"]

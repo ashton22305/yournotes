@@ -1,0 +1,4 @@
+# A hosted embedding API: the api and worker need a route out.
+services:
+  api: {networks: [egress]}
+  worker: {networks: [egress]}

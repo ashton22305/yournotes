@@ -1,6 +1,8 @@
 # yournotes design
 
-**Status: draft 4, 18 Dec 2026.** Design only. Nothing is built.
+**Status: 18 Dec 2026.** The first pass is built and runs with Docker Compose. It has not yet run
+against a real Entra tenant or chat model, the grounding targets (section 17) are not measured, and
+nothing is deployed to Azure.
 
 yournotes is a study assistant that answers only from a user's own class material. It generates
 grounded answers, quizzes, flashcards and study guides, with citations to the original.
@@ -317,6 +319,7 @@ chat models, and the parser needs to reach nothing. Besides the gateway, only au
 | data | postgres, Azurite, auth, admin, api, worker, gateway, maintenance | isolated |
 | parse | worker, parser | isolated |
 | embed | api, worker, local embedder if used | isolated |
+| models | api, worker, gateway: the only place the gateway takes model calls | isolated |
 | signin | auth, admin | normal; the route to Entra External ID |
 | egress | gateway, api, worker | normal; chat models (gateway) and a hosted embedding API |
 
@@ -445,7 +448,8 @@ have size and time limits. Upstream error bodies are not logged, because they ca
 - The adapter supports one format: OpenAI-compatible chat completions.
 - Without JSON schema support, request JSON, validate it in code and retry once.
 - Without vision, pages that need it are flagged and text pages still work.
-- Each endpoint has a concurrency limit, default 1, with chat ahead of jobs. This assumes one
+- Each endpoint has a concurrency limit: 1 for a person's own model, and set in the limits file
+  for the shared one, default 4. Chat goes ahead of jobs. This assumes one
   gateway replica.
 - A deleted endpoint makes its jobs fail visibly. An offline one makes them wait.
 
@@ -503,7 +507,7 @@ not yet include notes or links.
 | `source` | title, label, type, size, hash, file store key, status, error, page counts |
 | `file_cleanup` | keys of stored files waiting to be deleted |
 | `segment` | page number, how it was read (`text` or `flagged`), by which version, text |
-| `chunk` | position, location, heading path, text, search index, vector, embedding model |
+| `chunk` | position, location, text, search index, vector, embedding model (heading path comes with the MVP formats) |
 
 A file never changes after upload. A file's status goes `uploading` -> `queued` -> `processing` ->
 `ready` or `failed`. Only `ready` files are searched.
@@ -579,13 +583,12 @@ changes go through database functions, each callable only by the role shown.
 |---|---|---|
 | `start_upload`, `finish_upload` | api | Open an upload; finish it: hash, duplicate rule, quota, record the job |
 | `delete_source`, `delete_notebook` | api | Lock jobs before what they reach, then delete |
-| `next_exchange(conversation)` | api | Reserves the next question and answer numbers |
 | `claim_job()` | worker | A new random lease token for one eligible job, or nothing |
 | `renew_lease()` | worker | Extends by 2 minutes; called every 30 seconds |
-| `save_checkpoint(jsonb)` | worker | Records progress |
 | `release_job(why)` | worker | `waiting`, `failed` or `shutdown`, below |
 | `ingest_start`, `ingest_publish`, `ingest_fail` | worker | Source and job states, together |
-| `sweep_uploads()` | maintenance | Removes uploads idle for an hour |
+| `sweep()` | maintenance | Removes uploads over an hour old, expired accounts and sessions, old usage records |
+| `waiting_jobs()` | maintenance | Jobs whose queue message may have been lost |
 
 **Claiming.** Eligible means queued and due, or running with an expired lease, for an enabled user
 with fewer than 2 live jobs. Prefer users with the fewest running jobs, then the oldest due job.
@@ -622,7 +625,8 @@ parse ----------------- worker -> parser
                                                 save and mark ready
 ```
 
-- **Parser:** converts a file into text with locations; it is not an LLM. Start with pypdfium2.
+- **Parser:** converts a file into text with locations; it is not an LLM. Written in Rust, using
+  PDFium through `pdfium-render`.
   Each file gets a child process with time and memory limits, so a bad
   file cannot take down the service.
 - **Word and PowerPoint (MVP):** a converter such as LibreOffice turns them into PDF, so they are

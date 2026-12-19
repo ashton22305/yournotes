@@ -1,0 +1,12 @@
+---
+import Page from '../components/Page.astro';
+---
+
+<Page title="Admin">
+  <div id="app"></div>
+</Page>
+<script>
+  import { mount } from 'svelte';
+  import Admin from '../components/Admin.svelte';
+  mount(Admin, { target: document.getElementById('app')! });
+</script>
