@@ -6,6 +6,7 @@
   let data = $state<Models | null>(null);
   let editing = $state<Model | 'new' | null>(null);
   let error = $state('');
+  let suggested = $state<Models['shared']>(null);
 
   async function run(work: () => Promise<unknown>) {
     error = '';
@@ -18,6 +19,7 @@
   const load = async () => {
     me = await api('GET', '/api/auth/me');
     data = await api('GET', '/api/endpoints');
+    suggested = (await api<{ default_model: Models['shared'] }>('GET', '/api/settings')).default_model;
   };
   const choose = (choice: string) =>
     run(async () => {
@@ -80,7 +82,8 @@
     {#key editing}
       <h2>{editing === 'new' ? 'Add model' : 'Edit model'}</h2>
       <ModelForm
-        model={editing === 'new' ? null : editing}
+        model={editing === 'new' ? suggested : editing}
+        simple={editing === 'new'}
         notice="Questions and passages from your files are sent to this model."
         {save}
         cancel={() => (editing = null)}

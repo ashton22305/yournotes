@@ -11,7 +11,7 @@ is mounted at its own path so that Compose's file mounts still resolve:
     mcr.microsoft.com/playwright/python:v1.55.0-noble \\
     sh -c 'pip install -q playwright==1.55.0 && python tests/e2e/browser.py /shots'
 """
-import sys, pathlib, uuid
+import re, sys, pathlib, uuid
 from playwright.sync_api import sync_playwright, expect
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from run import ORIGIN, compose, pdf
@@ -96,7 +96,7 @@ with sync_playwright() as p:
     page.get_by_role("button", name="Set shared model").click()
     expect(page.get_by_label("URL")).to_have_value("http://fake:8080/v1")
     page.get_by_role("button", name="Save").click()
-    expect(page.get_by_role("button", name="Set shared model")).to_be_visible()
+    expect(page.get_by_role("button", name="Change shared model")).to_be_visible()
     row = page.get_by_role("listitem").filter(has_text=email)
     row.get_by_role("button", name="Disable").click()
     expect(row.get_by_text("Disabled,")).to_be_visible()
@@ -112,7 +112,7 @@ with sync_playwright() as p:
     page.reload()
     expect(page.get_by_text("To change it, sign out and sign in again.")).to_be_visible()
     expect(page.get_by_text("undefined")).to_have_count(0)
-    expect(page.get_by_role("button", name="Set shared model")).to_have_count(0)
+    expect(page.get_by_role("button", name=re.compile("shared model"))).to_have_count(0)
 
     page.goto(ORIGIN + "/settings")
     page.get_by_role("button", name="Sign out").click()

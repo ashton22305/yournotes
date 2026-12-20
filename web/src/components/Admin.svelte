@@ -110,6 +110,6 @@
   {#if shared && !shared.base_url}
     <p class="secondary">To change it, sign out and sign in again.</p>
   {:else}
-    <button onclick={() => (editing = true)}>Set shared model</button>
+    <button onclick={() => (editing = true)}>{shared ? 'Change shared model' : 'Set shared model'}</button>
   {/if}
 {/if}
