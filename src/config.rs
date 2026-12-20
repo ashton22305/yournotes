@@ -97,7 +97,6 @@ pub struct Limits {
     pub parse_memory_mb: u64,
     pub job_lease_seconds: i32,
     pub job_max_failures: i32,
-    pub min_similarity: f64,
     pub embed_query_prefix: String,
     pub embed_document_prefix: String,
     pub blocked_ranges: Vec<String>,

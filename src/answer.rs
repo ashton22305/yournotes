@@ -46,7 +46,6 @@ struct Found {
     seq: i32,
     page: i32,
     body: String,
-    score: f64,
 }
 
 const SELECT: &str = "SELECT c.id, c.source_id, s.title, c.seq, c.page, c.body,";
@@ -147,11 +146,8 @@ pub async fn retrieve(
     let mut tx = db::as_session(search.db, session).await?;
     let keyword = keyword_hits(&mut tx, search, notebook, query).await?;
     let semantic = meaning_hits(&mut tx, search, notebook, &vector).await?;
-    // Refuse only when the meaning is far off and no word matches. Deliberately loose.
-    let close = semantic.first().is_some_and(|f| f.score >= search.limits.min_similarity);
-    if !close && keyword.is_empty() {
-        return Ok(vec![]);
-    }
+    // There is no relevance cut-off: the model reads the best passages and may say they do not
+    // answer the question, and the checks after it catch anything unsupported.
     let ranked = fuse([&keyword, &semantic], search.limits.rrf_k);
     let mut kept = within_budget(ranked, search.limits.search_keep, budget);
     add_neighbours(&mut tx, notebook, &mut kept, budget).await?;
@@ -218,7 +214,7 @@ pub async fn answer<C: Chat>(
     // The search is for the question as asked: the earlier messages are only for the model.
     let passages = retrieve(search, question.session, question.notebook, question.text, budget).await?;
     if passages.is_empty() {
-        return Ok(VerifiedAnswer::not_in_material(Refusal::BelowGate));
+        return Ok(VerifiedAnswer::not_in_material(Refusal::NothingFound));
     }
     progress(Stage::Reading, Some(passages.len()));
     let draft = draft(model, draft_request(&question, &passages, rules.draft_max_tokens)).await?;

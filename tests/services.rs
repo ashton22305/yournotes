@@ -458,6 +458,8 @@ async fn a_file_is_read_and_a_question_answered_from_it() {
     assert!(answer["claims"][0]["text"].as_str().unwrap().contains("mitochondrion"));
     let (kind, result) = student.ask(&conversation, "Who won the 1998 football championship?").await;
     assert_eq!((kind.as_str(), &result["messages"][1]["outcome"]), ("result", &json!("not_in_material")));
+    // Nothing keeps a question from the model: it read the passages and said they do not answer it.
+    assert_eq!(result["messages"][1]["refusal"], "model_declined");
     let history = student.ok("GET", &format!("/api/conversations/{conversation}/messages"), None, 200).await;
     assert_eq!(history.as_array().unwrap().len(), 4);
     student.ok("GET", &format!("/api/conversations/{conversation}"), None, 200).await;

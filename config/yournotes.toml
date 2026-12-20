@@ -128,9 +128,6 @@ quote_word_letters = 6
 # A longer quote is refused, and so is one with fewer letters and digits than this.
 quote_max_chars = 8000
 quote_min_alphanumeric = 3
-# Below this cosine similarity, with no keyword match, a question is "not in your material".
-# It depends on the embedding model.
-min_similarity = 0.50
 # Put before the text when embedding. These are what nomic-embed-text-v1.5 expects.
 embed_query_prefix = "search_query: "
 embed_document_prefix = "search_document: "

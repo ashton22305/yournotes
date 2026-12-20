@@ -129,8 +129,9 @@ pub enum Outcome {
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
-    /// Search found nothing relevant enough to try.
-    BelowGate,
+    /// Search found no passage to read: no file of the notebook is ready, or it has no text.
+    #[serde(alias = "below_gate")]
+    NothingFound,
     /// The model read the passages and said they do not answer it.
     ModelDeclined,
 }

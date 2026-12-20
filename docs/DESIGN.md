@@ -287,7 +287,6 @@ The only service that reads model keys or connects to a model. It has two listen
 - The vector size is not fixed in the design or the schema: it is whatever the configured model
   returns. Each chunk records its model and size.
 - Vectors from different models cannot be compared. Changing model means re-indexing everything.
-  The relevance gate (section 12) depends on the model too, so its threshold is configurable.
 
 ### maintenance
 
@@ -691,7 +690,7 @@ question
   |
   |  1. find the notebook's ready files (others are left out)
   |  2. keyword top 30 + vector top 30, fuse, keep 8
-  |  3. relevance gate ------------------------------->  not in your material
+  |     (no relevance gate: the model may say the passages do not answer it)
   |  4. add neighboring passages within context budget
   |  5. draft claims with quotes, given the conversation [model]
   |  6. check every citation and quote in code
@@ -714,9 +713,11 @@ save, then show: answered | partial | not in your material
 - **Search:** exact pgvector cosine search within the notebook, so no approximate index yet.
   Keyword terms are OR-joined, because requiring every word of a question loses good matches.
   Combine with reciprocal rank fusion, `sum(1 / (60 + rank))`.
-- **Gate:** refuse only when best cosine similarity is low *and* there is no keyword match. It is
-  deliberately loose, and the similarity threshold is a setting, because it differs between
-  embedding models. Fused rank is not a relevance score. Steps 5-7 are the strict checks.
+- **No relevance gate:** an earlier design refused before calling the model when the best cosine
+  similarity was low and no keyword matched. It refused real questions the embedder could not link
+  to the text (an abbreviation such as "YOE"), and the checks do not need it: the draft may say
+  "none", and steps 6-7 are the strict checks. The cost is a model call for an off-topic question.
+  Search refuses only when it finds no passage at all (no file is ready).
 - **Draft schema:**
 
   ```json
