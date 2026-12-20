@@ -25,6 +25,12 @@ docker compose run --rm migrate migrate grant shared fake 8080
 Open <https://localhost:8443> and accept the local certificate. Sign in as `admin@example.com`, then
 on the Admin page choose "Set shared model", open "Model and provider" and enter URL `http://fake:8080/v1`, any name and model, context 16000.
 
+To try a real model locally instead, keep an OpenRouter key in `deploy/secrets/openrouter.key` (ignored by
+git; `chmod 600` it, and use a separate key with a low spend limit) and run `scripts/seed-model`. It sets the
+shared model from `config/yournotes.toml` (the free GLM) through the app's own admin endpoint, which
+encrypts the key. The key is never printed or passed on a command line. It works with the fake sign-in only.
+A free model that is rate limited answers 429, and the script then says to try again.
+
 ## Run it for real
 
 1. In a Microsoft Entra External ID tenant:
