@@ -91,7 +91,7 @@ async function send(path: string, init: RequestInit = {}): Promise<Response> {
   }
   // The proxy refuses an oversized body itself, without our error shape.
   const fallback = response.status === 413 ? { code: 'too_large', message: 'That file is too large.' } : {};
-  throw toError(await response.json().catch(() => fallback));
+  throw toError((await response.json().catch(() => fallback)) as ErrorBody);
 }
 
 export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -101,7 +101,8 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
     init.headers = { 'content-type': 'application/json' };
   }
   const response = await send(path, init);
-  return (response.status === 204 ? undefined : await response.json()) as T;
+  if (response.status === 204) return undefined as T;
+  return (await response.json()) as T;
 }
 
 export async function upload(notebook: string, file: File): Promise<SourceFile> {
@@ -110,40 +111,43 @@ export async function upload(notebook: string, file: File): Promise<SourceFile> 
     body: file,
     headers: { 'content-type': 'application/pdf' },
   });
-  return response.json();
+  return (await response.json()) as SourceFile;
 }
 
 export type Stage = { stage: string; count: number | null };
 
 /** Asks, reporting progress, and returns the saved question and answer. */
-export async function ask(
-  conversation: string,
-  question: string,
-  onProgress: (p: Stage) => void,
-): Promise<Message[]> {
+export async function ask(conversation: string, question: string, onProgress: (p: Stage) => void): Promise<Message[]> {
   const response = await send(`/api/conversations/${conversation}/messages`, {
     method: 'POST',
     body: JSON.stringify({ question }),
     headers: { 'content-type': 'application/json' },
   });
-  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+  if (!response.body) throw new ApiError('unavailable', 'The connection dropped.', true);
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = '';
   for (;;) {
     const { value, done } = await reader.read().catch(() => ({ value: undefined, done: true }));
     if (done) break;
-    buffer += value;
+    buffer += value ?? '';
     let end: number;
     while ((end = buffer.indexOf('\n\n')) >= 0) {
       const block = buffer.slice(0, end);
       buffer = buffer.slice(end + 2);
       const lines = block.split('\n');
-      const name = lines.find((l) => l.startsWith('event:'))?.slice(6).trim();
-      const data = lines.filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trimStart()).join('\n');
+      const name = lines
+        .find((l) => l.startsWith('event:'))
+        ?.slice(6)
+        .trim();
+      const data = lines
+        .filter((l) => l.startsWith('data:'))
+        .map((l) => l.slice(5).trimStart())
+        .join('\n');
       if (!name || !data) continue;
-      const parsed = JSON.parse(data);
-      if (name === 'progress') onProgress(parsed);
-      if (name === 'result') return parsed.messages;
-      if (name === 'error') throw toError(parsed);
+      const parsed: unknown = JSON.parse(data);
+      if (name === 'progress') onProgress(parsed as Stage);
+      if (name === 'result') return (parsed as { messages: Message[] }).messages;
+      if (name === 'error') throw toError(parsed as ErrorBody);
     }
   }
   throw new ApiError('unavailable', 'The connection dropped. Reload to see whether the answer was saved.', true);

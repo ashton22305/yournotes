@@ -12,7 +12,8 @@
   let deletionDays = $state<number | null>(null);
 
   const GB = 1024 ** 3;
-  const size = (bytes: number) => (bytes >= GB ? `${(bytes / GB).toFixed(1)} GB` : `${Math.ceil(bytes / 1024 ** 2)} MB`);
+  const size = (bytes: number) =>
+    bytes >= GB ? `${(bytes / GB).toFixed(1)} GB` : `${Math.ceil(bytes / 1024 ** 2)} MB`;
 
   async function run(work: () => Promise<unknown>) {
     error = '';
@@ -25,7 +26,7 @@
   }
   function add(event: SubmitEvent) {
     event.preventDefault();
-    run(async () => {
+    void run(async () => {
       added = await api('POST', '/api/admin/accounts', { email });
       email = '';
     });
@@ -33,11 +34,11 @@
   const patch = (row: AccountRow, body: unknown) => run(() => api('PATCH', `/api/admin/accounts/${row.id}`, body));
   function limit(row: AccountRow) {
     const next = Number(prompt('Storage limit in GB', String(row.storage_limit / GB)));
-    if (Number.isFinite(next) && next > 0) patch(row, { storage_limit: Math.round(next * GB) });
+    if (Number.isFinite(next) && next > 0) void patch(row, { storage_limit: Math.round(next * GB) });
   }
   function remove(row: AccountRow) {
     if (confirm(`Delete ${row.email}? Their data is removed in ${deletionDays} days.`))
-      run(() => api('DELETE', `/api/admin/accounts/${row.id}`));
+      void run(() => api('DELETE', `/api/admin/accounts/${row.id}`));
   }
   const loadShared = async () => (shared = (await api<Models>('GET', '/api/endpoints')).shared);
   async function saveShared(input: ModelInput) {
@@ -45,7 +46,7 @@
     editing = false;
     await loadShared();
   }
-  run(async () => {
+  void run(async () => {
     me = await api('GET', '/api/auth/me');
     deletionDays = (await api<{ deletion_days: number }>('GET', '/api/settings')).deletion_days;
     await loadShared();
@@ -98,7 +99,9 @@
   />
 {:else}
   <p>
-    {#if shared}{shared.name}<br /><span class="secondary">{shared.model}{shared.base_url ? ` at ${shared.base_url}` : ''}</span>{:else}Not set up yet.{/if}
+    {#if shared}{shared.name}<br /><span class="secondary">
+        {shared.model}{shared.base_url ? ` at ${shared.base_url}` : ''}
+      </span>{:else}Not set up yet.{/if}
   </p>
   {#if shared && !shared.base_url}
     <p class="secondary">To change it, sign out and sign in again.</p>

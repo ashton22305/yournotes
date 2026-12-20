@@ -17,20 +17,20 @@
 
   function add(event: SubmitEvent) {
     event.preventDefault();
-    run(async () => {
+    void run(async () => {
       const made = await api<Notebook>('POST', '/api/notebooks', { name });
       location.assign(`/notebook?id=${made.id}`);
     });
   }
   function rename(n: Notebook) {
     const next = prompt('Name', n.name);
-    if (next) run(async () => (await api('PATCH', `/api/notebooks/${n.id}`, { name: next }), load()));
+    if (next) void run(async () => (await api('PATCH', `/api/notebooks/${n.id}`, { name: next }), load()));
   }
   function remove(n: Notebook) {
     if (confirm(`Delete "${n.name}" with its files and conversations?`))
-      run(async () => (await api('DELETE', `/api/notebooks/${n.id}`), load()));
+      void run(async () => (await api('DELETE', `/api/notebooks/${n.id}`), load()));
   }
-  load();
+  void load();
 </script>
 
 <h1>Notebooks</h1>

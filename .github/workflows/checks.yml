@@ -60,6 +60,12 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - run: npm ci
         working-directory: web
+      - name: lint, with types, Svelte and accessibility rules
+        run: npm run lint
+        working-directory: web
+      - name: formatting
+        run: npm run format:check
+        working-directory: web
       - name: files, exports and dependencies nothing uses
         run: npm run unused
         working-directory: web

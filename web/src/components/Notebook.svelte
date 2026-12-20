@@ -1,7 +1,16 @@
 <script lang="ts">
   import {
-    api, ask, message, upload, ApiError,
-    type Conversation, type Message, type Models, type Notebook, type SourceFile, type Stage,
+    api,
+    ask,
+    message,
+    upload,
+    ApiError,
+    type Conversation,
+    type Message,
+    type Models,
+    type Notebook,
+    type SourceFile,
+    type Stage,
   } from '../lib/api';
   import Answer from './Answer.svelte';
 
@@ -51,7 +60,9 @@
   // While any file is being processed, look again every few seconds.
   $effect(() => {
     if (!busy || pollSeconds === null) return;
-    const timer = setInterval(() => loadFiles().catch(() => {}), pollSeconds * 1000);
+    const timer = setInterval(() => {
+      void loadFiles().catch(() => {});
+    }, pollSeconds * 1000);
     return () => clearInterval(timer);
   });
 
@@ -82,14 +93,14 @@
   }
   function renameFile(f: SourceFile) {
     const title = prompt('Name', f.title);
-    if (title) fileAction(() => api('PATCH', `/api/sources/${f.id}`, { title }));
+    if (title) void fileAction(() => api('PATCH', `/api/sources/${f.id}`, { title }));
   }
   function labelFile(f: SourceFile) {
     const label = prompt('Label', f.label ?? '');
-    if (label !== null) fileAction(() => api('PATCH', `/api/sources/${f.id}`, { label }));
+    if (label !== null) void fileAction(() => api('PATCH', `/api/sources/${f.id}`, { label }));
   }
   function removeFile(f: SourceFile) {
-    if (confirm(`Delete "${f.title}"?`)) fileAction(() => api('DELETE', `/api/sources/${f.id}`));
+    if (confirm(`Delete "${f.title}"?`)) void fileAction(() => api('DELETE', `/api/sources/${f.id}`));
   }
 
   async function removeConversation() {
@@ -116,10 +127,13 @@
       }
       const saved = await ask(current, question, (p: Stage) => {
         working =
-          p.stage === 'reading' ? `Reading ${p.count} passages`
-          : p.stage === 'checking' ? `Checking ${p.count} claims`
-          : p.stage === 'repairing' ? `Rechecking ${p.count} claims`
-          : 'Searching your files';
+          p.stage === 'reading'
+            ? `Reading ${p.count} passages`
+            : p.stage === 'checking'
+              ? `Checking ${p.count} claims`
+              : p.stage === 'repairing'
+                ? `Rechecking ${p.count} claims`
+                : 'Searching your files';
       });
       messages = [...messages, ...saved];
       question = '';
@@ -129,7 +143,7 @@
     }
     working = '';
   }
-  load();
+  void load();
 </script>
 
 {#if pageError}
@@ -145,7 +159,7 @@
       <label class="file">Add file <input type="file" accept="application/pdf" multiple onchange={add} /></label>
       {#if fileError}<p class="error" role="alert">{fileError}</p>{/if}
       <ul class="list">
-        {#each uploading as name}<li>{name}<br /><span class="secondary">Uploading</span></li>{/each}
+        {#each uploading as name, i (i)}<li>{name}<br /><span class="secondary">Uploading</span></li>{/each}
         {#each files as f (f.id)}
           <li>
             <a href={`/api/sources/${f.id}/original`} target="_blank" rel="noopener">{f.title}</a>
@@ -155,7 +169,8 @@
               <span class="error">{f.error}</span>
             {:else}
               <span class="secondary">
-                {states[f.status]}{#if f.status === 'processing' && f.progress.chunks_total}, {f.progress.chunks_embedded}
+                {states[f.status]}{#if f.status === 'processing' && f.progress.chunks_total}, {f.progress
+                    .chunks_embedded}
                   of {f.progress.chunks_total}{/if}
               </span>
             {/if}
@@ -208,7 +223,7 @@
               rows="3"
               required
               onkeydown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) submit(e);
+                if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) void submit(e);
               }}></textarea>
           </label>
           <button class="primary" disabled={!ready || !!working}>Ask</button>
