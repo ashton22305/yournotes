@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Writes .env with fresh random secrets. Keeps an existing one.
+#   scripts/setup          for a real Entra tenant: fill in the blanks afterwards
+#   scripts/setup --fake   for the test provider: nothing to fill in
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[ ! -e .env ] || { echo ".env already exists; delete it to start over" >&2; exit 1; }
+random() { head -c 32 /dev/urandom | base64 | tr -d '\n'; }
+password() { head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+umask 077
+{
+  echo "PUBLIC_ORIGIN=https://localhost:8443"
+  for name in POSTGRES AUTH_DB ADMIN_DB API_DB WORKER_DB GATEWAY_DB; do
+    echo "${name}_PASSWORD=$(password)"
+  done
+  echo "STORAGE_KEY=$(random)"
+  # Back this up apart from the database: without it stored model keys are unreadable.
+  echo "GATEWAY_KEYS=1:$(random)"
+  if [ "${1:-}" = --fake ]; then
+    cat <<'FAKE'
+COMPOSE_FILE=compose.yaml:deploy/compose.fake.yaml
+OIDC_AUTHORITY=http://fake:8080
+OIDC_CLIENT_ID=yournotes
+OIDC_CLIENT_SECRET=fake
+GRAPH_CLIENT_ID=yournotes-admin
+GRAPH_CLIENT_SECRET=fake
+GRAPH_URL=http://fake:8080/graph
+TENANT_DOMAIN=example.onmicrosoft.com
+EMBEDDING_URL=http://fake:8080/v1
+EMBEDDING_MODEL=fake-embedding
+FAKE
+  else
+    cat <<'REAL'
+# A small embedding model runs locally. For a hosted embedding API instead, remove this line,
+# uncomment the next three, and set EMBEDDING_URL, EMBEDDING_MODEL and EMBEDDING_KEY.
+COMPOSE_PROFILES=local-embedder
+# COMPOSE_FILE=compose.yaml:deploy/compose.hosted-embeddings.yaml
+# EMBEDDING_URL=
+# EMBEDDING_MODEL=
+# EMBEDDING_KEY=
+# From your Entra External ID tenant. See README.md.
+OIDC_AUTHORITY=
+OIDC_CLIENT_ID=
+OIDC_CLIENT_SECRET=
+GRAPH_CLIENT_ID=
+GRAPH_CLIENT_SECRET=
+TENANT_DOMAIN=
+REAL
+  fi
+} > .env
+echo "wrote .env"

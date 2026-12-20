@@ -1,0 +1,31 @@
+{
+  "name": "yournotes-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+    "build": "astro build && node scripts/check-csp.mjs",
+    "unused": "knip",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "@astrojs/svelte": "^9.1.7",
+    "@eslint/js": "^10.0.1",
+    "astro": "^7.5.2",
+    "eslint": "^10.17.0",
+    "eslint-plugin-astro": "^3.2.3",
+    "eslint-plugin-svelte": "^3.24.1",
+    "globals": "^17.15.0",
+    "jscpd": "5.4.4",
+    "knip": "5.88.1",
+    "prettier": "^3.10.3",
+    "prettier-plugin-astro": "^1.1.2",
+    "prettier-plugin-svelte": "^4.2.0",
+    "svelte": "^5.61.1",
+    "svelte-check": "^4.8.1",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.76.0"
+  }
+}

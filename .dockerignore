@@ -1,0 +1,13 @@
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src
+!config
+!migrations
+!web
+web/node_modules
+web/dist
+web/.astro
+!deploy/web.Caddyfile
+!scripts/fetch-pdfium

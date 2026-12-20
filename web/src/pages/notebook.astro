@@ -1,0 +1,12 @@
+---
+import Page from '../components/Page.astro';
+---
+
+<Page title="Notebook" wide>
+  <div id="app"></div>
+</Page>
+<script>
+  import { mount } from 'svelte';
+  import Notebook from '../components/Notebook.svelte';
+  mount(Notebook, { target: document.getElementById('app')! });
+</script>

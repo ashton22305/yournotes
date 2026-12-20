@@ -1,0 +1,91 @@
+name: test
+
+# Everything README.md says to run, on pull requests and on main.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to the same branch makes the older run pointless.
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: unit and database tests, lints
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
+      TEST_STORAGE_HOST: localhost
+      PDFIUM_DIR: ${{ github.workspace }}/pdfium/lib
+    steps:
+      - uses: actions/checkout@v4
+      - name: file store and queue for the service tests
+        run: |
+          docker run -d --name azurite -p 10000:10000 -p 10001:10001 mcr.microsoft.com/azure-storage/azurite \
+            azurite --blobHost 0.0.0.0 --queueHost 0.0.0.0 --skipApiVersionCheck --disableTelemetry
+      - name: the PDFium library, for tests that read PDFs
+        run: scripts/fetch-pdfium pdfium
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-features --all-targets --locked -- -D warnings
+      - run: cargo test --all-features --locked
+
+  web:
+    name: web check and build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run check
+      - run: npm run build
+
+  end-to-end:
+    name: end-to-end and browser tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/setup --fake
+      - run: docker compose up -d --build
+      - name: wait for the proxy
+        run: |
+          # The port answers before the proxy has its certificate, so a TLS error is not final either.
+          for i in $(seq 60); do
+            curl -ksf https://localhost:8443/signin >/dev/null && exit 0
+            sleep 2
+          done
+          exit 1
+      - run: python3 tests/e2e/run.py
+      - run: python3 tests/e2e/regressions.py
+      - name: browser
+        run: |
+          mkdir -p /tmp/shots
+          docker run --rm --network host -v "$PWD:$PWD:ro" -w "$PWD" -v /tmp/shots:/shots \
+            -v /var/run/docker.sock:/var/run/docker.sock -v /usr/bin/docker:/usr/bin/docker:ro \
+            -v /usr/libexec/docker/cli-plugins:/usr/libexec/docker/cli-plugins:ro \
+            mcr.microsoft.com/playwright/python:v1.55.0-noble \
+            sh -c 'pip install -q playwright==1.55.0 && python tests/e2e/browser.py /shots'
+      - if: failure()
+        run: docker compose logs --no-color | tail -300
+      - if: always()
+        run: docker compose down -v

@@ -1,0 +1,85 @@
+[package]
+name = "yournotes"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+# The fake sign-in, chat and embedding provider used by tests. Never in a release image.
+testkit = ["dep:rsa"]
+
+[[bin]]
+name = "fake-provider"
+path = "src/bin/fake_provider.rs"
+required-features = ["testkit"]
+
+[dependencies]
+axum = { version = "0.8", features = ["macros"] }
+base64 = "0.23"
+bytes = "1"
+chacha20poly1305 = "0.11"
+futures = "0.3"
+getrandom = "0.4"
+hmac = "0.13"
+jsonwebtoken = { version = "12", features = ["rust_crypto", "use_pem"] }
+pdfium-render = "0.9"
+rsa = { version = "0.9", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "form", "query"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "time", "json", "macros", "migrate"] }
+thiserror = "2"
+time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
+tokio = { version = "1", features = ["full"] }
+toml = "1"
+unicode-normalization = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+# Thresholds are in clippy.toml. CI runs clippy with -D warnings, so each of these fails the build.
+# A place that needs an exception says why: #[expect(clippy::name, reason = "...")].
+[lints.clippy]
+# A request must never be able to bring a service down.
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+unreachable = "warn"
+string_slice = "warn"
+# Logs go through src/log.rs.
+print_stdout = "warn"
+print_stderr = "warn"
+dbg_macro = "warn"
+# Work that is thrown away.
+let_underscore_must_use = "warn"
+# Exceptions to these lints are not allowed outside tests (scripts/checks/exceptions.py).
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+# Functions that grew too long or too tangled.
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+
+[profile.dev]
+debug = 0
+
+# The test provider makes a 2048-bit RSA key each time it starts, which takes tens of seconds
+# unoptimized and made the service tests fail on a busy machine.
+[profile.dev.package.rsa]
+opt-level = 3
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+[profile.dev.package.num-integer]
+opt-level = 3
+[profile.dev.package.num-traits]
+opt-level = 3
+[profile.dev.package.num-iter]
+opt-level = 3

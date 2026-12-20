@@ -1,0 +1,8 @@
+# Read by gitleaks in CI.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "the vault's doc comment mentions keys and a cipher; it holds none"
+targetRules = ["generic-api-key"]
+paths = ['''^src/vault\.rs$''']

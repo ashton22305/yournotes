@@ -1,0 +1,290 @@
+//! Stands in for Entra (sign-in and account management), a chat model and an embedding API in
+//! tests. Only built with the `testkit` feature. It trusts anyone who types an email address.
+
+use axum::extract::{Form, Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, patch, post};
+use axum::{Json, Router};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use rsa::pkcs1::EncodeRsaPrivateKey;
+use rsa::traits::PublicKeyParts;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+struct Fake {
+    /// What services call.
+    internal: String,
+    /// What the browser is sent to.
+    public: String,
+    key: EncodingKey,
+    jwk: Value,
+    /// code -> (email, nonce, client id)
+    codes: Mutex<HashMap<String, (String, String, String)>>,
+    /// oid -> enabled
+    users: Mutex<HashMap<String, bool>>,
+}
+
+/// A lock that a panicking test elsewhere cannot make unusable.
+fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn oid(email: &str) -> String {
+    let digest = Sha256::digest(email.to_lowercase().as_bytes());
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn discovery(State(f): State<Arc<Fake>>) -> Json<Value> {
+    Json(json!({
+        "issuer": f.internal,
+        "authorization_endpoint": format!("{}/authorize", f.public),
+        "token_endpoint": format!("{}/token", f.internal),
+        "jwks_uri": format!("{}/keys", f.internal),
+    }))
+}
+
+async fn keys(State(f): State<Arc<Fake>>) -> Json<Value> {
+    Json(json!({"keys": [f.jwk]}))
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;")
+}
+
+fn sign_in_page(q: &HashMap<String, String>) -> Response {
+    let hidden: String = q
+        .iter()
+        .map(|(k, v)| format!("<input type=\"hidden\" name=\"{}\" value=\"{}\">", escape(k), escape(v)))
+        .collect();
+    Html(format!(
+        "<!doctype html><title>Test sign-in</title><h1>Test sign-in</h1><p>Not Entra. Any address works; \
+         one starting with \"admin\" is an admin.</p><form>{hidden}<label>Email <input name=\"email\" \
+         type=\"email\" required></label> <button>Sign in</button></form>"
+    ))
+    .into_response()
+}
+
+/// With `login_hint` it signs in at once; otherwise it asks for an address.
+async fn authorize(State(f): State<Arc<Fake>>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let get = |k: &str| q.get(k).cloned().unwrap_or_default();
+    let Some(email) = q.get("email").or(q.get("login_hint")).cloned() else {
+        return sign_in_page(&q);
+    };
+    if held(&f.users).get(&oid(&email)) == Some(&false) {
+        return (StatusCode::FORBIDDEN, "This account is disabled.").into_response();
+    }
+    let (Ok(code), Ok(mut back)) = (yournotes::web::new_token(), url::Url::parse(&get("redirect_uri"))) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    held(&f.codes).insert(code.clone(), (email, get("nonce"), get("client_id")));
+    back.query_pairs_mut().append_pair("code", &code).append_pair("state", &get("state"));
+    Redirect::to(back.as_str()).into_response()
+}
+
+async fn token(State(f): State<Arc<Fake>>, Form(form): Form<HashMap<String, String>>) -> Response {
+    if form.get("grant_type").map(String::as_str) == Some("client_credentials") {
+        return Json(json!({"access_token": "fake-app-token"})).into_response();
+    }
+    let Some((email, nonce, client)) = form.get("code").and_then(|c| held(&f.codes).remove(c)) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let roles: &[&str] = if email.starts_with("admin") { &["admin"] } else { &[] };
+    let claims = json!({"iss": f.internal, "aud": client, "exp": now + 600, "iat": now,
+        "oid": oid(&email), "email": email, "nonce": nonce, "roles": roles});
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some("test".into());
+    let Ok(id_token) = jsonwebtoken::encode(&header, &claims, &f.key) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    Json(json!({"id_token": id_token})).into_response()
+}
+
+async fn create_user(State(f): State<Arc<Fake>>, Json(body): Json<Value>) -> Response {
+    let id = oid(body["mail"].as_str().unwrap_or_default());
+    let mut users = held(&f.users);
+    if users.contains_key(&id) {
+        return StatusCode::CONFLICT.into_response();
+    }
+    users.insert(id.clone(), true);
+    (StatusCode::CREATED, Json(json!({"id": id}))).into_response()
+}
+
+async fn update_user(State(f): State<Arc<Fake>>, Path(id): Path<String>, Json(body): Json<Value>) -> StatusCode {
+    held(&f.users).insert(id, body["accountEnabled"].as_bool().unwrap_or(true));
+    StatusCode::NO_CONTENT
+}
+
+async fn delete_user(State(f): State<Arc<Fake>>, Path(id): Path<String>) -> StatusCode {
+    held(&f.users).remove(&id);
+    StatusCode::NO_CONTENT
+}
+
+const DIMENSIONS: usize = 128;
+const COMMON: &[&str] = &[
+    "the", "a", "an", "of", "in", "is", "are", "what", "how", "do", "does", "to", "and", "search", "query", "document",
+    "it", "for", "on", "many",
+];
+
+fn words(text: &str) -> impl Iterator<Item = String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 1 && !COMMON.contains(w))
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+/// Bag of hashed words: texts that share words are close.
+async fn embeddings(Json(body): Json<Value>) -> Json<Value> {
+    let inputs = body["input"].as_array().cloned().unwrap_or_default();
+    // Markers like this one let a test reach a state that is otherwise hard to catch.
+    if inputs.iter().any(|t| t.as_str().is_some_and(|t| t.contains("slow-embed"))) {
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+    }
+    let data: Vec<Value> = inputs
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let mut v = vec![0f32; DIMENSIONS];
+            for word in words(text.as_str().unwrap_or_default()) {
+                v[usize::from(Sha256::digest(word.as_bytes())[0]) % DIMENSIONS] += 1.0;
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+            v.iter_mut().for_each(|x| *x /= norm);
+            json!({"index": index, "embedding": v})
+        })
+        .collect();
+    Json(json!({"data": data}))
+}
+
+/// Whether a model name that behaves like a reasoning model refuses the request.
+fn reasoning_refuses(body: &Value) -> bool {
+    let (has_max, has_temperature) = (body.get("max_tokens").is_some(), body.get("temperature").is_some());
+    // Behaves like a reasoning model, which refuses these two settings.
+    if body["model"] == "fake-reasoning" {
+        return has_max || has_temperature;
+    }
+    // A reasoning model with a small context, which counts the reply allowance against it.
+    if body["model"] == "fake-small-reasoning" {
+        let words: usize = body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["content"].as_str())
+            .map(|c| c.len() / 4)
+            .sum();
+        return has_max || body["max_completion_tokens"].as_u64().is_some_and(|n| n as usize + words > 8192);
+    }
+    false
+}
+
+/// Replies to the special words a test puts in its question. None for an ordinary one.
+async fn scripted(body: &Value, last: &str) -> Option<Response> {
+    // Takes the usual settings, but thinks first: a small allowance is gone before it answers.
+    let allowance = body["max_tokens"].as_u64().or(body["max_completion_tokens"].as_u64()).unwrap_or(0);
+    if body["model"] == "fake-thinker" && allowance < 4000 {
+        let thinking = json!({"choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+            "usage": {"total_tokens": allowance}});
+        return Some(Json(thinking).into_response());
+    }
+    if last.contains("broken-reply") {
+        return Some("this is not JSON".into_response());
+    }
+    if last.contains("slow-chat") {
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    }
+    let empty = json!({"choices": [{"message": {"content": null}}], "usage": {"total_tokens": 100}});
+    last.contains("unreadable-reply").then(|| Json(empty).into_response())
+}
+
+/// The line, of all the passages, that shares the most words with the question.
+fn best_line(passages: &[Value], question: &str) -> Option<(usize, Value, String)> {
+    let wanted: Vec<String> = words(question).collect();
+    let lines = |p: &Value| {
+        let text = p["text"].as_str().unwrap_or_default().to_owned();
+        let id = p["id"].clone();
+        text.lines().map(|l| (id.clone(), l.trim().to_owned())).collect::<Vec<_>>()
+    };
+    passages
+        .iter()
+        .flat_map(lines)
+        .filter(|(_, line)| line.len() >= 15)
+        .map(|(id, line)| (words(&line).filter(|w| wanted.contains(w)).count(), id, line))
+        .max_by_key(|(score, _, _)| *score)
+}
+
+fn draft_from(passages: &[Value], question: &str) -> Value {
+    match best_line(passages, question) {
+        Some((score, id, line)) if score > 0 => json!({"answerable": "full", "claims": [{"id": "c1", "text": line,
+            "kind": "stated", "steps": [], "citations": [{"evidence": id, "quote": line}]}]}),
+        _ => json!({"answerable": "none", "claims": []}),
+    }
+}
+
+fn reply_to(input: &Value) -> Value {
+    if let Some(claims) = input["claims"].as_array() {
+        let verdicts: Vec<_> = claims.iter().map(|c| json!({"id": c["id"], "supported": true})).collect();
+        json!({"verdicts": verdicts})
+    } else if input.get("failed_claims").is_some() {
+        json!({"answerable": "full", "claims": []})
+    } else if let Some(passages) = input["passages"].as_array() {
+        draft_from(passages, input["question"].as_str().unwrap_or_default())
+    } else {
+        json!("OK")
+    }
+}
+
+/// Recognises our prompts by their input. A draft quotes the line that shares the most words
+/// with the question.
+async fn chat(Json(body): Json<Value>) -> Response {
+    if reasoning_refuses(&body) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let messages = body["messages"].as_array();
+    let last = messages.and_then(|m| m.last()).and_then(|m| m["content"].as_str()).unwrap_or_default();
+    if let Some(response) = scripted(&body, last).await {
+        return response;
+    }
+    let input: Value = serde_json::from_str(last).unwrap_or_default();
+    let content = reply_to(&input).to_string();
+    Json(json!({"choices": [{"message": {"content": content}, "finish_reason": "stop"}], "usage": {"total_tokens": 100}}))
+        .into_response()
+}
+
+type Failure = Box<dyn std::error::Error>;
+
+fn fake_provider() -> Result<Fake, Failure> {
+    let private = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)?;
+    let encode = |n: &rsa::BigUint| URL_SAFE_NO_PAD.encode(n.to_bytes_be());
+    Ok(Fake {
+        internal: yournotes::config::env_or("FAKE_URL", "http://fake:8080")?,
+        public: yournotes::config::env_or("FAKE_PUBLIC_URL", "http://localhost:8090")?,
+        key: EncodingKey::from_rsa_der(private.to_pkcs1_der()?.as_bytes()),
+        jwk: json!({"kty": "RSA", "kid": "test", "alg": "RS256", "use": "sig",
+            "n": encode(private.n()), "e": encode(private.e())}),
+        codes: Mutex::default(),
+        users: Mutex::default(),
+    })
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Failure> {
+    yournotes::log::init("fake-provider");
+    let router = Router::new()
+        .route("/.well-known/openid-configuration", get(discovery))
+        .route("/keys", get(keys))
+        .route("/authorize", get(authorize))
+        .route("/token", post(token))
+        .route("/graph/users", post(create_user))
+        .route("/graph/users/{id}", patch(update_user).delete(delete_user))
+        .route("/v1/embeddings", post(embeddings))
+        .route("/v1/chat/completions", post(chat))
+        .with_state(Arc::new(fake_provider()?));
+    yournotes::web::serve(&yournotes::config::env_or("LISTEN", "0.0.0.0:8080")?, router).await?;
+    Ok(())
+}

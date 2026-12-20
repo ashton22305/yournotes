@@ -1,6 +1,8 @@
 # yournotes design
 
-**Status: draft 4, 18 Dec 2026.** Design only. Nothing is built.
+**Status: 18 Dec 2026.** The first pass is built and runs with Docker Compose. It has not yet run
+against a real Entra tenant or chat model, the grounding targets (section 17) are not measured, and
+nothing is deployed to Azure.
 
 yournotes is a study assistant that answers only from a user's own class material. It generates
 grounded answers, quizzes, flashcards and study guides, with citations to the original.
@@ -188,9 +190,12 @@ The route shapes are in [`contracts.md`](contracts.md).
 
 ### proxy
 
-- Routes `/api/auth` to auth, `/api/endpoints` to gateway, the rest of `/api` to api, and `/` to
-  web. No internal route is reachable through it.
-- Sets the client IP header, strips internal credential headers, and strips cookies sent to web.
+The proxy is outside this repository. Compose includes a stand-in (`deploy/proxy.Caddyfile`) so the
+system can be tried locally; it does TLS and routing and nothing else. What the services expect of
+a proxy: `/api/auth` goes to auth, `/api/admin` to admin, `/api/endpoints` to the gateway's
+management listener, the rest of `/api` to api, and `/` to web. The gateway's internal listener is
+never routed. Every size and time limit belongs to the services (see Limits in
+[`contracts.md`](contracts.md)), not the proxy.
 
 ### web
 
@@ -236,8 +241,7 @@ One process with two areas.
 - **Does:** create, list, rename and delete conversations, list messages, answer a question.
 - **Answering:** runs section 12 while the user waits, streaming progress. It saves the question,
   answer and citations together, or nothing.
-- **Calls:** the database, the embedding API (the question) and the gateway (rewrite, draft, verify,
-  repair), passing on the user's session.
+- **Calls:** the database, the embedding API (the question) and the gateway (draft, verify, repair), passing on the user's session.
 
 The api never holds a model key, creates a session or claims a job.
 
@@ -251,6 +255,9 @@ The api never holds a model key, creates a session or claims a job.
 - **Calls:** the database, the parser and the embedding API. It needs no chat model until scans are
   supported; then it calls the gateway with its lease.
 - **Reaches:** only the file named by the job it holds.
+- **Two ways to run:** locally it runs all the time, waiting on the queue. On Azure it is a Container
+  Apps job started by a queue message: it works through what is waiting, then exits, so it costs
+  nothing while idle (`WORKER_DRAIN=true`).
 
 ### gateway
 
@@ -280,7 +287,6 @@ The only service that reads model keys or connects to a model. It has two listen
 - The vector size is not fixed in the design or the schema: it is whatever the configured model
   returns. Each chunk records its model and size.
 - Vectors from different models cannot be compared. Changing model means re-indexing everything.
-  The relevance gate (section 12) depends on the model too, so its threshold is configurable.
 
 ### maintenance
 
@@ -317,6 +323,7 @@ chat models, and the parser needs to reach nothing. Besides the gateway, only au
 | data | postgres, Azurite, auth, admin, api, worker, gateway, maintenance | isolated |
 | parse | worker, parser | isolated |
 | embed | api, worker, local embedder if used | isolated |
+| models | api, worker, gateway: the only place the gateway takes model calls | isolated |
 | signin | auth, admin | normal; the route to Entra External ID |
 | egress | gateway, api, worker | normal; chat models (gateway) and a hosted embedding API |
 
@@ -345,9 +352,11 @@ own that person's data.
 
 - **Invite-only:** self-service sign-up is turned off (`isSignUpAllowed: false` on the user flow).
   The admin creates accounts in Entra. yournotes has no invitations of its own.
-- **Flow:** standard OpenID Connect. The auth service sends the browser to Entra, checks the token
-  that comes back (signature, issuer, audience, nonce) and sets our cookie. The first sign-in
-  creates the local record.
+- **Flow:** standard OpenID Connect with PKCE. The auth service sends the browser to Entra with a
+  random secret's hash (the code challenge), and presents the secret itself when it swaps the
+  returned code for a token, so a code stolen from the redirect is useless. It checks the token that
+  comes back (signature, issuer, audience, expiry, nonce) and sets our cookie. The first sign-in
+  creates the local record. A disabled or deleted account is refused here and gets no session.
 - **Account key:** Entra's object id, not the email.
 - **Passwords:** entered and stored in Entra. A forgotten password is reset by the user with Entra's
   self-service reset, which emails a one-time code (turn on the Email OTP method). The dashboard
@@ -406,15 +415,21 @@ section covers users' own models; the same setup and URL rules apply to the shar
   Deleting a chosen model does not switch the user to another; they pick again.
 - Each user has a 5-hour and a daily token limit on it. They are set far above normal use, so they
   only stop abuse: the UI shows no count, only a message if one is reached. Users' own models are not
-  counted.
+  counted. A hosted service such as OpenRouter can be the shared model, but it bills one key for
+  everyone, so these per-person limits are still ours to keep.
+- The limits are checked and the use written down by database functions (`usage_free_at`,
+  `reserve_usage`) under the person's own `user_lock`, so questions sent together cannot all pass.
+  The gateway cannot take that lock itself. The use is corrected by `settle_usage` when the reply
+  arrives, whether or not the person is still signed in.
 - Whoever sets it receives the questions and passages of everyone using it.
 
 ### Setup
 
-1. The browser sends name, base URL, model, context size and key to `/api/endpoints`. The key goes
-   straight from proxy to gateway and never passes through the API.
-2. The gateway validates the session and URL, then probes chat, JSON schema and vision with
-   synthetic input containing no user material.
+1. The browser sends name, base URL, model, context size, the two model settings (below) and key
+   to `/api/endpoints`. The key goes straight from proxy to gateway and never passes through the API.
+2. The gateway validates the session and URL, then makes one test call to the model with synthetic
+   input containing no user material. Nothing else is probed: what a model can do is stated, not
+   detected.
 3. It encrypts the key with XChaCha20-Poly1305 and a random nonce. Associated data is
    `user_id | endpoint_id | base_url`, so a copied key or swapped URL will not decrypt.
 4. Keys are write-only. Changing the URL requires entering the key again.
@@ -422,6 +437,19 @@ section covers users' own models; the same setup and URL rules apply to the shar
 
 The master key is a secret given only to the gateway, versioned for rotation and backed
 up separately from the database.
+
+### Model settings
+
+Models differ, so the person adding one states two things on the form. Every model is assumed to
+take a JSON schema.
+
+| Setting | Meaning |
+|---|---|
+| Reads images | The model can read page images. Until vision is built it only records the choice |
+| Reasoning model | The model thinks before it answers: calls use `max_completion_tokens`, send no temperature, and get extra reply room (`reasoning_headroom_tokens`, never past the context size) |
+
+A wrong setting shows up as the model refusing the request, which is reported plainly. The gateway
+never guesses or retries in another form.
 
 ### Where a URL may point
 
@@ -433,6 +461,10 @@ up separately from the database.
 | The installation's public addresses | Same as private |
 | Compose subnets, cloud metadata | Always rejected |
 
+The shared model has grants of its own by the same rule (`migrate grant shared <host> <port>`),
+for a shared model on the operator's own network or the test provider. A hosted one at a public
+https address needs none.
+
 **Grants are per user, not global.** A local model often has no API key, so with a global allowlist
 any invited user could register the same URL and use someone else's model.
 
@@ -442,10 +474,11 @@ have size and time limits. Upstream error bodies are not logged, because they ca
 
 ### Calls
 
-- The adapter supports one format: OpenAI-compatible chat completions.
-- Without JSON schema support, request JSON, validate it in code and retry once.
+- The adapter supports one format: OpenAI-compatible chat completions, with a JSON schema on every
+  call that has one. The answering code validates what comes back and retries once.
 - Without vision, pages that need it are flagged and text pages still work.
-- Each endpoint has a concurrency limit, default 1, with chat ahead of jobs. This assumes one
+- Each endpoint has a concurrency limit, both set in the limits file: for a person's own model
+  (default 1) and for the shared one (default 4). Chat goes ahead of jobs. This assumes one
   gateway replica.
 - A deleted endpoint makes its jobs fail visibly. An offline one makes them wait.
 
@@ -493,17 +526,17 @@ not yet include notes or links.
 | `account` | Entra object id, storage quota, blocked since, deleted since (both set by the admin dashboard), chosen model |
 | `session` | token hash, account, expiry |
 | `private_endpoint_grant` | account, host, port |
-| `endpoint` | name, base URL, model, context size, capabilities, encrypted key, revision |
+| `endpoint` | name, base URL, model, context size, the vision and reasoning settings, encrypted key, revision |
 
 ### Library
 
 | Table | Holds |
 |---|---|
 | `notebook` | owner, name |
-| `source` | title, label, type, size, hash, file store key, status, error, page counts |
+| `source` | title, label, type, size, hash, file store key, status, error, pages, last activity (while uploading) |
 | `file_cleanup` | keys of stored files waiting to be deleted |
 | `segment` | page number, how it was read (`text` or `flagged`), by which version, text |
-| `chunk` | position, location, heading path, text, search index, vector, embedding model |
+| `chunk` | position, location, text, search index, vector, embedding model (heading path comes with the MVP formats) |
 
 A file never changes after upload. A file's status goes `uploading` -> `queued` -> `processing` ->
 `ready` or `failed`. Only `ready` files are searched.
@@ -517,13 +550,13 @@ A **location** is a page number in the first pass. Other file types are listed u
 
 | Table | Holds |
 |---|---|
-| `conversation` | notebook, title |
+| `conversation` | notebook, title (the first question until renamed) |
 | `message` | number, role, outcome, body |
 | `citation` | answer, number, file, file title, location |
 
 - A notebook has any number of conversations.
 - A question is message `2n` and its answer `2n+1`.
-- An answer's claims, their steps and its notes (incomplete, files not ready) are JSON in `body`.
+- An answer's claims, their steps and its notes (incomplete) are JSON in `body`.
 - An answer lists each citation once; its claims refer to them by number, so claims can share one.
 - A citation says where a claim came from. It holds no text from the file. It links to the file
   while that exists, and keeps the title and location afterwards.
@@ -534,7 +567,7 @@ A **location** is a page number in the first pass. Other file types are listed u
 
 | Table | Holds |
 |---|---|
-| `job` | file, state, progress, failure and wait counts, next run time, lease, error |
+| `job` | file, state, progress (parsed, chunks total, chunks embedded), failure and wait counts, next run time, lease, error |
 
 Section 10 describes the queue.
 
@@ -579,20 +612,20 @@ changes go through database functions, each callable only by the role shown.
 |---|---|---|
 | `start_upload`, `finish_upload` | api | Open an upload; finish it: hash, duplicate rule, quota, record the job |
 | `delete_source`, `delete_notebook` | api | Lock jobs before what they reach, then delete |
-| `next_exchange(conversation)` | api | Reserves the next question and answer numbers |
 | `claim_job()` | worker | A new random lease token for one eligible job, or nothing |
 | `renew_lease()` | worker | Extends by 2 minutes; called every 30 seconds |
-| `save_checkpoint(jsonb)` | worker | Records progress |
 | `release_job(why)` | worker | `waiting`, `failed` or `shutdown`, below |
 | `ingest_start`, `ingest_publish`, `ingest_fail` | worker | Source and job states, together |
-| `sweep_uploads()` | maintenance | Removes uploads idle for an hour |
+| `sweep()` | maintenance | Removes uploads with no activity for a while (a setting, default an hour), accounts deleted long enough ago, expired sessions, old usage records |
+| `waiting_jobs()` | maintenance | Jobs whose queue message may have been lost |
 
 **Claiming.** Eligible means queued and due, or running with an expired lease, for an enabled user
 with fewer than 2 live jobs. Prefer users with the fewest running jobs, then the oldest due job.
 Claims for one user are serialized by that user's `user_lock` row with `SKIP LOCKED`; no service
 can take that lock, and nothing relies on an advisory lock, which any role could take.
 
-**Retries.** A failed attempt counts toward 5 failures, after which the job and its source fail
+**Retries.** A parser that crashes on a file, or runs out of time on it, fails that file at once with
+no retry. A parser that is busy or unreachable only makes the job wait. Otherwise a failed attempt counts toward 5 failures, after which the job and its source fail
 with "This file couldn't be processed. Try uploading it again." An expired lease (a stopped
 worker) counts as a failure. An offline dependency waits with backoff (5 s doubling to 5 minutes)
 and never fails the job. Shutdown requeues immediately and counts nothing.
@@ -622,16 +655,18 @@ parse ----------------- worker -> parser
                                                 save and mark ready
 ```
 
-- **Parser:** converts a file into text with locations; it is not an LLM. Start with pypdfium2.
+- **Parser:** converts a file into text with locations; it is not an LLM. Written in Rust, using
+  PDFium through `pdfium-render`.
   Each file gets a child process with time and memory limits, so a bad
-  file cannot take down the service.
+  file cannot take down the service. A crash or timeout of the reader on a file fails the file. A parser that is busy, slow to answer or down is not the file's fault: the job waits and retries.
 - **Word and PowerPoint (MVP):** a converter such as LibreOffice turns them into PDF, so they are
   read, shown and cited like any PDF. It is sandboxed like the parser. The original is kept for
   download. To check: that hidden slides don't shift slide numbers.
 - **Vision triggers:** under 50 characters, over 5% unreadable characters, or an image covering
   over half the page. These are starting values. Transcriptions are labelled in the UI.
 - **Chunks:** target 350 tokens, maximum 500, no overlap. Never cross a slide, and never split a
-  table row or equation. Neighbors are fetched at answer time.
+  table row or equation. Neighbors are fetched at answer time. A chunk is embedded as its text alone, with the model's
+  prefix.
 - **Local embedder:** nomic-embed-text-v1.5, 146 MB as Q8 GGUF, on llama.cpp. Baked into
   the image because the container has no internet. Use its `search_document:` and `search_query:`
   prefixes. Changing the embedding model requires re-indexing; changing the chat model does not.
@@ -653,15 +688,14 @@ user gets a retryable error and nothing is saved. The same limit applies locally
 ```
 question
   |
-  |  1. find the notebook's ready files
-  |  2. if a follow-up, rewrite it as standalone         [model]
-  |  3. keyword top 30 + vector top 30, fuse, keep 8
-  |  4. relevance gate ------------------------------->  not in your material
-  |  5. add neighboring passages within context budget
-  |  6. draft claims with quotes                         [model]
-  |  7. check every citation and quote in code
-  |  8. verify each claim against its passage            [model]
-  |  9. repair failures once, then drop them             [model]
+  |  1. find the notebook's ready files (others are left out)
+  |  2. keyword top 30 + vector top 30, fuse, keep 8
+  |     (no relevance gate: the model may say the passages do not answer it)
+  |  4. add neighboring passages within context budget
+  |  5. draft claims with quotes, given the conversation [model]
+  |  6. check every citation and quote in code
+  |  7. verify each claim against its passage            [model]
+  |  8. repair failures once, then drop them             [model]
   v
 save, then show: answered | partial | not in your material
 ```
@@ -674,15 +708,16 @@ save, then show: answered | partial | not in your material
   | The material covers part of it | "Your material only covers part of this." | yes |
   | Some claims failed checking | "Some of the answer couldn't be verified and was left out." | yes |
   | Every claim failed checking | "Couldn't produce an answer I could verify." | no, retryable |
-  | Some files aren't ready | The answer from the ready files, naming those skipped | yes |
   | No file is ready | An error saying so | no |
 
 - **Search:** exact pgvector cosine search within the notebook, so no approximate index yet.
   Keyword terms are OR-joined, because requiring every word of a question loses good matches.
   Combine with reciprocal rank fusion, `sum(1 / (60 + rank))`.
-- **Gate:** refuse only when best cosine similarity is low *and* there is no keyword match. It is
-  deliberately loose, and the similarity threshold is a setting, because it differs between
-  embedding models. Fused rank is not a relevance score. Steps 6-8 are the strict checks.
+- **No relevance gate:** an earlier design refused before calling the model when the best cosine
+  similarity was low and no keyword matched. It refused real questions the embedder could not link
+  to the text (an abbreviation such as "YOE"), and the checks do not need it: the draft may say
+  "none", and steps 6-7 are the strict checks. The cost is a model call for an off-topic question.
+  Search refuses only when it finds no passage at all (no file is ready).
 - **Draft schema:**
 
   ```json
@@ -707,10 +742,13 @@ save, then show: answered | partial | not in your material
   its given values, never as evidence). A derived claim passes only if every step follows. A missing verdict means
   unsupported. A truncated or unparseable reply is retried once; then an error, and nothing is
   saved.
-- **History:** resolves references only. It is never evidence.
+- **History:** a follow-up is not rewritten. The draft call is given the earlier messages of the
+  conversation (a number of them, cut to a length: both settings) so it can understand what the
+  question refers to. The search is for the question as asked. History is never evidence: claims
+  cite passages only, and the verifier never sees it.
 - **Streaming:** progress only. Unverified draft text is never displayed.
 - **Parameters:** low temperature and no presence or repetition penalty, which would harm exact
-  quotes. Send only parameters the endpoint accepts.
+  quotes. Send the form the model's settings call for (section 8).
 
 ## 13. Study tools
 
@@ -786,7 +824,7 @@ What this does not protect against:
 | File store down | Upload, download and file processing fail; chat still works |
 | API down | Running jobs continue |
 | Embedding API down | Questions fail with a retryable error; ingestion waits |
-| Parser crashes | That file is retried once, then fails |
+| Parser crashes | That file fails at once, with no retry |
 | API restarts during an answer | Nothing is published; the user retries |
 
 - Migrations run once before the services start.
@@ -800,7 +838,8 @@ What this does not protect against:
   depends on Azure.
 - Every line has the time, level, service, event name and request id, and where relevant the account
   id, file id, duration and error code.
-- The request id is created at the proxy and passed to every service, including in queue messages.
+- The request id comes from the proxy if it sends one, and is made by the first service otherwise.
+  It is passed to every service, including in queue messages.
 - Events: each finished request, each call to a model or the embedding API, each job state change and
   every error.
 - Never logged: document text, questions, answers, tokens or keys.
@@ -834,6 +873,35 @@ Grounding evaluation uses 60 questions: 35 answerable, 10 partial, 15 absent but
 | Drafted quotes present in cited passage, for claims shown | 100% |
 
 If the retrieval target is missed, improve chunking and keyword ranking, then consider a reranker.
+
+### Checks on the code
+
+Much of this code is written by a model, which writes code that compiles and tests that pass. So
+CI also runs checks that need no judgement, and each fails the build (`.github/workflows/checks.yml`):
+
+| Check | What it keeps true |
+|---|---|
+| `scripts/checks/limits.py` | No limit is in code: any number besides 0, 1 and 2 in the services or the web pages must come from `config/yournotes.toml` or be listed, with its reason, in `scripts/checks/allowed-numbers.txt`. The configuration, the `Limits` struct and the limits table in `contracts.md` agree |
+| `scripts/checks/contracts.py` | Every browser-facing route, and every error code with its status and retry flag, is the same in the code and in `contracts.md` |
+| `scripts/checks/migrations.py` | A migration that has shipped (`migrations/FROZEN`) is never edited |
+| `tests/access.snap` | Each role's column grants, policies, function rights and row security, as text. A change to who can reach what shows in the diff and fails until the snapshot is updated on purpose |
+| `cargo fmt`, `cargo clippy -D warnings` (in the test workflow) | Formatting. The lints in `Cargo.toml`: no `unwrap`, `expect`, `panic`, string slicing or printing in service code, and limits of 15 complexity, 20 lines and 5 arguments per function (`clippy.toml`). No `allow` or `expect` attribute outside tests (`scripts/checks/exceptions.py`). The web code is held to the same limits by ESLint |
+| `cargo machete`, `knip` | Dependencies, files and exports that nothing uses |
+| `jscpd` | Copied code, in Rust, TypeScript, Svelte and Python |
+| `cargo deny`, `npm audit` | Advisories, licences, banned crates (a second TLS stack), where crates come from |
+| `hadolint`, `trivy config`, `docker compose config`, `gitleaks` | Dockerfiles, container settings, Compose files, secrets in the history |
+| `cargo llvm-cov --fail-under-lines 85 --fail-under-functions 90` | At least 85% of the Rust lines and 90% of the functions are run by the cargo tests (unit, database and service tests). Left out: the start-up code in `src/bin`, which only runs as a process |
+| `cargo mutants --in-diff` (pull requests, except the first pass, whose whole codebase is new) | Each changed line of Rust is altered a little, and the tests must fail. A test that passes either way proves nothing |
+
+Mutation testing covers only the lines a pull request changes, so its cost follows the size of the
+change. It runs the unit, database and service tests; the upload loop, which only the end-to-end
+tests reach, is left out of it (`.cargo/mutants.toml`).
+
+The service tests (`tests/services.rs`) run auth, admin, api and gateway and the worker in one
+process, against a real Postgres, Azurite, the test provider and the real parser (a process of its
+own, with the PDFium library from `scripts/fetch-pdfium`), and walk through what a person does: sign
+in, add a model, add a PDF, ask, and try to reach someone else's data. The end-to-end
+tests still run the real containers.
 
 ## 18. Build order
 

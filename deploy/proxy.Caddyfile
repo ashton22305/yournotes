@@ -1,0 +1,36 @@
+# A stand-in for the real proxy, which is outside this repository: it is here only so Compose can
+# be tried locally. It does TLS and routing and nothing else. Every size and time limit is the
+# services' own, from config/yournotes.toml.
+{
+	admin off
+	auto_https disable_redirects
+}
+
+{$PUBLIC_ORIGIN} {
+	tls internal
+
+	# The request id starts here; whatever the client sent is replaced.
+	request_header X-Request-Id {http.request.uuid}
+
+	handle /api/* {
+		handle /api/auth/* {
+			reverse_proxy auth:8080
+		}
+		handle /api/admin/* {
+			reverse_proxy admin:8080
+		}
+		handle /api/endpoints* {
+			reverse_proxy gateway:8080
+		}
+		handle {
+			reverse_proxy api:8080 {
+				flush_interval -1
+			}
+		}
+	}
+	handle {
+		reverse_proxy web:8080 {
+			header_up -Cookie
+		}
+	}
+}

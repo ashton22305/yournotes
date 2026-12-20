@@ -1,0 +1,44 @@
+# Checked by `cargo deny check` in CI (.github/workflows/checks.yml).
+
+[graph]
+all-features = false
+exclude-dev = true
+
+[advisories]
+# Known vulnerabilities, unmaintained and yanked crates fail the build. Ignore one only with a
+# reason and a date to look at it again:  { id = "RUSTSEC-0000-0000", reason = "..." }
+ignore = []
+yanked = "deny"
+
+[licenses]
+confidence-threshold = 0.9
+# This crate is not published.
+private = { ignore = true }
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+# Two versions of one crate are allowed to appear (they come in through dependencies), but a new
+# one is worth a look.
+multiple-versions = "warn"
+wildcards = "deny"
+# One TLS stack: these would be a second one.
+deny = [
+    { crate = "openssl", reason = "TLS is rustls everywhere" },
+    { crate = "openssl-sys", reason = "TLS is rustls everywhere" },
+    { crate = "native-tls", reason = "TLS is rustls everywhere" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

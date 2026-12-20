@@ -1,0 +1,250 @@
+# tables: row security on, forced for the owner
+_sqlx_migrations rls=false forced=false
+account rls=true forced=false
+audit rls=false forced=false
+chunk rls=true forced=false
+citation rls=true forced=false
+conversation rls=true forced=false
+endpoint rls=true forced=false
+file_cleanup rls=false forced=false
+job rls=true forced=false
+message rls=true forced=false
+notebook rls=true forced=false
+private_grant rls=true forced=false
+segment rls=true forced=false
+session rls=false forced=false
+settings rls=false forced=false
+shared_usage rls=true forced=false
+source rls=true forced=false
+user_lock rls=false forced=false
+
+# column grants: role, table, privilege, columns
+admin account INSERT (email, entra_oid, quota_bytes)
+admin account SELECT (blocked_at, created_at, deleted_at, email, entra_oid, id, quota_bytes)
+admin account UPDATE (blocked_at, deleted_at, quota_bytes)
+admin audit INSERT (action, admin_id, at, target_id)
+admin audit SELECT (action, admin_id, at, target_id)
+admin settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
+api account SELECT (email, id)
+api chunk SELECT (account_id, body, embedding, embedding_model, id, notebook_id, page, search, seq, source_id)
+api citation INSERT (account_id, message_id, notebook_id, number, page, source_id, source_title)
+api citation SELECT (account_id, message_id, notebook_id, number, page, source_id, source_title)
+api conversation INSERT (account_id, notebook_id, title)
+api conversation SELECT (account_id, created_at, id, next_seq, notebook_id, title)
+api conversation UPDATE (next_seq, title)
+api endpoint SELECT (account_id, context_tokens, id)
+api job SELECT (chunks_embedded, chunks_total, error, parsed, source_id)
+api message INSERT (account_id, body, conversation_id, notebook_id, outcome, role, seq)
+api message SELECT (account_id, body, conversation_id, created_at, id, notebook_id, outcome, role, seq)
+api notebook INSERT (account_id, name)
+api notebook SELECT (account_id, created_at, id, name)
+api notebook UPDATE (name)
+api segment SELECT (account_id, body, method, notebook_id, page, producer, source_id)
+api settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
+api source SELECT (account_id, created_at, error, id, label, media_type, notebook_id, pages, sha256, size_bytes, status, title, touched_at)
+api source UPDATE (label, title, touched_at)
+auth account INSERT (email, entra_oid)
+auth account SELECT (blocked_at, chosen_endpoint, created_at, deleted_at, email, entra_oid, id, model_choice, quota_bytes)
+auth account UPDATE (email)
+auth session INSERT (account_id, expires_at, is_admin, token_hash)
+auth session SELECT (account_id, expires_at, is_admin, signed_in_at, token_hash)
+auth settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
+gateway account SELECT (chosen_endpoint, id, model_choice)
+gateway account UPDATE (chosen_endpoint, model_choice)
+gateway endpoint INSERT (account_id, base_url, context_tokens, id, key_cipher, key_version, model, name, reasoning, vision)
+gateway endpoint SELECT (account_id, base_url, context_tokens, created_at, id, key_cipher, key_version, model, name, reasoning, revision, vision)
+gateway endpoint UPDATE (base_url, context_tokens, key_cipher, key_version, model, name, reasoning, revision, vision)
+gateway private_grant SELECT (account_id, host, port)
+gateway settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
+gateway shared_usage INSERT (account_id, tokens)
+gateway shared_usage SELECT (account_id, id, tokens, used_at)
+worker chunk INSERT (account_id, body, notebook_id, page, seq, source_id)
+worker chunk SELECT (account_id, body, embedding, embedding_model, id, notebook_id, page, search, seq, source_id)
+worker chunk UPDATE (embedding, embedding_model)
+worker file_cleanup SELECT (queued_at, source_id)
+worker job SELECT (account_id, chunks_embedded, chunks_total, failures, id, lease_hash, notebook_id, parsed, request_id, source_id, state)
+worker job UPDATE (chunks_embedded, chunks_total, parsed)
+worker segment INSERT (account_id, body, method, notebook_id, page, producer, source_id)
+worker segment SELECT (account_id, body, method, notebook_id, page, producer, source_id)
+worker settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
+worker source SELECT (account_id, created_at, error, id, label, media_type, notebook_id, pages, sha256, size_bytes, status, title, touched_at)
+worker source UPDATE (pages)
+
+# policies: table, name, kind, roles, command, using, with check
+account all_rows PERMISSIVE [admin, auth] ALL using(true) check()
+account own PERMISSIVE [api, gateway] ALL using((id = ( SELECT current_account() AS current_account))) check()
+chunk one_file RESTRICTIVE [worker] ALL using((source_id = ( SELECT live_lease.source_id
+   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error)))) check()
+chunk own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
+citation own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
+conversation own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
+endpoint own PERMISSIVE [api, gateway] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
+endpoint shared_read PERMISSIVE [api, gateway] SELECT using(((account_id IS NULL) AND (( SELECT current_account() AS current_account) IS NOT NULL))) check()
+endpoint shared_write PERMISSIVE [gateway] ALL using(((account_id IS NULL) AND ( SELECT is_recent_admin() AS is_recent_admin))) check(((account_id IS NULL) AND ( SELECT is_recent_admin() AS is_recent_admin)))
+job one_job RESTRICTIVE [worker] ALL using((id = ( SELECT live_lease.id
+   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error)))) check()
+job own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
+message own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
+notebook own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
+private_grant own PERMISSIVE [gateway] ALL using(((account_id = ( SELECT current_account() AS current_account)) OR ((account_id IS NULL) AND (( SELECT current_account() AS current_account) IS NOT NULL)))) check()
+segment one_file RESTRICTIVE [worker] ALL using((source_id = ( SELECT live_lease.source_id
+   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error)))) check()
+segment own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
+shared_usage own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
+source one_file RESTRICTIVE [worker] ALL using((id = ( SELECT live_lease.source_id
+   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error)))) check()
+source only_uploads RESTRICTIVE [api] DELETE using((status = 'uploading'::text)) check()
+source own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
+
+# functions: signature, runs as its owner, roles that may call it
+account_added() definer=true []
+account_blocked() definer=true []
+array_to_halfvec(double precision[],integer,boolean) definer=false [admin, api, auth, gateway, worker]
+array_to_halfvec(integer[],integer,boolean) definer=false [admin, api, auth, gateway, worker]
+array_to_halfvec(numeric[],integer,boolean) definer=false [admin, api, auth, gateway, worker]
+array_to_halfvec(real[],integer,boolean) definer=false [admin, api, auth, gateway, worker]
+array_to_sparsevec(double precision[],integer,boolean) definer=false [admin, api, auth, gateway, worker]
+array_to_sparsevec(integer[],integer,boolean) definer=false [admin, api, auth, gateway, worker]
+array_to_sparsevec(numeric[],integer,boolean) definer=false [admin, api, auth, gateway, worker]
+array_to_sparsevec(real[],integer,boolean) definer=false [admin, api, auth, gateway, worker]
+array_to_vector(double precision[],integer,boolean) definer=false [admin, api, auth, gateway, worker]
+array_to_vector(integer[],integer,boolean) definer=false [admin, api, auth, gateway, worker]
+array_to_vector(numeric[],integer,boolean) definer=false [admin, api, auth, gateway, worker]
+array_to_vector(real[],integer,boolean) definer=false [admin, api, auth, gateway, worker]
+avg(halfvec) definer=false [admin, api, auth, gateway, worker]
+avg(vector) definer=false [admin, api, auth, gateway, worker]
+backoff(integer) definer=false []
+binary_quantize(halfvec) definer=false [admin, api, auth, gateway, worker]
+binary_quantize(vector) definer=false [admin, api, auth, gateway, worker]
+caller() definer=true [api, gateway, worker]
+citation_check() definer=true []
+claim_job() definer=true [worker]
+cosine_distance(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
+cosine_distance(sparsevec,sparsevec) definer=false [admin, api, auth, gateway, worker]
+cosine_distance(vector,vector) definer=false [admin, api, auth, gateway, worker]
+current_account() definer=true [admin, api, auth, gateway, worker]
+delete_notebook(uuid) definer=true [api]
+delete_source(uuid) definer=true [api]
+failed_wording() definer=false []
+fail_job(uuid,text) definer=true []
+finish_upload(uuid,bytea,bigint,text) definer=true [api]
+halfvec_accum(double precision[],halfvec) definer=false [admin, api, auth, gateway, worker]
+halfvec_add(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
+halfvec_avg(double precision[]) definer=false [admin, api, auth, gateway, worker]
+halfvec_cmp(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
+halfvec_combine(double precision[],double precision[]) definer=false [admin, api, auth, gateway, worker]
+halfvec_concat(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
+halfvec_eq(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
+halfvec_ge(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
+halfvec_gt(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
+halfvec(halfvec,integer,boolean) definer=false [admin, api, auth, gateway, worker]
+halfvec_in(cstring,oid,integer) definer=false [admin, api, auth, gateway, worker]
+halfvec_l2_squared_distance(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
+halfvec_le(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
+halfvec_lt(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
+halfvec_mul(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
+halfvec_negative_inner_product(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
+halfvec_ne(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
+halfvec_out(halfvec) definer=false [admin, api, auth, gateway, worker]
+halfvec_recv(internal,oid,integer) definer=false [admin, api, auth, gateway, worker]
+halfvec_send(halfvec) definer=false [admin, api, auth, gateway, worker]
+halfvec_spherical_distance(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
+halfvec_sub(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
+halfvec_to_float4(halfvec,integer,boolean) definer=false [admin, api, auth, gateway, worker]
+halfvec_to_sparsevec(halfvec,integer,boolean) definer=false [admin, api, auth, gateway, worker]
+halfvec_to_vector(halfvec,integer,boolean) definer=false [admin, api, auth, gateway, worker]
+halfvec_typmod_in(cstring[]) definer=false [admin, api, auth, gateway, worker]
+hamming_distance(bit,bit) definer=false [admin, api, auth, gateway, worker]
+hnsw_bit_support(internal) definer=false [admin, api, auth, gateway, worker]
+hnsw_halfvec_support(internal) definer=false [admin, api, auth, gateway, worker]
+hnswhandler(internal) definer=false [admin, api, auth, gateway, worker]
+hnsw_sparsevec_support(internal) definer=false [admin, api, auth, gateway, worker]
+hold_lease() definer=true [worker]
+ingest_fail(text) definer=true [worker]
+ingest_publish() definer=true [worker]
+ingest_start() definer=true [worker]
+inner_product(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
+inner_product(sparsevec,sparsevec) definer=false [admin, api, auth, gateway, worker]
+inner_product(vector,vector) definer=false [admin, api, auth, gateway, worker]
+is_recent_admin() definer=true [admin, api, auth, gateway, worker]
+ivfflat_bit_support(internal) definer=false [admin, api, auth, gateway, worker]
+ivfflat_halfvec_support(internal) definer=false [admin, api, auth, gateway, worker]
+ivfflathandler(internal) definer=false [admin, api, auth, gateway, worker]
+jaccard_distance(bit,bit) definer=false [admin, api, auth, gateway, worker]
+l1_distance(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
+l1_distance(sparsevec,sparsevec) definer=false [admin, api, auth, gateway, worker]
+l1_distance(vector,vector) definer=false [admin, api, auth, gateway, worker]
+l2_distance(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
+l2_distance(sparsevec,sparsevec) definer=false [admin, api, auth, gateway, worker]
+l2_distance(vector,vector) definer=false [admin, api, auth, gateway, worker]
+l2_normalize(halfvec) definer=false [admin, api, auth, gateway, worker]
+l2_normalize(sparsevec) definer=false [admin, api, auth, gateway, worker]
+l2_normalize(vector) definer=false [admin, api, auth, gateway, worker]
+l2_norm(halfvec) definer=false [admin, api, auth, gateway, worker]
+l2_norm(sparsevec) definer=false [admin, api, auth, gateway, worker]
+live_lease() definer=true [worker]
+live_session() definer=true [admin, api, auth, gateway, worker]
+quota_of(uuid) definer=true []
+release_job(text) definer=true [worker]
+renew_lease() definer=true [worker]
+reserve_usage(integer,bigint,bigint) definer=true [gateway]
+settle_usage(uuid,integer) definer=true [gateway]
+source_deleted() definer=true []
+sparsevec_cmp(sparsevec,sparsevec) definer=false [admin, api, auth, gateway, worker]
+sparsevec_eq(sparsevec,sparsevec) definer=false [admin, api, auth, gateway, worker]
+sparsevec_ge(sparsevec,sparsevec) definer=false [admin, api, auth, gateway, worker]
+sparsevec_gt(sparsevec,sparsevec) definer=false [admin, api, auth, gateway, worker]
+sparsevec_in(cstring,oid,integer) definer=false [admin, api, auth, gateway, worker]
+sparsevec_l2_squared_distance(sparsevec,sparsevec) definer=false [admin, api, auth, gateway, worker]
+sparsevec_le(sparsevec,sparsevec) definer=false [admin, api, auth, gateway, worker]
+sparsevec_lt(sparsevec,sparsevec) definer=false [admin, api, auth, gateway, worker]
+sparsevec_negative_inner_product(sparsevec,sparsevec) definer=false [admin, api, auth, gateway, worker]
+sparsevec_ne(sparsevec,sparsevec) definer=false [admin, api, auth, gateway, worker]
+sparsevec_out(sparsevec) definer=false [admin, api, auth, gateway, worker]
+sparsevec_recv(internal,oid,integer) definer=false [admin, api, auth, gateway, worker]
+sparsevec_send(sparsevec) definer=false [admin, api, auth, gateway, worker]
+sparsevec(sparsevec,integer,boolean) definer=false [admin, api, auth, gateway, worker]
+sparsevec_to_halfvec(sparsevec,integer,boolean) definer=false [admin, api, auth, gateway, worker]
+sparsevec_to_vector(sparsevec,integer,boolean) definer=false [admin, api, auth, gateway, worker]
+sparsevec_typmod_in(cstring[]) definer=false [admin, api, auth, gateway, worker]
+start_upload(uuid,text,text) definer=true [api]
+storage_used() definer=true [admin]
+subvector(halfvec,integer,integer) definer=false [admin, api, auth, gateway, worker]
+subvector(vector,integer,integer) definer=false [admin, api, auth, gateway, worker]
+sum(halfvec) definer=false [admin, api, auth, gateway, worker]
+sum(vector) definer=false [admin, api, auth, gateway, worker]
+sweep() definer=true [worker]
+token_hash(text) definer=false [admin, api, auth, gateway, worker]
+usage_free_at(bigint,bigint) definer=true [gateway]
+used_by(uuid) definer=true []
+vector_accum(double precision[],vector) definer=false [admin, api, auth, gateway, worker]
+vector_add(vector,vector) definer=false [admin, api, auth, gateway, worker]
+vector_avg(double precision[]) definer=false [admin, api, auth, gateway, worker]
+vector_cmp(vector,vector) definer=false [admin, api, auth, gateway, worker]
+vector_combine(double precision[],double precision[]) definer=false [admin, api, auth, gateway, worker]
+vector_concat(vector,vector) definer=false [admin, api, auth, gateway, worker]
+vector_dims(halfvec) definer=false [admin, api, auth, gateway, worker]
+vector_dims(sparsevec) definer=false [admin, api, auth, gateway, worker]
+vector_dims(vector) definer=false [admin, api, auth, gateway, worker]
+vector_eq(vector,vector) definer=false [admin, api, auth, gateway, worker]
+vector_ge(vector,vector) definer=false [admin, api, auth, gateway, worker]
+vector_gt(vector,vector) definer=false [admin, api, auth, gateway, worker]
+vector_in(cstring,oid,integer) definer=false [admin, api, auth, gateway, worker]
+vector_l2_squared_distance(vector,vector) definer=false [admin, api, auth, gateway, worker]
+vector_le(vector,vector) definer=false [admin, api, auth, gateway, worker]
+vector_lt(vector,vector) definer=false [admin, api, auth, gateway, worker]
+vector_mul(vector,vector) definer=false [admin, api, auth, gateway, worker]
+vector_negative_inner_product(vector,vector) definer=false [admin, api, auth, gateway, worker]
+vector_ne(vector,vector) definer=false [admin, api, auth, gateway, worker]
+vector_norm(vector) definer=false [admin, api, auth, gateway, worker]
+vector_out(vector) definer=false [admin, api, auth, gateway, worker]
+vector_recv(internal,oid,integer) definer=false [admin, api, auth, gateway, worker]
+vector_send(vector) definer=false [admin, api, auth, gateway, worker]
+vector_spherical_distance(vector,vector) definer=false [admin, api, auth, gateway, worker]
+vector_sub(vector,vector) definer=false [admin, api, auth, gateway, worker]
+vector_to_float4(vector,integer,boolean) definer=false [admin, api, auth, gateway, worker]
+vector_to_halfvec(vector,integer,boolean) definer=false [admin, api, auth, gateway, worker]
+vector_to_sparsevec(vector,integer,boolean) definer=false [admin, api, auth, gateway, worker]
+vector_typmod_in(cstring[]) definer=false [admin, api, auth, gateway, worker]
+vector(vector,integer,boolean) definer=false [admin, api, auth, gateway, worker]
+waiting_jobs() definer=true [worker]

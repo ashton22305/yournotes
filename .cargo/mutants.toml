@@ -1,0 +1,15 @@
+# `cargo mutants --in-diff changes.diff` changes each changed line a little (flips a comparison,
+# returns a default, deletes a statement), runs the tests, and reports a change the tests did not
+# notice. CI does this for the lines a pull request changes (.github/workflows/checks.yml).
+
+# The tests that tell a change from no change: unit and database tests, with the test provider.
+additional_cargo_args = ["--all-features", "--locked"]
+
+# Not worth changing: thin start-up code that the end-to-end tests cover, the test provider, and
+# the logger (its output is not a promise).
+exclude_globs = ["src/bin/**", "src/log.rs"]
+
+# Functions that only format text for people or Debug output, and the upload loop: a stream of awaits
+# against the file store and database. The end-to-end tests prove that loop (a file that is not a
+# PDF is refused); the cargo tests cannot reach it.
+exclude_re = ["impl Debug", "impl Display", "impl fmt::", "in receive$"]

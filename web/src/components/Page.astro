@@ -1,0 +1,38 @@
+---
+import '../styles/app.css';
+interface Props {
+  title: string;
+  wide?: boolean;
+  bare?: boolean;
+}
+const { title, wide = false, bare = false } = Astro.props;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title} - yournotes</title>
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  </head>
+  <body>
+    {!bare && (
+      <nav class="row">
+        <a class="grow" href="/">
+          yournotes
+        </a>
+        <a id="admin-link" href="/admin" hidden>
+          Admin
+        </a>
+        <a href="/settings">Settings</a>
+      </nav>
+    )}
+    <main class:list={{ wide }}>
+      <slot />
+    </main>
+    {!bare && <script>
+      import '../lib/header';
+    </script>}
+  </body>
+</html>
