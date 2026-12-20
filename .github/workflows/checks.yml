@@ -4,6 +4,7 @@ name: checks
 # and duplicated code, and (on pull requests) whether the tests notice a change in the changed lines.
 on:
   push:
+    branches: [main]
   pull_request:
 
 # A newer push to the same branch makes the older run pointless.
