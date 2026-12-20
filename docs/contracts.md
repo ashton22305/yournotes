@@ -186,8 +186,8 @@ defaults; the file lists them all, with comments.
 | Shared model, per user, per 5 hours and per day | 2,000,000 and 5,000,000 tokens, far above normal use |
 | Smallest model context | 4,096 tokens |
 | Session | 30 days |
-| Whole answer | 210 s |
-| One model call, and waiting for a free slot | 90 s and 30 s, within the answer limit |
+| Whole answer | 60 s |
+| One model call, and waiting for a free slot | 20 s and 10 s, within the answer limit |
 | Embedding a question | 15 s |
 | Parsing one file | 240 s and 1,024 MB of memory; the worker waits 30 s longer than the parser |
 | Job lease | 120 s, renewed every 30 s |

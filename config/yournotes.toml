@@ -47,9 +47,9 @@ signin_seconds = 600
 # Days before a deleted account's data is removed, and before usage records are.
 deletion_days = 30
 usage_keep_days = 2
-answer_seconds = 210
-model_call_seconds = 90
-model_wait_seconds = 30
+answer_seconds = 60
+model_call_seconds = 20
+model_wait_seconds = 10
 embed_query_seconds = 15
 parse_seconds = 240
 # How much longer the worker waits for the parser than the parser lets itself run.
@@ -66,7 +66,7 @@ claim_candidates = 32
 queue_hide_seconds = 30
 embed_batch = 16
 embed_batch_seconds = 120
-model_probe_seconds = 30
+model_probe_seconds = 15
 # Database connections each service may hold open.
 db_connections_auth = 8
 db_connections_admin = 4
