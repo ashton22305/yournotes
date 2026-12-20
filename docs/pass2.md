@@ -18,7 +18,8 @@ In:
 - Locations that are not pages: heading and line, heading and paragraph, slide.
 - Text and Markdown files.
 - Notes, with versions.
-- Word and PowerPoint, read directly, with no PDF conversion.
+- Word and PowerPoint, old and new formats (`.docx`, `.doc`, `.pptx`, `.ppt`), read directly with the
+  `office_oxide` crate, with no PDF conversion.
 
 Out, and left for the third pass or later:
 
@@ -27,19 +28,20 @@ Out, and left for the third pass or later:
 - Azure deployment, and a real Entra tenant (not set up, so the docs keep saying "not verified").
 - Speed work on the answer path (parallel verification, streaming claims, a fast model for questions
   with no derived claims). Only the retry and clearer errors are in this pass.
-- The old binary formats (`.doc`, `.ppt`), OpenDocument, spreadsheets.
+- OpenDocument and spreadsheets. `office_oxide` also reads `.xlsx` and `.xls`, so spreadsheets are a
+  cheap addition later; they need a sheet-and-rows location.
 
 ## 2. Decisions
 
 | # | Decision |
 |---|---|
 | D1 | Order: housekeeping, evaluation runner, locations, text and Markdown, notes, Word and PowerPoint, final run. The evaluation runs alongside everything after step 2 |
-| D2 | Word and PowerPoint are read from their XML inside the parser. No LibreOffice, no new image, no PDF conversion (section 6) |
+| D2 | Word and PowerPoint, old and new formats, are read inside the parser with the `office_oxide` crate. No LibreOffice, no new image, no PDF conversion (section 6) |
 | D3 | Notes are versioned. A citation names the version it used. Search uses only the current version (section 5) |
 | D4 | The evaluation uses the free GLM through the shared model. It is run on demand, not in every pull request, and it must tolerate a 429 |
-| D5 | The mutation target is 80% of mutants caught on the code kept, with every accepted survivor listed in `.cargo/mutants.toml` with its reason. Proposed, not yet agreed |
+| D5 | Mutation targets (section 3): 85% of viable mutants caught over the crate, 95% in the modules that guard access, keys, addresses and quotes. In a pull request, every missed mutant is fixed or listed with a reason. Proposed, not yet agreed |
 | D6 | Nothing in this pass needs a real Entra tenant. Sign-in code stays as it is, still unverified |
-| D7 | One new migration file per step that changes the schema. `migrations/FROZEN` is not edited |
+| D7 | No data migration. The only first-pass data is on one development machine, and `migrations/FROZEN` is still 0, so schema changes edit the existing migrations in place and the local database is reset. `FROZEN` is raised at the first real release, not before |
 | D8 | Every new limit goes in `config/yournotes.toml` and `docs/contracts.md`, like the first pass (`scripts/checks/limits.py` enforces it) |
 
 ## 3. Housekeeping (step 1)
@@ -69,9 +71,21 @@ answer's time limit. Saving a model reports "the model is rate limited, try agai
 "unavailable". The error code table gains no new code; the message differs.
 
 **Mutation testing.** Run `cargo mutants` over the whole crate once. Fix survivors by strengthening
-tests, not by excluding lines. The remainder go in `.cargo/mutants.toml` with a reason each. Then
-`--in-diff` stays in CI for every later pull request, as the design says. The whole run is slow, so
-it is run locally or on a schedule, and the time it takes is written down.
+tests, not by excluding lines. The rest go in `.cargo/mutants.toml` with a reason each. Then
+`--in-diff` stays in CI for every later pull request, as the design says.
+
+The targets, for a strict but not mission-critical codebase:
+
+| Where | Target | Why |
+|---|---|---|
+| The whole crate | 85% of viable mutants caught | The code is already held to 85% line coverage, strict lints and small functions, so a lower figure would mean tests that run lines without checking them. Community projects commonly use about 70% as a floor and 85-90% for core logic; these are conventions, not cargo-mutants guidance |
+| `vault`, the access and session code, address checks in the gateway, the quote and claim checks in `grounding`, the job lease | 95% | A missed mutant here is a security or correctness hole, not a style problem |
+| A pull request | Every missed mutant fixed or listed with a reason | A percentage over a small diff is noise, so the rule is per mutant |
+
+The score is caught / (caught + missed). Unviable mutants (they do not compile) are left out, and a
+timeout counts as caught, because a mutant that hangs the tests is noticed. The full run is slow, so
+it runs locally or on a schedule, and its time is written down. Log which mutants are accepted as
+survivors with the commit that accepted them.
 
 ## 4. Evaluation runner and locations (steps 2 and 3)
 
@@ -85,10 +99,12 @@ model is not scored as a refusal. Results are written to a dated file so changes
 **Locations.** Pages are stored as an integer in `segment`, `chunk` and `citation`. Pass 2 needs
 `{page}`, `{slide}` and `{heading, paragraph}`, which contracts already lists.
 
-- `segment`, `chunk` and `citation` each gain a `location` column (jsonb), filled from `page` for
-  existing rows, and `page` is kept for PDFs. A check constraint allows exactly the three shapes.
+- `segment`, `chunk` and `citation` replace `page` with a `location` column (jsonb). A check
+  constraint allows exactly the known shapes. There is no backfill (D7): the migrations are edited in
+  place and the development database is recreated.
 - A segment is a "unit of reading": a PDF page, a slide, a section of a document. Its primary key
-  stops being the page number and becomes its order within the file (`unit`).
+  stops being the page number and becomes its order within the file (`unit`), and the location says
+  what the unit is.
 - The citation text the browser shows names the unit: "page 3", "slide 5", "Methods, paragraph 2".
 - The quote checks are unchanged. They compare the quoted words with the cited passage's text.
 
@@ -128,29 +144,42 @@ model is not scored as a refusal. Results are written to a dated file so changes
 
 ## 6. Word and PowerPoint (step 6)
 
-Both are zip files of XML. The parser reads that XML itself, so the existing sandbox, memory limit and
-lack of network apply and nothing new has to ship. The cost is that there is no page image to show.
+**The crate.** `office_oxide` (MIT or Apache-2.0, so inside our `cargo deny` licence list) reads
+`.docx`, `.pptx`, `.xlsx` and the old `.doc`, `.ppt` and `.xls` in pure Rust. Its dependencies are
+`zip`, `quick-xml`, `flate2` and `encoding_rs` among others. It brings no native code and no TLS. It
+turns a file into a structure (`DocumentIR`: sections, then headings, paragraphs, tables and lists),
+which gives us headings and slides to use as locations and not only flat text. Checked on crates.io
+on 20 Dec 2026: version 0.1.17, first published April 2026, last release November 2026.
 
-- **Detection.** By content, not name: a zip containing `[Content_Types].xml`, then `word/document.xml`
-  or `ppt/presentation.xml`. Anything else with those extensions is refused with a clear message.
-  `.doc` and `.ppt` are refused with "save as .docx / .pptx".
-- **Zip safety.** Limits on entries, total uncompressed size and compression ratio, checked while
-  reading, not after. Entries are read by name, never extracted to disk, and paths are not used.
-- **XML safety.** DTDs and external entities are not processed. A document that needs them is refused.
-- **Word.** Paragraphs in order, with heading levels from the paragraph style. Tables read row by row,
-  cells joined by a separator. Footnotes are read and marked as such. A heading starts a unit;
-  location is `{heading, paragraph}`. Images, comments and tracked deletions are ignored.
-- **PowerPoint.** One unit per slide, in presentation order. Title, text boxes and tables are read in
-  reading order. Speaker notes are read as a separate labelled part of the same unit. Location is
-  `{slide}`. Hidden slides are read and marked.
-- **Viewer.** The extracted text view from step 4, highlighted at the cited unit. The original opens
-  or downloads in the user's own application.
-- **Not supported, and said so on the file:** text in images and charts, embedded files, equations
-  read as plain characters at best.
+**Cautions about it.** It is young, at 0.1.x, and its old-format readers are the least proven part.
+A file is untrusted input, so the crate runs only inside the parser, which already has no network,
+a 1,024 MB memory limit and a time limit. We add our own checks before calling it: size, and a
+look at the zip's entry count, total uncompressed size and ratio from its directory. The pinned
+version is checked with `cargo deny` and `cargo audit` like any other.
+
+**Where it runs.** In the parser service, which today takes PDFs. It gains a second route (or a
+type field) for Office files, and returns the same kind of result as for a PDF: units with text and
+a location. No new service and no new image.
+
+- **Detection.** By content, not name. A zip with `[Content_Types].xml` and `word/document.xml` or
+  `ppt/presentation.xml`; or an OLE2 compound file with the Word or PowerPoint streams. Anything
+  else with those extensions is refused with a plain message. Password-protected files are refused
+  with "remove the password first".
+- **Word.** A heading starts a unit; location is `{heading, paragraph}`. Tables are read row by row.
+  Images and comments are ignored.
+- **PowerPoint.** One unit per slide, in order; location is `{slide}`. Title, text and tables are
+  read. Speaker notes are read as a labelled part of the same unit.
+- **Viewer.** The extracted-text view from step 4, highlighted at the cited unit. The original
+  downloads and opens in the person's own application.
+- **Said on the file, not hidden.** Text inside images and charts is not read. Reading order of floating
+  boxes may differ from what a person sees.
+- **Tests.** Fixtures for each of the four formats are small files committed to the repository. The
+  `.doc` and `.ppt` ones are made once with LibreOffice on a developer's machine, in a throwaway
+  container that is not part of the build, and checked in. Tests also cover a zip with a huge ratio,
+  a truncated file, a password-protected file and a renamed non-Office file.
 - **Why not convert to PDF.** The design's plan (LibreOffice in its own service) gives an exact page to
-  open, but it adds a roughly 1 GB image and a large attack surface. Reading the XML gives accurate
-  text and slide or heading locations for far less. If exact pages are wanted later, a converter can be
-  added behind the same interface.
+  open, but adds a roughly 1 GB image and a large attack surface. If exact pages are wanted later,
+  a converter can be added behind the same interface.
 
 ## 7. Done when
 
@@ -172,9 +201,13 @@ lack of network apply and nothing new has to ship. The cost is that there is no 
 - **The free GLM.** It is slow and often rate limited, so evaluation runs may need several tries and
   results will vary. If they are too noisy to compare, say so in the report and switch to a faster
   model for the evaluation only.
-- **Schema change under live data.** Step 3 rewrites the primary key of `segment` and adds columns
-  to `chunk` and `citation`. It needs a migration tested on a database with first-pass data, and
-  a rollback plan.
+- **`office_oxide` is young.** Its old-format readers may mishandle real files or fail on odd ones.
+  The sandbox bounds the damage, and a failed file is shown as failed, as a bad PDF is. If it proves
+  unreliable on real files, `.doc` and `.ppt` are dropped first and the new formats stay. The evaluation
+  corpus includes one file of each type.
+- **Schema change.** Step 3 rewrites the key of `segment` and replaces `page` in three tables. With no data to keep
+  it is a matter of editing the migrations, the code and the access snapshot together, and the tests
+  catch what is missed.
 - **Reading order in Word and PowerPoint.** The XML does not always match what a person sees. Floating
   boxes and columns may come out in a different order. Accepted for now and noted on the file.
 - **Citing quotes that span units.** A quote must fit one unit, as it fits one page now.
