@@ -191,6 +191,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_email_address_is_trimmed_lowercased_and_checked() {
+        assert_eq!(clean_email("  Ann@Example.COM ", 20).unwrap(), "ann@example.com");
+        assert!(clean_email("ann@example.com", 15).is_ok(), "exactly the longest allowed");
+        assert!(clean_email("ann@example.com", 14).is_err(), "one character too long");
+        for bad in ["ann.example.com", "@example.com", "ann@example", "a nn@example.com", "a\tnn@example.com", ""] {
+            assert!(clean_email(bad, 100).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn a_temporary_password_has_the_required_kinds_of_character_and_is_never_repeated() {
         let one = temporary_password(24);
         assert_eq!(one.len(), 4 + 24);

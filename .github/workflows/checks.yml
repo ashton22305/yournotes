@@ -153,6 +153,8 @@ jobs:
       TEST_STORAGE_HOST: localhost
       PDFIUM_DIR: ${{ github.workspace }}/pdfium/lib
     steps:
+      - name: free disk space, which every mutant's build copy needs
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -172,7 +174,7 @@ jobs:
       - name: change each one, run the tests, and require a failure
         run: |
           if [ -s changes.diff ]; then
-            cargo mutants --in-diff changes.diff --no-shuffle --output mutants.out
+            cargo mutants --in-diff changes.diff --no-shuffle --output mutants.out --jobs 1 --cap-lints=true
           else
             echo "no Rust lines changed"
           fi

@@ -267,6 +267,11 @@ struct Ready {
     history: Vec<String>,
 }
 
+/// The first message number to read back: the last `keep` before the next one.
+fn history_start(next: i32, keep: i64) -> i32 {
+    next - keep as i32
+}
+
 /// Everything that can refuse a question before any work is done.
 async fn prepare(app: &Api, token: &str, conversation: Uuid) -> Result<Ready> {
     let mut tx = db::as_session(&app.db, token).await?;
@@ -285,7 +290,7 @@ async fn prepare(app: &Api, token: &str, conversation: Uuid) -> Result<Ready> {
         .bind(conversation)
         .fetch_one(&mut *tx)
         .await?;
-    let recent = read_messages(&mut tx, conversation, next - app.limits.history_messages as i32).await?;
+    let recent = read_messages(&mut tx, conversation, history_start(next, app.limits.history_messages)).await?;
     let history = recent
         .into_iter()
         .filter_map(|m| {
@@ -469,4 +474,12 @@ async fn ask(
     );
     let stream = futures::stream::unfold(receiver, |mut r| async move { r.recv().await.map(|e| (Ok(e), r)) });
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(app_keepalive))))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn history_is_the_last_few_messages() {
+        assert_eq!(super::history_start(10, 6), 4);
+    }
 }

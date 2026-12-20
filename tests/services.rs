@@ -305,6 +305,14 @@ impl Person {
         self.call("GET", &callback, None).await.status
     }
 
+    /// Whether the test provider itself, not this service, turns the address away.
+    async fn refused_by_provider(&self, email: &str) -> bool {
+        let login = self.call("GET", "/api/auth/login", None).await;
+        let mut url = url::Url::parse(login.headers["location"].to_str().unwrap()).unwrap();
+        url.query_pairs_mut().append_pair("email", email);
+        self.http.get(url).send().await.unwrap().status().as_u16() == 403
+    }
+
     async fn upload(&self, notebook: &str, name: &str, data: &[u8]) -> Reply {
         let path = format!("/api/notebooks/{notebook}/sources?filename={name}");
         self.send("POST", &path, Some(data.to_vec()), "application/pdf", None).await
@@ -540,16 +548,32 @@ async fn an_admin_limits_disables_and_deletes_accounts() {
     assert!(rows.as_array().unwrap().iter().all(|r| r.as_object().unwrap().len() == 5), "{rows}");
     let notebook = id(&c.student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
     let path = format!("/api/admin/accounts/{}", c.student_id);
+    c.admin.ok("PATCH", &path, Some(json!({"storage_limit": -1})), 422).await;
+    c.admin.ok("PATCH", &path, Some(json!({"storage_limit": 0})), 200).await;
     c.admin.ok("PATCH", &path, Some(json!({"storage_limit": 10})), 200).await;
     let refused = c.student.upload(&notebook, "big.pdf", &lecture()).await;
     assert_eq!(refused.status, 409, "{}", String::from_utf8_lossy(&refused.body));
     c.admin.ok("PATCH", &path, Some(json!({"enabled": false})), 200).await;
     c.student.ok("GET", "/api/notebooks", None, 401).await;
+    assert!(c.student.refused_by_provider(&c.email).await, "the directory account is disabled too");
     assert_eq!(c.student.sign_in(&c.email).await, 403, "a disabled account cannot sign in");
     c.admin.ok("PATCH", &path, Some(json!({"enabled": true})), 200).await;
+    assert!(!c.student.refused_by_provider(&c.email).await, "and enabled again");
     assert_eq!(c.student.sign_in(&c.email).await, 303);
     c.admin.ok("DELETE", &path, None, 204).await;
     assert_eq!(c.student.sign_in(&c.email).await, 403, "a deleted account cannot sign in");
     let me = id(&c.admin.ok("GET", "/api/auth/me", None, 200).await);
     c.admin.ok("DELETE", &format!("/api/admin/accounts/{me}"), None, 409).await;
+    let mine = format!("/api/admin/accounts/{me}");
+    c.admin.ok("PATCH", &mine, Some(json!({"enabled": false})), 409).await;
+    c.admin.ok("PATCH", &mine, Some(json!({"enabled": true})), 200).await;
+    // Every change is on record, once.
+    let actions: Vec<(String,)> =
+        sqlx::query_as("SELECT action FROM audit ORDER BY at").fetch_all(&s.w.owner).await.unwrap();
+    let actions: Vec<&str> = actions.iter().map(|a| a.0.as_str()).collect();
+    assert_eq!(
+        actions,
+        ["add", "storage_limit", "storage_limit", "disable", "enable", "delete", "enable"],
+        "{actions:?}"
+    );
 }

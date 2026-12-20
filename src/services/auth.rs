@@ -62,6 +62,10 @@ struct Returned {
     state: Option<String>,
 }
 
+fn session_seconds(days: u32) -> u64 {
+    u64::from(days) * 86_400
+}
+
 async fn callback(State(app): State<Arc<Auth>>, headers: HeaderMap, Query(q): Query<Returned>) -> Result<Response> {
     let failed = || Error::forbidden("Sign-in failed. Go back and try again.");
     let remembered = cookie(&headers, LOGIN_COOKIE).ok_or_else(failed)?;
@@ -91,7 +95,7 @@ async fn callback(State(app): State<Arc<Auth>>, headers: HeaderMap, Query(q): Qu
     }
     crate::log::set_account(id);
     let token = new_token();
-    let seconds = u64::from(app.session_days) * 86_400;
+    let seconds = session_seconds(app.session_days);
     sqlx::query(
         "INSERT INTO session (token_hash, account_id, is_admin, expires_at)
          VALUES ($1, $2, $3, now() + make_interval(secs => $4))",
@@ -130,4 +134,12 @@ async fn logout(State(app): State<Arc<Auth>>, Session(token): Session) -> Result
     sqlx::query("DELETE FROM session WHERE token_hash = $1").bind(hash(&token)).execute(&app.db).await?;
     Ok((StatusCode::NO_CONTENT, AppendHeaders([(header::SET_COOKIE, set_cookie(SESSION_COOKIE, "", 0))]))
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_session_lasts_whole_days() {
+        assert_eq!(super::session_seconds(30), 2_592_000);
+    }
 }
