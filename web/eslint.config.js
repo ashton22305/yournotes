@@ -19,8 +19,8 @@ export default ts.config(
       // Model answers and file names reach the page; nothing may be written as HTML.
       'svelte/no-at-html-tags': 'error',
       '@typescript-eslint/no-floating-promises': 'error',
-      // Arrow functions that run an event handler and return nothing are how Svelte handlers are written.
-      '@typescript-eslint/no-confusing-void-expression': 'off',
+      // One-line handlers such as onclick={() => remove(n)} are how Svelte handlers are written.
+      '@typescript-eslint/no-confusing-void-expression': ['error', { ignoreArrowShorthand: true }],
       '@typescript-eslint/restrict-template-expressions': ['error', { allowNumber: true }],
       eqeqeq: ['error', 'always'],
       'no-restricted-syntax': [

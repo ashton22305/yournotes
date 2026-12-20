@@ -24,11 +24,18 @@
   }
   function rename(n: Notebook) {
     const next = prompt('Name', n.name);
-    if (next) void run(async () => (await api('PATCH', `/api/notebooks/${n.id}`, { name: next }), load()));
+    if (next)
+      void run(async () => {
+        await api('PATCH', `/api/notebooks/${n.id}`, { name: next });
+        await load();
+      });
   }
   function remove(n: Notebook) {
     if (confirm(`Delete "${n.name}" with its files and conversations?`))
-      void run(async () => (await api('DELETE', `/api/notebooks/${n.id}`), load()));
+      void run(async () => {
+        await api('DELETE', `/api/notebooks/${n.id}`);
+        await load();
+      });
   }
   void load();
 </script>

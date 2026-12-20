@@ -31,9 +31,17 @@
     await load();
   }
   function remove(m: Model) {
-    if (confirm(`Delete "${m.name}"?`)) void run(async () => (await api('DELETE', `/api/endpoints/${m.id}`), load()));
+    if (confirm(`Delete "${m.name}"?`))
+      void run(async () => {
+        await api('DELETE', `/api/endpoints/${m.id}`);
+        await load();
+      });
   }
-  const signOut = () => run(async () => (await api('POST', '/api/auth/logout'), location.assign('/signin')));
+  const signOut = () =>
+    run(async () => {
+      await api('POST', '/api/auth/logout');
+      location.assign('/signin');
+    });
   void run(load);
 </script>
 
