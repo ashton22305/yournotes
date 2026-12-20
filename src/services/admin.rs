@@ -30,9 +30,8 @@ pub fn router(state: Arc<Admin>) -> Router {
 /// The admin's own account id, or an error: an admin role and a sign-in from the last hour.
 async fn admin(app: &Admin, token: &str) -> Result<(Tx, Uuid)> {
     let mut tx = db::as_session(&app.db, token).await?;
-    let (id, recent): (Option<Uuid>, bool) = sqlx::query_as("SELECT current_account(), is_recent_admin()")
-        .fetch_one(&mut *tx)
-        .await?;
+    let (id, recent): (Option<Uuid>, bool) =
+        sqlx::query_as("SELECT current_account(), is_recent_admin()").fetch_one(&mut *tx).await?;
     let id = id.ok_or_else(Error::unauthenticated)?;
     crate::log::set_account(id);
     if !recent {
@@ -82,7 +81,7 @@ struct NewAccount {
 
 fn temporary_password(chars: usize) -> String {
     // Upper, lower, digit and symbol, as Entra requires, then 96 random bits.
-    format!("Aa1-{}", &crate::web::new_token()[..chars])
+    format!("Aa1-{}", crate::web::new_token().chars().take(chars).collect::<String>())
 }
 
 fn clean_email(email: &str, max: usize) -> Result<String> {
@@ -155,11 +154,7 @@ async fn change(
         if limit < 0 {
             return Err(Error::invalid("A storage limit can't be negative."));
         }
-        sqlx::query("UPDATE account SET quota_bytes = $2 WHERE id = $1")
-            .bind(id)
-            .bind(limit)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query("UPDATE account SET quota_bytes = $2 WHERE id = $1").bind(id).bind(limit).execute(&mut *tx).await?;
         audit(&mut tx, me, "storage_limit", id).await?;
     }
     if let Some(enabled) = change.enabled {
@@ -185,11 +180,22 @@ async fn remove(State(app): State<Arc<Admin>>, Session(token): Session, Path(id)
     let oid = target(&mut tx, id).await?;
     app.directory.delete(&oid).await?;
     // Sessions and leases end now; the data is removed 30 days later.
-    sqlx::query("UPDATE account SET deleted_at = now() WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query("UPDATE account SET deleted_at = now() WHERE id = $1").bind(id).execute(&mut *tx).await?;
     audit(&mut tx, me, "delete", id).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_temporary_password_has_the_required_kinds_of_character_and_is_never_repeated() {
+        let one = temporary_password(24);
+        assert_eq!(one.len(), 4 + 24);
+        assert!(one.starts_with("Aa1-"));
+        assert!(one.chars().skip(4).all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(one, temporary_password(24));
+    }
 }

@@ -1,6 +1,8 @@
 //! Stands in for Entra (sign-in and account management), a chat model and an embedding API in
 //! tests. Only built with the `testkit` feature. It trusts anyone who types an email address.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "a test fixture that never ships in a release image")]
+
 use axum::extract::{Form, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -114,7 +116,10 @@ async fn delete_user(State(f): State<Arc<Fake>>, Path(id): Path<String>) -> Stat
 }
 
 const DIMENSIONS: usize = 128;
-const COMMON: &[&str] = &["the", "a", "an", "of", "in", "is", "are", "what", "how", "do", "does", "to", "and", "search", "query", "document", "it", "for", "on", "many"];
+const COMMON: &[&str] = &[
+    "the", "a", "an", "of", "in", "is", "are", "what", "how", "do", "does", "to", "and", "search", "query", "document",
+    "it", "for", "on", "many",
+];
 
 fn words(text: &str) -> impl Iterator<Item = String> {
     text.to_lowercase()
@@ -157,8 +162,13 @@ async fn chat(Json(body): Json<Value>) -> Response {
     }
     // A reasoning model with a small context, which counts the reply allowance against it.
     if body["model"] == "fake-small-reasoning" {
-        let prompt: usize = body["messages"].as_array().into_iter().flatten()
-            .filter_map(|m| m["content"].as_str()).map(|c| c.len() / 4).sum();
+        let prompt: usize = body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["content"].as_str())
+            .map(|c| c.len() / 4)
+            .sum();
         let too_big = body["max_completion_tokens"].as_u64().is_some_and(|n| n as usize + prompt > 8192);
         if body.get("max_tokens").is_some() || too_big {
             return StatusCode::BAD_REQUEST.into_response();
@@ -168,9 +178,11 @@ async fn chat(Json(body): Json<Value>) -> Response {
     let allowance = body["max_tokens"].as_u64().or(body["max_completion_tokens"].as_u64()).unwrap_or(0);
     if body["model"] == "fake-thinker" && allowance < 4000 {
         return Json(json!({"choices": [{"message": {"content": ""}, "finish_reason": "length"}],
-            "usage": {"total_tokens": allowance}})).into_response();
+            "usage": {"total_tokens": allowance}}))
+        .into_response();
     }
-    let last = body["messages"].as_array().and_then(|m| m.last()).and_then(|m| m["content"].as_str()).unwrap_or_default();
+    let last =
+        body["messages"].as_array().and_then(|m| m.last()).and_then(|m| m["content"].as_str()).unwrap_or_default();
     if last.contains("broken-reply") {
         return "this is not JSON".into_response();
     }
@@ -178,7 +190,8 @@ async fn chat(Json(body): Json<Value>) -> Response {
         tokio::time::sleep(std::time::Duration::from_secs(4)).await;
     }
     if last.contains("unreadable-reply") {
-        return Json(json!({"choices": [{"message": {"content": null}}], "usage": {"total_tokens": 100}})).into_response();
+        return Json(json!({"choices": [{"message": {"content": null}}], "usage": {"total_tokens": 100}}))
+            .into_response();
     }
     let input: Value = serde_json::from_str(last).unwrap_or_default();
     let reply = if let Some(claims) = input["claims"].as_array() {
@@ -190,7 +203,9 @@ async fn chat(Json(body): Json<Value>) -> Response {
         let wanted: Vec<String> = words(input["question"].as_str().unwrap_or_default()).collect();
         let best = passages
             .iter()
-            .flat_map(|p| p["text"].as_str().unwrap_or_default().lines().map(move |l| (p["id"].clone(), l.trim().to_owned())))
+            .flat_map(|p| {
+                p["text"].as_str().unwrap_or_default().lines().map(move |l| (p["id"].clone(), l.trim().to_owned()))
+            })
             .filter(|(_, line)| line.len() >= 15)
             .map(|(id, line)| (words(&line).filter(|w| wanted.contains(w)).count(), id, line))
             .max_by_key(|(score, _, _)| *score);

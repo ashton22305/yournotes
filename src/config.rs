@@ -88,6 +88,7 @@ pub struct Limits {
     pub model_wait_seconds: u64,
     pub embed_query_seconds: u64,
     pub parse_seconds: u64,
+    pub parser_grace_seconds: u64,
     pub parse_memory_mb: u64,
     pub job_lease_seconds: i32,
     pub job_max_failures: i32,
@@ -99,15 +100,16 @@ pub struct Limits {
 
 impl Limits {
     /// The built-in defaults are the file in the repository.
+    #[expect(clippy::expect_used, reason = "the file ships with the binary, and a test parses it")]
     pub fn defaults() -> Self {
         toml::from_str::<Self>(include_str!("../config/yournotes.toml")).expect("the shipped config parses").checked()
     }
 
+    #[expect(clippy::panic, reason = "a service that cannot read its configuration must not start")]
     pub fn load() -> Self {
         match std::env::var("YN_CONFIG") {
             Ok(path) => {
-                let text = std::fs::read_to_string(&path)
-                    .unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+                let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
                 toml::from_str(&text).unwrap_or_else(|e| panic!("bad config {path}: {e}"))
             }
             Err(_) => Self::defaults(),
@@ -118,15 +120,27 @@ impl Limits {
     /// Refuses combinations that cannot work, at startup, saying which.
     fn checked(self) -> Self {
         let rules = [
-            (self.job_renew_seconds < self.job_lease_seconds as u64, "job_renew_seconds must be less than job_lease_seconds"),
+            (
+                self.job_renew_seconds < self.job_lease_seconds as u64,
+                "job_renew_seconds must be less than job_lease_seconds",
+            ),
             (self.chunk_target_tokens <= self.chunk_max_tokens, "chunk_target_tokens must not pass chunk_max_tokens"),
             (self.min_model_context <= self.max_model_context, "min_model_context must not pass max_model_context"),
-            (self.request_id_min_chars <= self.request_id_max_chars, "request_id_min_chars must not pass request_id_max_chars"),
-            (self.backoff_base_seconds <= self.backoff_max_seconds, "backoff_base_seconds must not pass backoff_max_seconds"),
+            (
+                self.request_id_min_chars <= self.request_id_max_chars,
+                "request_id_min_chars must not pass request_id_max_chars",
+            ),
+            (
+                self.backoff_base_seconds <= self.backoff_max_seconds,
+                "backoff_base_seconds must not pass backoff_max_seconds",
+            ),
             // A new token is 64 hex characters.
             ((1..=64).contains(&self.temporary_password_chars), "temporary_password_chars must be 1 to 64"),
             (self.model_call_seconds <= self.answer_seconds, "model_call_seconds must fit within answer_seconds"),
-            (self.upload_stall_seconds < self.upload_abandon_seconds as u64, "upload_stall_seconds must be less than upload_abandon_seconds"),
+            (
+                self.upload_stall_seconds < self.upload_abandon_seconds as u64,
+                "upload_stall_seconds must be less than upload_abandon_seconds",
+            ),
         ];
         for (ok, message) in rules {
             assert!(ok, "bad configuration: {message}");
@@ -152,15 +166,16 @@ impl Limits {
 }
 
 /// An environment variable, or the contents of the file named by `<NAME>_FILE`.
+#[expect(clippy::panic, reason = "a secret that is named but unreadable is a deployment mistake; stop at startup")]
 pub fn env_opt(name: &str) -> Option<String> {
     if let Ok(path) = std::env::var(format!("{name}_FILE")) {
-        let value = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("cannot read {path} for {name}: {e}"));
+        let value = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {path} for {name}: {e}"));
         return Some(value.trim().to_owned()).filter(|v| !v.is_empty());
     }
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+#[expect(clippy::panic, reason = "a missing setting is a deployment mistake; stop at startup")]
 pub fn env(name: &str) -> String {
     env_opt(name).unwrap_or_else(|| panic!("{name} is not set"))
 }

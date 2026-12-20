@@ -1,0 +1,5 @@
+# Read by hadolint in CI.
+failure-threshold: warning
+ignored:
+  # Debian packages in slim images are not pinned to a version; the base image tag sets them.
+  - DL3008

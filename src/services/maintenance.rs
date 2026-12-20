@@ -8,9 +8,8 @@ use uuid::Uuid;
 
 pub async fn run(db: &PgPool, blobs: &Blobs, queue: &Queue) -> Result<()> {
     sqlx::query("SELECT sweep()").execute(db).await?;
-    let gone: Vec<(Uuid,)> = sqlx::query_as("SELECT source_id FROM file_cleanup ORDER BY queued_at LIMIT 500")
-        .fetch_all(db)
-        .await?;
+    let gone: Vec<(Uuid,)> =
+        sqlx::query_as("SELECT source_id FROM file_cleanup ORDER BY queued_at LIMIT 500").fetch_all(db).await?;
     // One file that will not go must not hold up the rest; the run still reports it at the end.
     let (mut removed, mut failed) = (0, None);
     for (id,) in &gone {

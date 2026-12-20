@@ -4,11 +4,14 @@
   "type": "module",
   "scripts": {
     "check": "svelte-check --tsconfig ./tsconfig.json",
-    "build": "astro build && node scripts/check-csp.mjs"
+    "build": "astro build && node scripts/check-csp.mjs",
+    "unused": "knip"
   },
   "devDependencies": {
     "@astrojs/svelte": "^9.1.7",
     "astro": "^7.5.2",
+    "jscpd": "5.4.4",
+    "knip": "5.88.1",
     "svelte": "^5.61.1",
     "svelte-check": "^4.8.1",
     "typescript": "^5.9.3"

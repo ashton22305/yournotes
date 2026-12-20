@@ -3250,7 +3250,6 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
- "tokio-util",
  "toml",
  "tower",
  "unicode-normalization",

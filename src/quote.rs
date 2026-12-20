@@ -22,9 +22,7 @@ fn units(text: &str) -> Vec<Unit> {
             '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' => {}
             // pdfium marks a line-break hyphen with these.
             '\u{fffe}' | '\u{2}' => chars.push('\u{ad}'),
-            '\u{fb00}'..='\u{fb06}' | '\u{ff01}'..='\u{ff5e}' | '\u{2026}' => {
-                chars.extend(std::iter::once(c).nfkc())
-            }
+            '\u{fb00}'..='\u{fb06}' | '\u{ff01}'..='\u{ff5e}' | '\u{2026}' => chars.extend(std::iter::once(c).nfkc()),
             '\u{2010}' | '\u{2011}' | '\u{2212}' => chars.push('-'),
             '\u{2018}' | '\u{2019}' => chars.push('\''),
             '\u{201c}' | '\u{201d}' => chars.push('"'),
@@ -63,11 +61,7 @@ fn units(text: &str) -> Vec<Unit> {
             out.push(Unit { c: ' ', line_start, optional: false });
         }
         space = false;
-        out.push(Unit {
-            c: if c == '\u{ad}' { '-' } else { c },
-            line_start,
-            optional: breaks_word,
-        });
+        out.push(Unit { c: if c == '\u{ad}' { '-' } else { c }, line_start, optional: breaks_word });
         line_start = false;
         i = if breaks_word { next } else { i + 1 };
     }
@@ -96,7 +90,8 @@ fn match_at(text: &[Unit], from: usize, wanted: &[char]) -> Option<usize> {
 const OPENING: &str = "([{\"'\u{ab}\u{2022}\u{25e6}\u{25aa}\u{2014}";
 const CLOSING: &str = ".,;:!?)]}\"'\u{bb}\u{2014}";
 /// Detached symbols that apply to what follows them.
-const PREFIX: &str = "\u{ac}~\u{223c}\u{2204}\u{2209}\u{2260}<>=\u{2264}\u{2265}\u{b1}\u{2248}\u{2200}\u{2203}\u{221a}\u{d7}+-/*^";
+const PREFIX: &str =
+    "\u{ac}~\u{223c}\u{2204}\u{2209}\u{2260}<>=\u{2264}\u{2265}\u{b1}\u{2248}\u{2200}\u{2203}\u{221a}\u{d7}+-/*^";
 /// Detached symbols that apply to what comes before them.
 const SUFFIX: &str = "%\u{2030}\u{b0}^\u{d7}\u{b1}\u{2032}\u{2033}\u{b2}\u{b3}\u{b9}+-/*=<>\u{2264}\u{2265}\u{2260}";
 
@@ -194,7 +189,9 @@ pub fn found_in(passage: &str, quote: &str, limits: Quote) -> bool {
     }
     let wanted = quote_chars(quote);
     let short = wanted.len() < short;
-    if wanted.iter().filter(|c| c.is_alphanumeric()).count() < min_alphanumeric || (short && !substantial(&wanted, word_letters)) {
+    if wanted.iter().filter(|c| c.is_alphanumeric()).count() < min_alphanumeric
+        || (short && !substantial(&wanted, word_letters))
+    {
         return false;
     }
     let text = units(passage);

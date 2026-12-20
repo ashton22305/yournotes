@@ -16,7 +16,6 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
 
-
 pub fn routes() -> Router<Arc<Api>> {
     Router::new()
         .route("/api/notebooks", get(list_notebooks).post(add_notebook))
@@ -47,23 +46,33 @@ struct Named {
 }
 
 /// The few numbers the browser needs from the configuration.
+/// How every PDF begins.
+const PDF_MAGIC: &[u8] = b"%PDF-";
+
+/// Whether the start of an upload says it is a PDF; `None` while too little has arrived to tell.
+fn is_pdf(start: &[u8], end: bool) -> Option<bool> {
+    (start.len() >= PDF_MAGIC.len() || end).then(|| start.starts_with(PDF_MAGIC))
+}
+
 async fn settings(State(app): State<Arc<Api>>, Session(token): Session) -> Result<Json<serde_json::Value>> {
     let mut tx = db::as_session(&app.db, &token).await?;
     app.signed_in(&mut tx).await?;
-    Ok(Json(serde_json::json!({"file_poll_seconds": app.limits.file_poll_seconds})))
+    Ok(Json(
+        serde_json::json!({"file_poll_seconds": app.limits.file_poll_seconds, "deletion_days": app.limits.deletion_days}),
+    ))
 }
 
 async fn list_notebooks(State(app): State<Arc<Api>>, Session(token): Session) -> Result<Json<Vec<Notebook>>> {
     let mut tx = db::as_session(&app.db, &token).await?;
     app.signed_in(&mut tx).await?;
-    let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!("{NOTEBOOK} ORDER BY created_at DESC")))
-        .fetch_all(&mut *tx)
-        .await?;
+    let rows =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("{NOTEBOOK} ORDER BY created_at DESC"))).fetch_all(&mut *tx).await?;
     Ok(Json(rows))
 }
 
 pub async fn find_notebook(tx: &mut Tx, id: Uuid) -> Result<()> {
-    let found: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM notebook WHERE id = $1").bind(id).fetch_optional(&mut **tx).await?;
+    let found: Option<(i32,)> =
+        sqlx::query_as("SELECT 1 FROM notebook WHERE id = $1").bind(id).fetch_optional(&mut **tx).await?;
     found.map(|_| ()).ok_or_else(Error::not_found)
 }
 
@@ -75,7 +84,11 @@ async fn read_notebook(tx: &mut Tx, id: Uuid) -> Result<Notebook> {
         .ok_or_else(Error::not_found)
 }
 
-async fn notebook(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<Json<Notebook>> {
+async fn notebook(
+    State(app): State<Arc<Api>>,
+    Session(token): Session,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Notebook>> {
     let mut tx = db::as_session(&app.db, &token).await?;
     app.signed_in(&mut tx).await?;
     Ok(Json(read_notebook(&mut tx, id).await?))
@@ -124,7 +137,11 @@ async fn delete(app: &Api, token: &str, sql: &'static str, id: Uuid) -> Result<S
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn delete_notebook(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<StatusCode> {
+async fn delete_notebook(
+    State(app): State<Arc<Api>>,
+    Session(token): Session,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode> {
     delete(&app, &token, "SELECT delete_notebook($1)", id).await
 }
 
@@ -210,7 +227,11 @@ async fn file(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Pa
     Ok(Json(read_file(&mut tx, id).await?))
 }
 
-async fn list_files(State(app): State<Arc<Api>>, Session(token): Session, Path(notebook): Path<Uuid>) -> Result<Json<Vec<FileView>>> {
+async fn list_files(
+    State(app): State<Arc<Api>>,
+    Session(token): Session,
+    Path(notebook): Path<Uuid>,
+) -> Result<Json<Vec<FileView>>> {
     let mut tx = db::as_session(&app.db, &token).await?;
     app.signed_in(&mut tx).await?;
     find_notebook(&mut tx, notebook).await?;
@@ -239,20 +260,19 @@ async fn change_file(
 ) -> Result<Json<FileView>> {
     let title = body.title.map(|t| clean_line(&t, app.limits.name_chars)).transpose()?;
     let relabel = body.label.is_some();
-    let label = body
-        .label
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| clean_line(&l, app.limits.label_chars))
-        .transpose()?;
+    let label =
+        body.label.filter(|l| !l.trim().is_empty()).map(|l| clean_line(&l, app.limits.label_chars)).transpose()?;
     let mut tx = db::as_session(&app.db, &token).await?;
     app.signed_in(&mut tx).await?;
-    sqlx::query("UPDATE source SET title = coalesce($2, title), label = CASE WHEN $3 THEN $4 ELSE label END WHERE id = $1")
-        .bind(id)
-        .bind(title)
-        .bind(relabel)
-        .bind(label)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE source SET title = coalesce($2, title), label = CASE WHEN $3 THEN $4 ELSE label END WHERE id = $1",
+    )
+    .bind(id)
+    .bind(title)
+    .bind(relabel)
+    .bind(label)
+    .execute(&mut *tx)
+    .await?;
     let changed = read_file(&mut tx, id).await?;
     tx.commit().await?;
     Ok(Json(changed))
@@ -339,8 +359,8 @@ async fn receive(app: &Api, token: &str, id: Uuid, request: Request) -> Result<(
             hash.update(&part);
             buffer.extend_from_slice(&part);
         }
-        if !checked && (buffer.len() >= 5 || end) {
-            if !buffer.starts_with(b"%PDF-") {
+        if !checked && let Some(pdf) = is_pdf(&buffer, end) {
+            if !pdf {
                 return Err(Error::invalid("Only PDF files can be added."));
             }
             checked = true;
@@ -390,7 +410,8 @@ async fn original(State(app): State<Arc<Api>>, Session(token): Session, Path(id)
         if e.code == crate::error::Code::NotFound { Error::unavailable(Dependency::FileStore) } else { e }
     })?;
     // The name is percent-encoded, so nothing in it can break out of the header.
-    let name: String = url::form_urlencoded::byte_serialize(view.title.as_bytes()).collect::<String>().replace('+', "%20");
+    let name: String =
+        url::form_urlencoded::byte_serialize(view.title.as_bytes()).collect::<String>().replace('+', "%20");
     Ok((
         [
             (header::CONTENT_TYPE, "application/pdf".to_owned()),
@@ -401,4 +422,18 @@ async fn original(State(app): State<Arc<Api>>, Session(token): Session, Path(id)
         axum::body::Body::from_stream(stored.bytes_stream()),
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pdf_is_told_from_the_first_bytes() {
+        assert_eq!(is_pdf(b"%PDF", false), None, "too little to tell yet");
+        assert_eq!(is_pdf(b"%PDF-1.7 ...", false), Some(true));
+        assert_eq!(is_pdf(b"PK\x03\x04 zip!", false), Some(false));
+        assert_eq!(is_pdf(b"%PD", true), Some(false), "a body that ended short is not a PDF");
+        assert_eq!(is_pdf(b"", true), Some(false));
+    }
 }

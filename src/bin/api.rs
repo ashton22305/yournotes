@@ -25,6 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         query_prefix: limits.embed_query_prefix,
         min_similarity: limits.min_similarity,
     });
-    web::serve(&config::env_or("LISTEN", "0.0.0.0:8080"), web::service(router(state), Some(&origin), body_limit)).await?;
+    web::serve(&config::env_or("LISTEN", "0.0.0.0:8080"), web::service(router(state), Some(&origin), body_limit))
+        .await?;
     Ok(())
 }

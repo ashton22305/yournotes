@@ -8,3 +8,5 @@ RUN npm run build
 FROM caddy:2-alpine
 COPY --from=build /web/dist /srv
 COPY deploy/web.Caddyfile /etc/caddy/Caddyfile
+# Serves static files on port 8080 and writes nothing.
+USER 10001:10001

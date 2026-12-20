@@ -32,7 +32,6 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 thiserror = "2"
 time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
 tokio = { version = "1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["io"] }
 toml = "1"
 unicode-normalization = "0.1"
 url = "2"
@@ -43,6 +42,28 @@ tower = { version = "0.5", features = ["util"] }
 
 [lints.rust]
 unsafe_code = "forbid"
+unused_must_use = "deny"
+
+# Thresholds are in clippy.toml. CI runs clippy with -D warnings, so each of these fails the build.
+# A place that needs an exception says why: #[expect(clippy::name, reason = "...")].
+[lints.clippy]
+# A request must never be able to bring a service down.
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+unreachable = "warn"
+string_slice = "warn"
+# Logs go through src/log.rs.
+print_stdout = "warn"
+print_stderr = "warn"
+dbg_macro = "warn"
+# Work that is thrown away.
+let_underscore_must_use = "warn"
+# Functions that grew too long or too tangled.
+too_many_lines = "warn"
+cognitive_complexity = "warn"
 
 [profile.dev]
 debug = 0

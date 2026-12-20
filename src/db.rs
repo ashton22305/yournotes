@@ -28,11 +28,7 @@ pub async fn as_lease(pool: &PgPool, lease: &str) -> Result<Tx> {
 async fn with_setting(pool: &PgPool, name: &str, value: &str) -> Result<Tx> {
     let mut tx = pool.begin().await?;
     // Transaction-local, so a pooled connection keeps nothing.
-    sqlx::query("SELECT set_config($1, $2, true)")
-        .bind(name)
-        .bind(value)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query("SELECT set_config($1, $2, true)").bind(name).bind(value).execute(&mut *tx).await?;
     Ok(tx)
 }
 

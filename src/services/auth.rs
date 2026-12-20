@@ -127,13 +127,7 @@ async fn me(State(app): State<Arc<Auth>>, Session(token): Session) -> Result<Jso
 }
 
 async fn logout(State(app): State<Arc<Auth>>, Session(token): Session) -> Result<Response> {
-    sqlx::query("DELETE FROM session WHERE token_hash = $1")
-        .bind(hash(&token))
-        .execute(&app.db)
-        .await?;
-    Ok((
-        StatusCode::NO_CONTENT,
-        AppendHeaders([(header::SET_COOKIE, set_cookie(SESSION_COOKIE, "", 0))]),
-    )
+    sqlx::query("DELETE FROM session WHERE token_hash = $1").bind(hash(&token)).execute(&app.db).await?;
+    Ok((StatusCode::NO_CONTENT, AppendHeaders([(header::SET_COOKIE, set_cookie(SESSION_COOKIE, "", 0))]))
         .into_response())
 }

@@ -9,6 +9,7 @@
   let error = $state('');
   let shared = $state<Models['shared']>(null);
   let editing = $state(false);
+  let deletionDays = $state<number | null>(null);
 
   const GB = 1024 ** 3;
   const size = (bytes: number) => (bytes >= GB ? `${(bytes / GB).toFixed(1)} GB` : `${Math.ceil(bytes / 1024 ** 2)} MB`);
@@ -35,7 +36,7 @@
     if (Number.isFinite(next) && next > 0) patch(row, { storage_limit: Math.round(next * GB) });
   }
   function remove(row: AccountRow) {
-    if (confirm(`Delete ${row.email}? Their data is removed in 30 days.`))
+    if (confirm(`Delete ${row.email}? Their data is removed in ${deletionDays} days.`))
       run(() => api('DELETE', `/api/admin/accounts/${row.id}`));
   }
   const loadShared = async () => (shared = (await api<Models>('GET', '/api/endpoints')).shared);
@@ -46,6 +47,7 @@
   }
   run(async () => {
     me = await api('GET', '/api/auth/me');
+    deletionDays = (await api<{ deletion_days: number }>('GET', '/api/settings')).deletion_days;
     await loadShared();
   });
 </script>

@@ -37,6 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         slot: tokio::sync::Semaphore::new(1),
     });
     let runtime = tokio::runtime::Runtime::new()?;
-    runtime.block_on(web::serve(&config::env_or("LISTEN", "0.0.0.0:8080"), web::service(router(state), None, max_file)))?;
+    runtime
+        .block_on(web::serve(&config::env_or("LISTEN", "0.0.0.0:8080"), web::service(router(state), None, max_file)))?;
     Ok(())
 }

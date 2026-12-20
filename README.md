@@ -56,9 +56,17 @@ Everything builds in containers.
 ```sh
 scripts/dev cargo test --all-features     # unit and database tests, with a throwaway Postgres
 scripts/dev cargo clippy --all-features --all-targets
+scripts/dev cargo fmt --check
+python3 scripts/checks/limits.py          # no limit in code; config, struct and docs agree
+python3 scripts/checks/contracts.py       # routes and error codes match docs/contracts.md
 scripts/dev npm ci && scripts/dev npm run check && scripts/dev npm run build
 tests/e2e/run.py                          # against a running test-provider stack
 tests/e2e/regressions.py                  # then this, for faults found earlier
 ```
 
 `tests/e2e/browser.py` clicks through the screens; its first lines say how to run it.
+
+CI also runs checks for unused and copied code, dependencies, Docker files and, on pull requests,
+mutation testing of the changed lines; DESIGN.md §17 lists them. If a change to who can reach what
+in the database is intended, `UPDATE_SNAPSHOT=1 scripts/dev cargo test --test database` rewrites
+`tests/access.snap`; read the diff before committing it.

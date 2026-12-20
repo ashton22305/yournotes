@@ -127,6 +127,7 @@ impl Error {
 }
 
 impl IntoResponse for Error {
+    #[expect(clippy::expect_used, reason = "every status is a fixed, valid number")]
     fn into_response(self) -> Response {
         let status = axum::http::StatusCode::from_u16(self.status()).expect("a fixed status");
         if !self.detail.is_empty() {

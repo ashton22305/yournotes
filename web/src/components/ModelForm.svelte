@@ -19,7 +19,7 @@
   let name = $state(start?.name ?? '');
   let baseUrl = $state(start?.base_url ?? '');
   let modelName = $state(start?.model ?? '');
-  let context = $state(start?.context_size ?? 8192);
+  let context = $state<number | null>(start?.context_size ?? null);
   let vision = $state(start?.capabilities?.vision ?? false);
   let reasoning = $state(start?.capabilities?.reasoning ?? false);
   let key = $state('');
@@ -39,7 +39,7 @@
         name,
         base_url: baseUrl,
         model: modelName,
-        context_size: context,
+        context_size: Number(context),
         vision,
         reasoning,
         // An empty key means none; leaving it out keeps the stored one.

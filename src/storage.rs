@@ -19,20 +19,12 @@ impl Account {
     pub fn new(name: &str, key_base64: &str) -> Result<Self> {
         Ok(Self {
             name: name.to_owned(),
-            key: BASE64
-                .decode(key_base64)
-                .map_err(|_| Error::internal("storage key is not base64"))?,
+            key: BASE64.decode(key_base64).map_err(|_| Error::internal("storage key is not base64"))?,
             http: reqwest::Client::new(),
         })
     }
 
-    async fn call(
-        &self,
-        method: Method,
-        url: Url,
-        content_type: &str,
-        body: Bytes,
-    ) -> Result<reqwest::Response> {
+    async fn call(&self, method: Method, url: Url, content_type: &str, body: Bytes) -> Result<reqwest::Response> {
         let date = time::OffsetDateTime::now_utc()
             .format(time::macros::format_description!(
                 "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
@@ -64,10 +56,7 @@ impl Account {
         if method != Method::GET && method != Method::DELETE {
             request = request.header("content-length", body.len()).body(body);
         }
-        request
-            .send()
-            .await
-            .map_err(|_| Error::unavailable(Dependency::FileStore))
+        request.send().await.map_err(|_| Error::unavailable(Dependency::FileStore))
     }
 
     fn check(response: &reqwest::Response, also: &[StatusCode]) -> Result<()> {
@@ -84,10 +73,7 @@ impl Account {
 
 fn join(base: &str, parts: &[&str], query: &[(&str, &str)]) -> Result<Url> {
     let mut url = Url::parse(base).map_err(Error::internal)?;
-    url.path_segments_mut()
-        .map_err(|()| Error::internal("bad storage URL"))?
-        .pop_if_empty()
-        .extend(parts);
+    url.path_segments_mut().map_err(|()| Error::internal("bad storage URL"))?.pop_if_empty().extend(parts);
     for (k, v) in query {
         url.query_pairs_mut().append_pair(k, v);
     }
@@ -121,9 +107,8 @@ impl Blobs {
     }
 
     pub async fn commit(&self, name: &str, blocks: u32) -> Result<()> {
-        let list: String = (0..blocks)
-            .map(|n| format!("<Latest>{}</Latest>", BASE64.encode(format!("{n:08}"))))
-            .collect();
+        let list: String =
+            (0..blocks).map(|n| format!("<Latest>{}</Latest>", BASE64.encode(format!("{n:08}")))).collect();
         let body = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>{list}</BlockList>");
         let url = join(&self.base, &[&self.container, name], &[("comp", "blocklist")])?;
         let r = self.account.call(Method::PUT, url, "application/xml", body.into()).await?;
@@ -160,9 +145,9 @@ pub struct Message {
 }
 
 fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
-    let start = xml.find(&format!("<{name}>"))? + name.len() + 2;
-    let end = start + xml[start..].find(&format!("</{name}>"))?;
-    Some(&xml[start..end])
+    let (_, rest) = xml.split_once(&format!("<{name}>"))?;
+    let (inner, _) = rest.split_once(&format!("</{name}>"))?;
+    Some(inner)
 }
 
 impl Queue {
@@ -177,10 +162,7 @@ impl Queue {
     }
 
     pub async fn send(&self, text: &str) -> Result<()> {
-        let body = format!(
-            "<QueueMessage><MessageText>{}</MessageText></QueueMessage>",
-            BASE64.encode(text)
-        );
+        let body = format!("<QueueMessage><MessageText>{}</MessageText></QueueMessage>", BASE64.encode(text));
         let url = join(&self.base, &[&self.name, "messages"], &[])?;
         let r = self.account.call(Method::POST, url, "application/xml", body.into()).await?;
         Account::check(&r, &[])
@@ -199,11 +181,7 @@ impl Queue {
     }
 
     pub async fn delete(&self, message: &Message) -> Result<()> {
-        let url = join(
-            &self.base,
-            &[&self.name, "messages", &message.id],
-            &[("popreceipt", &message.receipt)],
-        )?;
+        let url = join(&self.base, &[&self.name, "messages", &message.id], &[("popreceipt", &message.receipt)])?;
         let r = self.account.call(Method::DELETE, url, "", Bytes::new()).await?;
         Account::check(&r, &[StatusCode::NOT_FOUND])
     }

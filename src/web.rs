@@ -15,6 +15,7 @@ pub const SESSION_COOKIE: &str = "__Host-session";
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
 
 /// 256 random bits as hex.
+#[expect(clippy::expect_used, reason = "without randomness no token is safe to issue")]
 pub fn new_token() -> String {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("the OS random source works");
@@ -38,10 +39,7 @@ pub struct Session(pub String);
 impl<S: Send + Sync> FromRequestParts<S> for Session {
     type Rejection = Error;
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self> {
-        cookie(&parts.headers, SESSION_COOKIE)
-            .filter(|v| !v.is_empty())
-            .map(Session)
-            .ok_or_else(Error::unauthenticated)
+        cookie(&parts.headers, SESSION_COOKIE).filter(|v| !v.is_empty()).map(Session).ok_or_else(Error::unauthenticated)
     }
 }
 
@@ -83,34 +81,36 @@ async fn request_log(request: Request, next: Next) -> Response {
         .headers()
         .get(REQUEST_ID_HEADER)
         .and_then(|v| v.to_str().ok())
-        .filter(|v| request_id_lengths().contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        .filter(|v| {
+            request_id_lengths().contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
     let method = request.method().clone();
     // The route pattern, not the path: paths carry ids and queries carry file names.
-    let route = request
-        .extensions()
-        .get::<axum::extract::MatchedPath>()
-        .map(|p| p.as_str().to_owned())
-        .unwrap_or_default();
+    let route =
+        request.extensions().get::<axum::extract::MatchedPath>().map(|p| p.as_str().to_owned()).unwrap_or_default();
     log::REQUEST_ID
-        .scope(id, log::ACCOUNT.scope(Default::default(), async move {
-            let started = Instant::now();
-            let response = next.run(request).await;
-            if route != "/health" {
-                log::info(
-                    "request",
-                    serde_json::json!({
-                        "method": method.as_str(),
-                        "route": route,
-                        "status": response.status().as_u16(),
-                        "error_code": response.extensions().get::<Code>(),
-                        "duration_ms": started.elapsed().as_millis() as u64,
-                    }),
-                );
-            }
-            response
-        }))
+        .scope(
+            id,
+            log::ACCOUNT.scope(Default::default(), async move {
+                let started = Instant::now();
+                let response = next.run(request).await;
+                if route != "/health" {
+                    log::info(
+                        "request",
+                        serde_json::json!({
+                            "method": method.as_str(),
+                            "route": route,
+                            "status": response.status().as_u16(),
+                            "error_code": response.extensions().get::<Code>(),
+                            "duration_ms": started.elapsed().as_millis() as u64,
+                        }),
+                    );
+                }
+                response
+            }),
+        )
         .await
 }
 
@@ -135,17 +135,13 @@ pub fn service(router: Router, origin: Option<&str>, body_limit: usize) -> Route
         }
         None => router,
     };
-    router
-        .route("/health", axum::routing::get(|| async { "ok" }))
-        .layer(axum::middleware::from_fn(request_log))
+    router.route("/health", axum::routing::get(|| async { "ok" })).layer(axum::middleware::from_fn(request_log))
 }
 
 pub async fn serve(address: &str, router: Router) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(address).await?;
     log::info("listening", serde_json::json!({"address": address}));
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
+    axum::serve(listener, router).with_graceful_shutdown(shutdown_signal()).await
 }
 
 /// Whether the process has been told to stop. It listens from the moment it is made, so a signal
@@ -174,6 +170,7 @@ impl Shutdown {
     }
 }
 
+#[expect(clippy::expect_used, reason = "only fails at startup")]
 pub async fn shutdown_signal() {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate()).expect("signals can be watched");

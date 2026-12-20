@@ -1,9 +1,9 @@
 pub mod admin;
-pub mod auth;
-pub mod gateway;
 pub mod api;
+pub mod auth;
 pub mod chat;
 pub mod content;
+pub mod gateway;
 pub mod maintenance;
 pub mod parser;
 pub mod worker;

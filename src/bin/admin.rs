@@ -22,6 +22,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tenant_domain: config::env("TENANT_DOMAIN"),
         },
     });
-    web::serve(&config::env_or("LISTEN", "0.0.0.0:8080"), web::service(router(state), Some(&origin), limits.json_body_bytes())).await?;
+    web::serve(
+        &config::env_or("LISTEN", "0.0.0.0:8080"),
+        web::service(router(state), Some(&origin), limits.json_body_bytes()),
+    )
+    .await?;
     Ok(())
 }

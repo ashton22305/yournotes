@@ -20,7 +20,7 @@
   let askError = $state<ApiError | null>(null);
   let pageError = $state('');
   let uploading = $state<string[]>([]);
-  let pollSeconds = $state(3);
+  let pollSeconds = $state<number | null>(null);
 
   const states = { uploading: 'Uploading', queued: 'Waiting', processing: 'Reading', ready: 'Ready', failed: '' };
   const busy = $derived(files.some((f) => f.status === 'queued' || f.status === 'processing'));
@@ -50,7 +50,7 @@
 
   // While any file is being processed, look again every few seconds.
   $effect(() => {
-    if (!busy) return;
+    if (!busy || pollSeconds === null) return;
     const timer = setInterval(() => loadFiles().catch(() => {}), pollSeconds * 1000);
     return () => clearInterval(timer);
   });

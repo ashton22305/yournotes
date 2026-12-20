@@ -59,11 +59,12 @@ mod tests {
     #[tokio::test]
     async fn only_the_parser_saying_the_file_is_at_fault_fails_it() {
         // The parser says the file is damaged: final.
-        let damaged = parser(Router::new().route(
-            "/parse",
-            post(|| async { (StatusCode::UNPROCESSABLE_ENTITY, Json(Error::invalid("damaged"))) }),
-        ))
-        .await;
+        let damaged =
+            parser(Router::new().route(
+                "/parse",
+                post(|| async { (StatusCode::UNPROCESSABLE_ENTITY, Json(Error::invalid("damaged"))) }),
+            ))
+            .await;
         assert_eq!(asked(&damaged).await.code, Code::Invalid);
         // Slow or busy (a wait for its one slot looks like this): the job waits and retries.
         let slow = parser(Router::new().route(

@@ -22,7 +22,7 @@ pub fn account() -> Option<uuid::Uuid> {
 }
 
 pub fn init(service: &'static str) {
-    let _ = SERVICE.set(service);
+    SERVICE.set(service).ok();
 }
 
 /// The id of the request or job being handled, or empty.
@@ -30,11 +30,11 @@ pub fn request_id() -> String {
     REQUEST_ID.try_with(Clone::clone).unwrap_or_default()
 }
 
+#[expect(clippy::print_stdout, reason = "standard output is where a service writes its logs")]
 fn write(level: &str, event: &str, fields: Value) {
     let mut line = Map::new();
-    let now = time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default();
+    let now =
+        time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap_or_default();
     line.insert("time".into(), now.into());
     line.insert("level".into(), level.into());
     line.insert("service".into(), (*SERVICE.get().unwrap_or(&"yournotes")).into());

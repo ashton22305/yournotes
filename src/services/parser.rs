@@ -34,9 +34,7 @@ pub struct Parser {
 
 pub fn router(state: Arc<Parser>) -> Router {
     let limit = state.max_file_bytes;
-    Router::new()
-        .route("/parse", post(parse).layer(DefaultBodyLimit::max(limit)))
-        .with_state(state)
+    Router::new().route("/parse", post(parse).layer(DefaultBodyLimit::max(limit))).with_state(state)
 }
 
 /// The child crashed, ran out of memory or time, or said nothing on this file: the file's fault,
@@ -92,7 +90,16 @@ async fn parse(State(app): State<Arc<Parser>>, file: Bytes) -> Result<Json<Parse
 }
 
 /// Runs in the child. `Err` is a reason about the file, in a student's words.
-pub fn read_pdf(bytes: &[u8], max_pages: u32, max_text_bytes: u64, flags: Flags) -> std::result::Result<Parsed, String> {
+#[expect(
+    clippy::expect_used,
+    reason = "the child cannot work without the library; its crash is reported as a failed file"
+)]
+pub fn read_pdf(
+    bytes: &[u8],
+    max_pages: u32,
+    max_text_bytes: u64,
+    flags: Flags,
+) -> std::result::Result<Parsed, String> {
     let dir = std::env::var("PDFIUM_DIR").unwrap_or_else(|_| "/usr/local/lib".into());
     let bindings = Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path(&dir))
         .expect("the PDFium library is installed");
@@ -117,13 +124,12 @@ pub fn read_pdf(bytes: &[u8], max_pages: u32, max_text_bytes: u64, flags: Flags)
         let area = page.width().value * page.height().value;
         let large_image = page.objects().iter().any(|object| {
             object.as_image_object().is_some()
-                && object.bounds().is_ok_and(|b| b.width().value * b.height().value > area * flags.image_percent / 100.0)
+                && object
+                    .bounds()
+                    .is_ok_and(|b| b.width().value * b.height().value > area * flags.image_percent / 100.0)
         });
         let chars = text.chars().count();
-        let unreadable = text
-            .chars()
-            .filter(|&c| c == '\u{fffd}' || ('\u{e000}'..='\u{f8ff}').contains(&c))
-            .count();
+        let unreadable = text.chars().filter(|&c| c == '\u{fffd}' || ('\u{e000}'..='\u{f8ff}').contains(&c)).count();
         let flagged = chars < flags.min_chars || unreadable * 100 > chars * flags.unreadable_percent || large_image;
         pages.push(Page { text, flagged });
     }

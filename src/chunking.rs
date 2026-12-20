@@ -4,6 +4,7 @@
 use crate::llm::estimate_tokens;
 
 /// `target` and `max` are in tokens: a passage is cut near the first and never goes past the second.
+#[expect(clippy::string_slice, reason = "every cut is the end of a line or piece, so on a character boundary")]
 pub fn chunk(page: &str, target: usize, max: usize) -> Vec<&str> {
     let mut out = vec![];
     let mut start = 0;
@@ -24,6 +25,10 @@ pub fn chunk(page: &str, target: usize, max: usize) -> Vec<&str> {
 }
 
 /// A line too long for one passage is cut after sentences, else at spaces.
+#[expect(
+    clippy::string_slice,
+    reason = "every cut is counted in whole characters, or just after an ASCII space or full stop"
+)]
 fn pieces(line: &str, target: usize, max: usize) -> Vec<&str> {
     let mut out = vec![];
     let mut rest = line;
@@ -42,11 +47,7 @@ fn pieces(line: &str, target: usize, max: usize) -> Vec<&str> {
             limit += c.len_utf8();
         }
         let head = &rest[..limit];
-        let cut = head
-            .rfind(". ")
-            .map(|i| i + 2)
-            .or_else(|| head.rfind(' ').map(|i| i + 1))
-            .unwrap_or(limit);
+        let cut = head.rfind(". ").map(|i| i + 2).or_else(|| head.rfind(' ').map(|i| i + 1)).unwrap_or(limit);
         out.push(&rest[..cut]);
         rest = &rest[cut..];
     }

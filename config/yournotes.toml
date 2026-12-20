@@ -45,6 +45,8 @@ model_call_seconds = 90
 model_wait_seconds = 30
 embed_query_seconds = 15
 parse_seconds = 240
+# How much longer the worker waits for the parser than the parser lets itself run.
+parser_grace_seconds = 30
 parse_memory_mb = 1024
 job_lease_seconds = 120
 job_renew_seconds = 30

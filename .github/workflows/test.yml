@@ -5,6 +5,11 @@ on:
   push:
   pull_request:
 
+# A newer push to the same branch makes the older run pointless.
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust:
     name: unit and database tests, lints

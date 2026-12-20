@@ -1,0 +1,141 @@
+name: checks
+
+# Deterministic checks on the code, apart from the tests: the rules in the docs, dependencies, dead
+# and duplicated code, and (on pull requests) whether the tests notice a change in the changed lines.
+on:
+  push:
+  pull_request:
+
+# A newer push to the same branch makes the older run pointless.
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rules:
+    name: rules from the docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: python3 scripts/checks/limits.py
+      - run: python3 scripts/checks/contracts.py
+      - name: migrations that have shipped are unchanged
+        run: |
+          base="origin/${{ github.base_ref || 'main' }}"
+          git rev-parse --verify -q "$base" >/dev/null || base=HEAD
+          python3 scripts/checks/migrations.py "$base"
+
+  rust:
+    name: formatting, unused crates, dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-machete
+      - run: cargo fmt --check
+      - name: dependencies nothing uses
+        run: cargo machete
+      - name: advisories (RustSec), licences, banned crates, where crates come from
+        run: cargo deny check
+      - name: Cargo.lock needs no change
+        run: cargo metadata --locked --format-version 1 >/dev/null
+
+  web:
+    name: unused and duplicated code, dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+        working-directory: web
+      - name: files, exports and dependencies nothing uses
+        run: npm run unused
+        working-directory: web
+      - name: copied code, in Rust, TypeScript, Svelte, Python
+        run: web/node_modules/.bin/jscpd --config .jscpd.json
+      - name: advisories in dependencies
+        run: npm audit --audit-level=high
+        working-directory: web
+
+  hygiene:
+    name: Docker, Compose, secrets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: deploy/web.Dockerfile
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: deploy/embedder.Dockerfile
+      - name: Compose files are valid
+        run: |
+          scripts/setup --fake
+          docker compose config -q
+          COMPOSE_FILE=compose.yaml:deploy/compose.hosted-embeddings.yaml docker compose config -q
+      - uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: gitleaks
+      - name: no secrets in the history
+        run: gitleaks detect --no-banner --redact --exit-code 1
+
+  mutants:
+    name: tests notice changes to the changed lines
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+      - name: the lines this pull request changes
+        run: git diff "origin/${{ github.base_ref }}...HEAD" -- 'src/**/*.rs' > changes.diff
+      - name: change each one, run the tests, and require a failure
+        run: |
+          if [ -s changes.diff ]; then
+            cargo mutants --in-diff changes.diff --no-shuffle --output mutants.out
+          else
+            echo "no Rust lines changed"
+          fi
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants
+          path: mutants.out

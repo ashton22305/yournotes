@@ -73,11 +73,7 @@ const FROM: &str = "FROM chunk c JOIN source s ON s.id = c.source_id WHERE c.not
 
 /// Words of the question joined with OR: requiring every word loses good matches.
 fn or_query(text: &str, terms: usize) -> String {
-    let words: Vec<&str> = text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .take(terms)
-        .collect();
+    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).take(terms).collect();
     words.join(" or ")
 }
 
@@ -96,7 +92,13 @@ fn fuse(lists: [&[Found]; 2], rrf_k: f64) -> Vec<Found> {
 }
 
 /// The passages for a question, or none when nothing is relevant enough (the gate).
-pub async fn retrieve(search: &Search<'_>, session: &str, notebook: Uuid, query: &str, budget: usize) -> Result<Vec<Passage>> {
+pub async fn retrieve(
+    search: &Search<'_>,
+    session: &str,
+    notebook: Uuid,
+    query: &str,
+    budget: usize,
+) -> Result<Vec<Passage>> {
     let input = format!("{}{query}", search.query_prefix);
     let vector = search.embedder.embed(&[input], search.embed_timeout).await?.remove(0);
 

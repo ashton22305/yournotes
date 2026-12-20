@@ -20,7 +20,8 @@ case "$cmd" in
     "${docker[@]}" run -d --name "$name-db" --network "$name" --network-alias db \
       -e POSTGRES_PASSWORD=test pgvector/pgvector:pg17 -c fsync=off >/dev/null
     until "${docker[@]}" exec "$name-db" pg_isready -q -h 127.0.0.1 -U postgres; do sleep 0.5; done
-    "${docker[@]}" run --rm --network "$name" --user "$user" \
+    pass=(); [ -z "${UPDATE_SNAPSHOT:-}" ] || pass+=(-e UPDATE_SNAPSHOT=1)
+    "${docker[@]}" run --rm --network "$name" --user "$user" "${pass[@]}" \
       -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target -e CARGO_BUILD_JOBS=3 \
       -e TEST_DATABASE_URL=postgres://postgres:test@db/postgres \
       -v "$cache/cargo:/cargo" -v "$cache/target:/target" -v "$root:/w" -w /w \

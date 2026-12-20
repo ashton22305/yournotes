@@ -1,0 +1,61 @@
+# Numbers that may stay in code. Every other number that is not 0, 1 or 2 must come from
+# config/yournotes.toml. Format: file | text on the line | why it is not a limit.
+# An entry that matches nothing fails the check, so this list cannot go stale.
+
+# Unit conversions.
+src/bin/gateway.rs | * 1024 * 1024 | megabytes to bytes
+src/bin/parser.rs | * 1024 * 1024 | megabytes to bytes
+src/config.rs | * 1024 | kilobytes, megabytes and gigabytes to bytes
+src/services/parser.rs | * 1024 * 1024 | megabytes to bytes
+src/services/parser.rs | / 100.0 | percent to a fraction
+src/services/parser.rs | * 100 > chars | percent to a fraction
+src/setup.rs | * 1024 * 1024 * 1024 | gigabytes to bytes
+src/services/auth.rs | * 86_400 | days to seconds
+web/src/components/Admin.svelte | 1024 | bytes to megabytes and gigabytes
+web/src/components/Notebook.svelte | * 1000 | seconds to milliseconds
+
+# HTTP status codes: what the protocol says, not how much we allow.
+src/error.rs | => 4 | each error code's HTTP status
+src/error.rs | => 5 | each error code's HTTP status
+src/llm.rs | == 429 | HTTP "too many requests" from a model
+src/oidc.rs | == 429 | HTTP status from the identity provider
+src/oidc.rs | == 400 | HTTP status from the identity provider
+src/oidc.rs | == 404 | HTTP status from the identity provider
+src/services/gateway.rs | 200 => {} | HTTP status of a model's reply
+src/services/gateway.rs | 401 | 403 | HTTP status of a model's reply
+src/services/gateway.rs | 404 => | HTTP status of a model's reply
+src/services/gateway.rs | 429 | 500 | HTTP status of a model's reply
+src/services/gateway.rs | 400 | 422 | HTTP status of a model's reply
+src/web.rs | == 413 | HTTP "payload too large" from the body limiter
+web/src/lib/api.ts | response.status | HTTP status of our own API's reply
+
+# Network and cryptography: fixed by the standards.
+src/netguard.rs | { 32 } else { 128 } | bits in an IPv4 and an IPv6 address
+src/netguard.rs | 32 - self.bits | bits in an IPv4 address
+src/netguard.rs | 128 - self.bits | bits in an IPv6 address
+src/netguard.rs | Ipv4Addr::new( | cloud metadata addresses
+src/netguard.rs | a >= 240 | reserved IPv4 range
+src/netguard.rs | a == 100 | carrier-grade NAT range
+src/netguard.rs | a == 192 | IETF protocol range
+src/netguard.rs | a == 198 | benchmarking range
+src/netguard.rs | unwrap_or(443) | the standard https port
+src/services/gateway.rs | unwrap_or(443) | the standard https port
+src/vault.rs | [0u8; 24] | XChaCha20 nonce size
+src/vault.rs | split_at_checked(24) | XChaCha20 nonce size
+src/vault.rs | [u8; 24] | XChaCha20 nonce size
+src/web.rs | [0u8; 32] | a session token is 32 random bytes
+src/config.rs | (1..=64) | a token is 64 hex characters, which a temporary password is cut from
+
+# Text handling.
+src/chunking.rs | div_ceil(ascii, 3) | estimate: ASCII text averages about 3 characters per token
+src/llm.rs | ascii.div_ceil(3) | estimate: ASCII text averages about 3 characters per token
+src/quote.rs | text[i - 3] | looks back over a thousands separator, "1,000"
+src/quote.rs | == 3 | a group of three digits after a thousands separator
+web/src/lib/api.ts | slice(6) | length of "event:" and "data:" in a server-sent event
+web/src/lib/api.ts | slice(5) | length of "event:" and "data:" in a server-sent event
+
+web/src/components/ModelForm.svelte | 127\.0\.0\.1 | the loopback address, in a pattern
+
+# Shape, not size.
+src/setup.rs | ROLES: [&str; 5] | the length of the list of roles beside it
+web/src/components/Notebook.svelte | rows="3" | height of the question box

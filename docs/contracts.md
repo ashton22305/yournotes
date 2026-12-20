@@ -102,7 +102,7 @@ Disabling or deleting your own account is a `conflict`.
 | `POST /api/notebooks/{id}/sources?filename=` | the PDF as the raw body | 202 file |
 | `GET`, `PATCH`, `DELETE /api/sources/{id}` | title, label | file, or 204 |
 | `GET /api/sources/{id}/original` | | the PDF, shown inline |
-| `GET /api/settings` | | the few numbers the browser needs from the configuration (`file_poll_seconds`) |
+| `GET /api/settings` | | the few numbers the browser needs from the configuration (`file_poll_seconds`, `deletion_days`) |
 
 While any file is processing, the browser fetches the file list again every `file_poll_seconds`.
 
@@ -183,17 +183,17 @@ defaults; the file lists them all, with comments.
 | Uploads at once per user | 2 |
 | Jobs at once per user | 2 |
 | Question | 2,000 characters |
-| Shared model, per user, per 5 hours and per day | tokens; values not set, far above normal use |
+| Shared model, per user, per 5 hours and per day | 2,000,000 and 5,000,000 tokens, far above normal use |
 | Smallest model context | 4,096 tokens |
 | Session | 30 days |
 | Whole answer | 210 s |
 | One model call, and waiting for a free slot | 90 s and 30 s, within the answer limit |
 | Embedding a question | 15 s |
-| Parsing one file | 240 s |
+| Parsing one file | 240 s and 1,024 MB of memory; the worker waits 30 s longer than the parser |
 | Job lease | 120 s, renewed every 30 s |
 | Job failures before giving up | 5 |
 | Request bodies other than uploads | 64 KB; the gateway's internal model call 16 MB |
-| Names, titles, labels | 200, 200 and 100 characters; model names 100, model ids 200, emails 254 |
+| Names, titles, labels | 200, 200 and 100 characters; conversation titles 80; model names 100, model ids 200, emails 254 |
 | Models per person | 20 |
 | Context size a model may be given | 4,096 to 2,000,000 tokens |
 | Upload | blocks of 4 MB; dropped after 60 s with no data; swept after 3,600 s with no activity (a slow trickle counts as activity) |
@@ -207,7 +207,7 @@ defaults; the file lists them all, with comments.
 | Conversation context | 6 earlier messages, 600 characters each |
 | Quote check | under 15 characters must be a whole line with a word of 6 letters or an equation; over 8,000 characters, or under 3 letters and digits, refused |
 | Reasoning model | 8,000 extra reply tokens |
-| Database connections | auth 8, admin 4, api 16, gateway 12, worker 4, maintenance 2 |
+| Database connections | auth 8, admin 4, api 16, gateway 12, worker 4, maintenance 2; waiting for one is given up after 10 s |
 | Request id sent in | used only at 8 to 64 characters |
 | Temporary password | 24 random characters after a fixed prefix |
 | File list refresh while processing | 3 s |

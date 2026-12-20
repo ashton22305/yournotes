@@ -32,29 +32,23 @@ pub struct Worker {
 impl Worker {
     pub fn timeouts(limits: &Limits) -> (Duration, Duration) {
         (
-            Duration::from_secs(limits.parse_seconds + 30),
+            Duration::from_secs(limits.parse_seconds + limits.parser_grace_seconds),
             Duration::from_secs(limits.job_renew_seconds),
         )
     }
 
     /// Claims and runs one job. False when there is nothing to do.
     pub async fn run_one(&self, stop: &Shutdown) -> Result<bool> {
-        let claimed: Option<(String, Uuid)> = sqlx::query_as("SELECT lease, job_id FROM claim_job()")
-            .fetch_optional(&self.db)
-            .await?;
+        let claimed: Option<(String, Uuid)> =
+            sqlx::query_as("SELECT lease, job_id FROM claim_job()").fetch_optional(&self.db).await?;
         let Some((lease, job)) = claimed else {
             return Ok(false);
         };
         let mut tx = db::as_lease(&self.db, &lease).await?;
         let (source, request_id): (Uuid, String) =
-            sqlx::query_as("SELECT source_id, request_id FROM job WHERE id = $1")
-                .bind(job)
-                .fetch_one(&mut *tx)
-                .await?;
+            sqlx::query_as("SELECT source_id, request_id FROM job WHERE id = $1").bind(job).fetch_one(&mut *tx).await?;
         drop(tx);
-        crate::log::REQUEST_ID
-            .scope(request_id, self.run(&lease, job, source, stop))
-            .await;
+        crate::log::REQUEST_ID.scope(request_id, self.run(&lease, job, source, stop)).await;
         Ok(true)
     }
 
@@ -120,10 +114,8 @@ impl Worker {
     async fn ingest(&self, lease: &str, source: Uuid) -> Result<()> {
         self.call(lease, "SELECT ingest_start()").await?;
         let mut tx = db::as_lease(&self.db, lease).await?;
-        let (parsed,): (bool,) = sqlx::query_as("SELECT parsed FROM job WHERE source_id = $1")
-            .bind(source)
-            .fetch_one(&mut *tx)
-            .await?;
+        let (parsed,): (bool,) =
+            sqlx::query_as("SELECT parsed FROM job WHERE source_id = $1").bind(source).fetch_one(&mut *tx).await?;
         drop(tx);
         // Parsing is redone only if its result was not saved.
         if !parsed {
@@ -211,8 +203,7 @@ impl Worker {
             if batch.is_empty() {
                 return Ok(());
             }
-            let inputs: Vec<String> =
-                batch.iter().map(|(_, body)| format!("{}{body}", self.document_prefix)).collect();
+            let inputs: Vec<String> = batch.iter().map(|(_, body)| format!("{}{body}", self.document_prefix)).collect();
             let vectors = self.embedder.embed(&inputs, self.embed_timeout).await?;
             let mut tx = db::as_lease(&self.db, lease).await?;
             sqlx::query("SELECT hold_lease()").execute(&mut *tx).await?;
@@ -255,7 +246,10 @@ impl Worker {
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(e) => {
-                        crate::log::error("claim_failed", serde_json::json!({"error_code": e.code, "detail": e.detail}));
+                        crate::log::error(
+                            "claim_failed",
+                            serde_json::json!({"error_code": e.code, "detail": e.detail}),
+                        );
                         break;
                     }
                 }
@@ -270,5 +264,19 @@ impl Worker {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_worker_waits_for_the_parser_a_little_longer_than_the_parser_runs() {
+        let limits = Limits::defaults();
+        let (parse, renew) = Worker::timeouts(&limits);
+        assert_eq!(parse, Duration::from_secs(limits.parse_seconds + limits.parser_grace_seconds));
+        assert!(parse > Duration::from_secs(limits.parse_seconds));
+        assert_eq!(renew, Duration::from_secs(limits.job_renew_seconds));
     }
 }

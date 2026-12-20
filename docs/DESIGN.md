@@ -873,6 +873,28 @@ Grounding evaluation uses 60 questions: 35 answerable, 10 partial, 15 absent but
 
 If the retrieval target is missed, improve chunking and keyword ranking, then consider a reranker.
 
+### Checks on the code
+
+Much of this code is written by a model, which writes code that compiles and tests that pass. So
+CI also runs checks that need no judgement, and each fails the build (`.github/workflows/checks.yml`):
+
+| Check | What it keeps true |
+|---|---|
+| `scripts/checks/limits.py` | No limit is in code: any number besides 0, 1 and 2 in the services or the web pages must come from `config/yournotes.toml` or be listed, with its reason, in `scripts/checks/allowed-numbers.txt`. The configuration, the `Limits` struct and the limits table in `contracts.md` agree |
+| `scripts/checks/contracts.py` | Every browser-facing route, and every error code with its status and retry flag, is the same in the code and in `contracts.md` |
+| `scripts/checks/migrations.py` | A migration that has shipped (`migrations/FROZEN`) is never edited |
+| `tests/access.snap` | Each role's column grants, policies, function rights and row security, as text. A change to who can reach what shows in the diff and fails until the snapshot is updated on purpose |
+| `cargo fmt`, `cargo clippy -D warnings` (in the test workflow) | Formatting. The lints in `Cargo.toml`: no `unwrap`, `expect`, `panic`, string slicing or printing in service code without a stated reason, and a limit on function length and complexity (`clippy.toml`) |
+| `cargo machete`, `knip` | Dependencies, files and exports that nothing uses |
+| `jscpd` | Copied code, in Rust, TypeScript, Svelte and Python |
+| `cargo deny`, `npm audit` | Advisories, licences, banned crates (a second TLS stack), where crates come from |
+| `hadolint`, `trivy config`, `docker compose config`, `gitleaks` | Dockerfiles, container settings, Compose files, secrets in the history |
+| `cargo mutants --in-diff` (pull requests) | Each changed line of Rust is altered a little, and the tests must fail. A test that passes either way proves nothing |
+
+Mutation testing covers only the lines a pull request changes, so its cost follows the size of the
+change. It runs the unit and database tests; handlers and glue that only the end-to-end tests reach
+are left out of it (`.cargo/mutants.toml`).
+
 ## 18. Build order
 
 | Step | Deliverable | Done when |

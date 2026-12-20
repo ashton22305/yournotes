@@ -31,6 +31,7 @@ pub struct Gateway {
 }
 
 impl Gateway {
+    #[expect(clippy::panic, reason = "an unreadable blocked range would leave the address guard open; stop at startup")]
     pub fn new(db: PgPool, vault: Vault, limits: &crate::config::Limits) -> Self {
         Self {
             db,
@@ -60,10 +61,7 @@ pub fn management(state: Arc<Gateway>) -> Router {
 }
 
 pub fn internal(state: Arc<Gateway>) -> Router {
-    Router::new()
-        .route("/internal/model", get(model_info))
-        .route("/internal/chat", post(chat))
-        .with_state(state)
+    Router::new().route("/internal/model", get(model_info)).route("/internal/chat", post(chat)).with_state(state)
 }
 
 #[derive(sqlx::FromRow, Clone)]
@@ -81,7 +79,8 @@ struct Endpoint {
     revision: i32,
 }
 
-const COLUMNS: &str = "id, account_id, name, base_url, model, context_tokens, vision, reasoning, key_cipher, key_version, revision";
+const COLUMNS: &str =
+    "id, account_id, name, base_url, model, context_tokens, vision, reasoning, key_cipher, key_version, revision";
 
 #[derive(Serialize)]
 struct View {
@@ -138,9 +137,10 @@ async fn account(tx: &mut Tx) -> Result<Uuid> {
 async fn list(State(app): State<Arc<Gateway>>, Session(token): Session) -> Result<Json<serde_json::Value>> {
     let mut tx = db::as_session(&app.db, &token).await?;
     let me = account(&mut tx).await?;
-    let all: Vec<Endpoint> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM endpoint ORDER BY created_at")))
-        .fetch_all(&mut *tx)
-        .await?;
+    let all: Vec<Endpoint> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM endpoint ORDER BY created_at")))
+            .fetch_all(&mut *tx)
+            .await?;
     let (choice, chosen): (String, Option<Uuid>) =
         sqlx::query_as("SELECT model_choice, chosen_endpoint FROM account WHERE id = $1")
             .bind(me)
@@ -198,10 +198,8 @@ async fn post_model(
     if let Some(key) = key {
         request = request.bearer_auth(key);
     }
-    let mut response = request
-        .send()
-        .await
-        .map_err(|e| Failed { billed: e.is_timeout() && !e.is_connect(), error: down() })?;
+    let mut response =
+        request.send().await.map_err(|e| Failed { billed: e.is_timeout() && !e.is_connect(), error: down() })?;
     let status = response.status().as_u16();
     match status {
         200 => {}
@@ -254,8 +252,7 @@ fn request_body(model: &str, request: &ChatRequest, reasoning: bool, cap: u32) -
         body["temperature"] = serde_json::json!(request.temperature);
     }
     if let Some(schema) = &request.schema {
-        body["response_format"] =
-            serde_json::json!({"type": "json_schema", "json_schema": {"name": "reply", "strict": true, "schema": schema}});
+        body["response_format"] = serde_json::json!({"type": "json_schema", "json_schema": {"name": "reply", "strict": true, "schema": schema}});
     }
     body
 }
@@ -312,7 +309,9 @@ async fn probe(to: &Target<'_>, limits: &crate::config::Limits) -> Result<()> {
     )
     .await
     .0?;
-    content(&reply).map(|_| ()).ok_or_else(|| Error::upstream(Dependency::ChatModel, "That isn't an OpenAI-compatible chat model."))
+    content(&reply)
+        .map(|_| ())
+        .ok_or_else(|| Error::upstream(Dependency::ChatModel, "That isn't an OpenAI-compatible chat model."))
 }
 
 fn binding(owner: Option<Uuid>, id: Uuid, base_url: &str) -> String {
@@ -353,8 +352,14 @@ async fn save(app: &Gateway, token: &str, owner: Option<Uuid>, old: Option<Endpo
     drop(tx); // No transaction is held open while calling out.
     let client = netguard::client(&url, allowed, &app.blocked).await?;
     let context = usize::try_from(new.context_size).unwrap_or_default();
-    let target =
-        Target { client: &client, base_url: &base_url, key: key.as_deref(), model: &model, context, reasoning: new.reasoning };
+    let target = Target {
+        client: &client,
+        base_url: &base_url,
+        key: key.as_deref(),
+        model: &model,
+        context,
+        reasoning: new.reasoning,
+    };
     probe(&target, limits).await?;
 
     let sealed = key.map(|k| app.vault.encrypt(&k, &binding(owner, id, &base_url))).transpose()?;
@@ -393,13 +398,15 @@ async fn save(app: &Gateway, token: &str, owner: Option<Uuid>, old: Option<Endpo
     Ok(saved.into())
 }
 
-async fn add(State(app): State<Arc<Gateway>>, Session(token): Session, Body(new): Body<Settings>) -> Result<(StatusCode, Json<View>)> {
+async fn add(
+    State(app): State<Arc<Gateway>>,
+    Session(token): Session,
+    Body(new): Body<Settings>,
+) -> Result<(StatusCode, Json<View>)> {
     let mut tx = db::as_session(&app.db, &token).await?;
     let me = account(&mut tx).await?;
-    let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM endpoint WHERE account_id = $1")
-        .bind(me)
-        .fetch_one(&mut *tx)
-        .await?;
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM endpoint WHERE account_id = $1").bind(me).fetch_one(&mut *tx).await?;
     drop(tx);
     if count >= app.limits.models_per_user {
         return Err(Error::conflict("Delete a model before adding another."));
@@ -430,7 +437,11 @@ async fn change(
     Ok(Json(save(&app, &token, Some(me), Some(old), new).await?))
 }
 
-async fn set_shared(State(app): State<Arc<Gateway>>, Session(token): Session, Body(new): Body<Settings>) -> Result<Json<View>> {
+async fn set_shared(
+    State(app): State<Arc<Gateway>>,
+    Session(token): Session,
+    Body(new): Body<Settings>,
+) -> Result<Json<View>> {
     let mut tx = db::as_session(&app.db, &token).await?;
     let (admin,): (bool,) = sqlx::query_as("SELECT is_recent_admin()").fetch_one(&mut *tx).await?;
     if !admin {
@@ -567,6 +578,7 @@ async fn chat(
     let allowed = granted(&mut tx, endpoint.account_id, &url).await?;
     drop(tx);
 
+    #[expect(clippy::expect_used, reason = "the lock is held only to look up or add a map entry, which cannot panic")]
     let queue = app
         .queues
         .lock()
@@ -689,9 +701,15 @@ mod tests {
         let url = netguard::normalize(&format!("http://{bounce}/v1")).unwrap().1;
         // The address is private, so the test holds a grant for it.
         let client = netguard::client(&url, true, &[]).await.unwrap();
-        let reply =
-            post_model(&client, &format!("http://{bounce}/v1"), None, &serde_json::json!({}), Duration::from_secs(5), 1 << 20)
-                .await;
+        let reply = post_model(
+            &client,
+            &format!("http://{bounce}/v1"),
+            None,
+            &serde_json::json!({}),
+            Duration::from_secs(5),
+            1 << 20,
+        )
+        .await;
         let Err(failed) = reply else { panic!("a redirect is not a reply") };
         assert_eq!(failed.error.code, Code::Upstream);
         assert_eq!(HITS.load(Ordering::SeqCst), 0, "the redirect target was called");

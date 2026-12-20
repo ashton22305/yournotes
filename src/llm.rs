@@ -104,14 +104,10 @@ impl Embedder {
             data: Vec<Item>,
         }
         let down = || Error::unavailable(Dependency::Embedder);
-        let unusable =
-            || Error::upstream(Dependency::Embedder, "Search isn't set up correctly on this site.");
+        let unusable = || Error::upstream(Dependency::Embedder, "Search isn't set up correctly on this site.");
         let started = std::time::Instant::now();
-        let mut request = self
-            .http
-            .post(&self.url)
-            .timeout(timeout)
-            .json(&serde_json::json!({"model": self.model, "input": inputs}));
+        let mut request =
+            self.http.post(&self.url).timeout(timeout).json(&serde_json::json!({"model": self.model, "input": inputs}));
         if let Some(key) = &self.key {
             request = request.bearer_auth(key);
         }
@@ -131,11 +127,12 @@ impl Embedder {
         let mut reply: Reply = response.json().await.map_err(|_| unusable())?;
         reply.data.sort_by_key(|item| item.index);
         let size = reply.data.first().map_or(0, |i| i.embedding.len());
-        let ok = reply.data.len() == inputs.len()
-            && size > 0
-            && reply.data.iter().enumerate().all(|(n, i)| {
-                i.index == n && i.embedding.len() == size && i.embedding.iter().all(|x| x.is_finite())
-            });
+        let ok =
+            reply.data.len() == inputs.len()
+                && size > 0
+                && reply.data.iter().enumerate().all(|(n, i)| {
+                    i.index == n && i.embedding.len() == size && i.embedding.iter().all(|x| x.is_finite())
+                });
         if !ok {
             return Err(unusable());
         }

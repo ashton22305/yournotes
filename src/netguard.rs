@@ -127,7 +127,8 @@ pub async fn client(url: &Url, granted: bool, blocked: &[Range]) -> Result<reqwe
     if addresses.is_empty() {
         return Err(Error::unavailable(Dependency::ChatModel));
     }
-    let not_allowed = || Error::forbidden("That address isn't allowed. A private address needs your admin's permission.");
+    let not_allowed =
+        || Error::forbidden("That address isn't allowed. A private address needs your admin's permission.");
     for address in &addresses {
         match classify(address.ip(), blocked) {
             Class::Never => return Err(not_allowed()),
@@ -157,11 +158,23 @@ mod tests {
         for ip in ["8.8.8.8", "2606:4700::1111"] {
             assert_eq!(class(ip), Class::Public, "{ip}");
         }
-        for ip in ["127.0.0.1", "10.1.2.3", "172.17.0.1", "192.168.1.1", "100.64.0.1", "::1", "fd12::1", "::ffff:10.0.0.1"] {
+        for ip in
+            ["127.0.0.1", "10.1.2.3", "172.17.0.1", "192.168.1.1", "100.64.0.1", "::1", "fd12::1", "::ffff:10.0.0.1"]
+        {
             assert_eq!(class(ip), Class::Private, "{ip}");
         }
-        for ip in ["169.254.169.254", "::ffff:169.254.169.254", "168.63.129.16", "172.30.0.5", "0.0.0.0",
-            "fe80::1", "64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1", "fd00:ec2::254", "224.0.0.1"] {
+        for ip in [
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "168.63.129.16",
+            "172.30.0.5",
+            "0.0.0.0",
+            "fe80::1",
+            "64:ff9b::a9fe:a9fe",
+            "2002:a9fe:a9fe::1",
+            "fd00:ec2::254",
+            "224.0.0.1",
+        ] {
             assert_eq!(class(ip), Class::Never, "{ip}");
         }
     }

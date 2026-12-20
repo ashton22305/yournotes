@@ -71,6 +71,7 @@ pub fn check_id_token(token: &str, keys: &JwkSet, issuer: &str, client_id: &str,
 
 impl Provider {
     /// `authority` is the issuer base, such as `https://<tenant>.ciamlogin.com/<tenant-id>/v2.0`.
+    #[expect(clippy::expect_used, reason = "building a client with a timeout only fails at startup")]
     pub fn new(authority: &str, client_id: &str, client_secret: &str) -> Self {
         Self {
             http: reqwest::Client::builder()
@@ -133,15 +134,8 @@ impl Provider {
             return Err(refused());
         }
         let tokens: Tokens = response.json().await.map_err(|_| refused())?;
-        let keys: JwkSet = self
-            .http
-            .get(&discovery.jwks_uri)
-            .send()
-            .await
-            .map_err(|_| down())?
-            .json()
-            .await
-            .map_err(|_| down())?;
+        let keys: JwkSet =
+            self.http.get(&discovery.jwks_uri).send().await.map_err(|_| down())?.json().await.map_err(|_| down())?;
         check_id_token(&tokens.id_token, &keys, &discovery.issuer, &self.client_id, nonce)
     }
 
@@ -179,7 +173,12 @@ pub struct Directory {
 }
 
 impl Directory {
-    async fn call(&self, method: reqwest::Method, path: &str, body: Option<serde_json::Value>) -> Result<reqwest::Response> {
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<reqwest::Response> {
         let token = self.provider.app_token("https://graph.microsoft.com/.default").await?;
         let mut request = self
             .provider
@@ -212,7 +211,9 @@ impl Directory {
         });
         let response = self.call(reqwest::Method::POST, "/users", Some(body)).await?;
         if response.status().as_u16() == 400 || response.status().as_u16() == 409 {
-            return Err(Error::conflict("The sign-in provider wouldn't create that account. Check the address isn't already in use."));
+            return Err(Error::conflict(
+                "The sign-in provider wouldn't create that account. Check the address isn't already in use.",
+            ));
         }
         if !response.status().is_success() {
             return Err(down());
@@ -229,9 +230,7 @@ impl Directory {
     /// Already gone counts as done.
     pub async fn delete(&self, oid: &str) -> Result<()> {
         let response = self.call(reqwest::Method::DELETE, &format!("/users/{}", segment(oid)?), None).await?;
-        (response.status().is_success() || response.status().as_u16() == 404)
-            .then_some(())
-            .ok_or_else(down)
+        (response.status().is_success() || response.status().as_u16() == 404).then_some(()).ok_or_else(down)
     }
 }
 
@@ -242,6 +241,7 @@ fn segment(oid: &str) -> Result<&str> {
 }
 
 #[cfg(all(test, feature = "testkit"))]
+#[allow(clippy::unwrap_used, reason = "tests")]
 mod tests {
     use super::*;
     use jsonwebtoken::{EncodingKey, Header};

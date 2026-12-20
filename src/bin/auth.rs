@@ -18,6 +18,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         session_days: limits.session_days,
         signin_seconds: limits.signin_seconds,
     });
-    web::serve(&config::env_or("LISTEN", "0.0.0.0:8080"), web::service(router(state), Some(&origin), limits.json_body_bytes())).await?;
+    web::serve(
+        &config::env_or("LISTEN", "0.0.0.0:8080"),
+        web::service(router(state), Some(&origin), limits.json_body_bytes()),
+    )
+    .await?;
     Ok(())
 }

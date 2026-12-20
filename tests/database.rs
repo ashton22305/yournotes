@@ -120,13 +120,15 @@ async fn claim(w: &World) -> Option<(String, Uuid)> {
 async fn make_ready(w: &World, u: &User, source: Uuid, lease: &str) {
     let mut tx = db::as_lease(&w.worker, lease).await.unwrap();
     exec_tx(&mut tx, "SELECT ingest_start()").await;
-    sqlx::query("INSERT INTO chunk (account_id, notebook_id, source_id, seq, page, body) VALUES ($1, $2, $3, 0, 1, 'text')")
-        .bind(u.id)
-        .bind(u.notebook)
-        .bind(source)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO chunk (account_id, notebook_id, source_id, seq, page, body) VALUES ($1, $2, $3, 0, 1, 'text')",
+    )
+    .bind(u.id)
+    .bind(u.notebook)
+    .bind(source)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
     exec_tx(&mut tx, "UPDATE chunk SET embedding = '[1,0]', embedding_model = 'm'").await;
     exec_tx(&mut tx, "UPDATE source SET pages = 1").await;
     exec_tx(&mut tx, "SELECT ingest_publish()").await;
@@ -290,12 +292,14 @@ async fn a_lease_reaches_one_file_and_a_lost_lease_writes_nothing() {
     let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
     let ids: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM source").fetch_all(&mut *tx).await.unwrap();
     assert_eq!(ids, [(first,)]);
-    let r = sqlx::query("INSERT INTO chunk (account_id, notebook_id, source_id, seq, page, body) VALUES ($1, $2, $3, 0, 1, 'x')")
-        .bind(b.id)
-        .bind(b.notebook)
-        .bind(other)
-        .execute(&mut *tx)
-        .await;
+    let r = sqlx::query(
+        "INSERT INTO chunk (account_id, notebook_id, source_id, seq, page, body) VALUES ($1, $2, $3, 0, 1, 'x')",
+    )
+    .bind(b.id)
+    .bind(b.notebook)
+    .bind(other)
+    .execute(&mut *tx)
+    .await;
     assert!(r.is_err(), "another file");
     drop(tx);
     // Disabling the account takes the lease away.
@@ -338,12 +342,13 @@ async fn citations_must_point_at_a_ready_file_of_the_notebook() {
     let a = user(&w, "a").await;
     let (source, _) = upload(&w, &a, 1).await.unwrap();
     let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
-    let (conversation,): (Uuid,) = sqlx::query_as("INSERT INTO conversation (account_id, notebook_id) VALUES ($1, $2) RETURNING id")
-        .bind(a.id)
-        .bind(a.notebook)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
+    let (conversation,): (Uuid,) =
+        sqlx::query_as("INSERT INTO conversation (account_id, notebook_id) VALUES ($1, $2) RETURNING id")
+            .bind(a.id)
+            .bind(a.notebook)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     let (message,): (Uuid,) = sqlx::query_as(
         "INSERT INTO message (account_id, notebook_id, conversation_id, seq, role, outcome, body)
          VALUES ($1, $2, $3, 1, 'assistant', 'answered', '{}') RETURNING id",
@@ -430,7 +435,11 @@ async fn an_upload_is_swept_when_idle_not_when_merely_old() {
         .unwrap();
     tx.commit().await.unwrap();
     // Both began long ago; only one is still sending.
-    exec(&w.owner, "UPDATE source SET created_at = now() - interval '5 hours', touched_at = now() - interval '5 hours'").await;
+    exec(
+        &w.owner,
+        "UPDATE source SET created_at = now() - interval '5 hours', touched_at = now() - interval '5 hours'",
+    )
+    .await;
     let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
     sqlx::query("UPDATE source SET touched_at = now() WHERE id = $1").bind(slow).execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
@@ -509,11 +518,26 @@ async fn no_table_shows_one_user_another_users_rows() {
     let mut tx = w.owner.begin().await.unwrap();
     exec_tx(&mut tx, "SET LOCAL session_replication_role = replica").await;
     for sql in [
-        format!("INSERT INTO segment (account_id, notebook_id, source_id, page, method, producer, body) VALUES ('{0}', '{1}', '{2}', 1, 'text', 'p', 'b')", b.id, b.notebook, source),
-        format!("INSERT INTO conversation (id, account_id, notebook_id) VALUES ('{2}', '{0}', '{1}')", b.id, b.notebook, source),
-        format!("INSERT INTO message (id, account_id, notebook_id, conversation_id, seq, role, body) VALUES ('{2}', '{0}', '{1}', '{2}', 0, 'user', '{{}}')", b.id, b.notebook, source),
-        format!("INSERT INTO citation (account_id, notebook_id, message_id, number, source_id, source_title, page) VALUES ('{0}', '{1}', '{2}', 1, '{2}', 't', 1)", b.id, b.notebook, source),
-        format!("INSERT INTO endpoint (id, account_id, name, base_url, model, context_tokens, vision, reasoning) VALUES (gen_random_uuid(), '{0}', 'n', 'https://x', 'm', 8000, false, false)", b.id),
+        format!(
+            "INSERT INTO segment (account_id, notebook_id, source_id, page, method, producer, body) VALUES ('{0}', '{1}', '{2}', 1, 'text', 'p', 'b')",
+            b.id, b.notebook, source
+        ),
+        format!(
+            "INSERT INTO conversation (id, account_id, notebook_id) VALUES ('{2}', '{0}', '{1}')",
+            b.id, b.notebook, source
+        ),
+        format!(
+            "INSERT INTO message (id, account_id, notebook_id, conversation_id, seq, role, body) VALUES ('{2}', '{0}', '{1}', '{2}', 0, 'user', '{{}}')",
+            b.id, b.notebook, source
+        ),
+        format!(
+            "INSERT INTO citation (account_id, notebook_id, message_id, number, source_id, source_title, page) VALUES ('{0}', '{1}', '{2}', 1, '{2}', 't', 1)",
+            b.id, b.notebook, source
+        ),
+        format!(
+            "INSERT INTO endpoint (id, account_id, name, base_url, model, context_tokens, vision, reasoning) VALUES (gen_random_uuid(), '{0}', 'n', 'https://x', 'm', 8000, false, false)",
+            b.id
+        ),
         format!("INSERT INTO private_grant (account_id, host, port) VALUES ('{0}', 'h', 1)", b.id),
         format!("INSERT INTO shared_usage (account_id, tokens) VALUES ('{0}', 1)", b.id),
     ] {
@@ -536,14 +560,17 @@ async fn no_table_shows_one_user_another_users_rows() {
         if matches!(table.as_str(), "session" | "user_lock") {
             continue;
         }
-        let (secured,): (bool,) = sqlx::query_as("SELECT relrowsecurity FROM pg_class WHERE relname = $1 AND relkind = 'r'")
-            .bind(table)
-            .fetch_one(&w.owner)
-            .await
-            .unwrap();
+        let (secured,): (bool,) =
+            sqlx::query_as("SELECT relrowsecurity FROM pg_class WHERE relname = $1 AND relkind = 'r'")
+                .bind(table)
+                .fetch_one(&w.owner)
+                .await
+                .unwrap();
         assert!(secured, "{table} has no row-level security");
     }
-    for (role, pool) in [("api", &w.api), ("gateway", &w.gateway), ("worker", &w.worker), ("auth", &w.auth), ("admin", &w.admin)] {
+    for (role, pool) in
+        [("api", &w.api), ("gateway", &w.gateway), ("worker", &w.worker), ("auth", &w.auth), ("admin", &w.admin)]
+    {
         for (table, _) in tables.iter().map(|(t,)| (t, ())) {
             if role == "auth" && table == "session" {
                 continue;
@@ -570,4 +597,96 @@ async fn a_lease_writes_progress_on_its_own_job_only() {
     assert_eq!(done.rows_affected(), 1, "only the leased job, not the account's other one");
     let (id,): (Uuid,) = sqlx::query_as("SELECT id FROM job WHERE parsed").fetch_one(&mut *tx).await.unwrap();
     assert_eq!(id, mine);
+}
+
+/// Everything each role may touch, as text, so any change to access shows up in a diff.
+async fn access_report(w: &World) -> String {
+    let roles: Vec<String> = setup::ROLES.iter().map(|r| (*r).to_owned()).collect();
+    let mut out = String::new();
+    let rows: Vec<(String, bool, bool)> = sqlx::query_as(
+        "SELECT c.relname::text, c.relrowsecurity, c.relforcerowsecurity FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') ORDER BY 1",
+    )
+    .fetch_all(&w.owner)
+    .await
+    .unwrap();
+    out.push_str("# tables: row security on, forced for the owner\n");
+    for (table, on, forced) in rows {
+        out.push_str(&format!("{table} rls={on} forced={forced}\n"));
+    }
+    let rows: Vec<(String, String, String, Vec<String>)> = sqlx::query_as(
+        "SELECT grantee::text, table_name::text, privilege_type::text, array_agg(column_name::text ORDER BY column_name)
+         FROM information_schema.column_privileges
+         WHERE table_schema = 'public' AND grantee = ANY($1)
+         GROUP BY 1, 2, 3 ORDER BY 1, 2, 3",
+    )
+    .bind(&roles)
+    .fetch_all(&w.owner)
+    .await
+    .unwrap();
+    out.push_str("\n# column grants: role, table, privilege, columns\n");
+    for (role, table, privilege, columns) in rows {
+        out.push_str(&format!("{role} {table} {privilege} ({})\n", columns.join(", ")));
+    }
+    type Policy = (String, String, String, Vec<String>, String, Option<String>, Option<String>);
+    let rows: Vec<Policy> = sqlx::query_as(
+        "SELECT tablename::text, policyname::text, permissive::text, roles::text[], cmd::text, qual, with_check
+         FROM pg_policies WHERE schemaname = 'public' ORDER BY 1, 2",
+    )
+    .fetch_all(&w.owner)
+    .await
+    .unwrap();
+    out.push_str("\n# policies: table, name, kind, roles, command, using, with check\n");
+    for (table, name, kind, roles, command, using, check) in rows {
+        out.push_str(&format!(
+            "{table} {name} {kind} [{}] {command} using({}) check({})\n",
+            roles.join(", "),
+            using.unwrap_or_default(),
+            check.unwrap_or_default()
+        ));
+    }
+    let rows: Vec<(String, bool, Vec<String>)> = sqlx::query_as(
+        "SELECT p.oid::regprocedure::text, p.prosecdef,
+                COALESCE((SELECT array_agg(r ORDER BY r) FROM unnest($1::text[]) r
+                          WHERE has_function_privilege(r, p.oid, 'EXECUTE')), '{}')
+         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'public' ORDER BY 1",
+    )
+    .bind(&roles)
+    .fetch_all(&w.owner)
+    .await
+    .unwrap();
+    out.push_str("\n# functions: signature, runs as its owner, roles that may call it\n");
+    for (function, definer, callers) in rows {
+        out.push_str(&format!("{function} definer={definer} [{}]\n", callers.join(", ")));
+    }
+    out
+}
+
+/// The access report is checked in. A change to it is a change to who can read what, so it must show
+/// in the diff of the pull request. Regenerate with `UPDATE_SNAPSHOT=1 cargo test --test database`.
+#[tokio::test]
+async fn access_matches_the_checked_in_report() {
+    let w = world().await;
+    let report = access_report(&w).await;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/access.snap");
+    if std::env::var_os("UPDATE_SNAPSHOT").is_some() {
+        std::fs::write(path, &report).unwrap();
+    }
+    let saved = std::fs::read_to_string(path).unwrap_or_default();
+    assert!(
+        report == saved,
+        "who can access what has changed; review the difference, then run with UPDATE_SNAPSHOT=1\n--- now ---\n{report}"
+    );
+}
+
+/// Running `migrate` again on a finished database changes nothing.
+#[tokio::test]
+async fn migrate_can_run_twice() {
+    let w = world().await;
+    let before = access_report(&w).await;
+    let passwords: Vec<_> = setup::ROLES.iter().map(|r| (*r, "pw".to_owned())).collect();
+    setup::migrate(&w.owner, &Limits::defaults(), &passwords).await.unwrap();
+    assert!(before == access_report(&w).await, "a second migrate changed access");
 }

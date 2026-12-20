@@ -148,7 +148,13 @@ pub struct VerifiedAnswer {
 impl VerifiedAnswer {
     /// Nothing relevant was found, or the model said the passages do not answer it.
     pub fn not_in_material(why: Refusal) -> Self {
-        Self { outcome: Outcome::NotInMaterial, refusal: Some(why), incomplete: false, claims: vec![], citations: vec![] }
+        Self {
+            outcome: Outcome::NotInMaterial,
+            refusal: Some(why),
+            incomplete: false,
+            claims: vec![],
+            citations: vec![],
+        }
     }
     pub fn refusal(&self) -> Option<Refusal> {
         self.refusal
@@ -179,8 +185,7 @@ fn visible(text: &str, max: usize) -> bool {
     text.chars().count() <= max
         && text.chars().any(char::is_alphanumeric)
         && !text.chars().any(|c| {
-            (c.is_control() && c != '\n' && c != '\t')
-                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            (c.is_control() && c != '\n' && c != '\t') || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
 }
 
@@ -228,8 +233,7 @@ async fn verify<C: Chat>(
     if claims.is_empty() {
         return Ok(HashSet::new());
     }
-    let mut cited: Vec<&str> =
-        claims.iter().flat_map(|c| c.citations.iter().map(|x| x.evidence.as_str())).collect();
+    let mut cited: Vec<&str> = claims.iter().flat_map(|c| c.citations.iter().map(|x| x.evidence.as_str())).collect();
     cited.sort_unstable();
     cited.dedup();
     let shown: Vec<_> = cited
@@ -261,9 +265,7 @@ async fn verify<C: Chat>(
             // Only for claims it was shown: a verdict cannot approve one that failed the code checks.
             return Ok(claims
                 .iter()
-                .filter(|c| {
-                    reply.verdicts.iter().any(|v| v.id == c.id) && !refused.contains(c.id.as_str())
-                })
+                .filter(|c| reply.verdicts.iter().any(|v| v.id == c.id) && !refused.contains(c.id.as_str()))
                 .map(|c| c.id.clone())
                 .collect());
         }
@@ -304,14 +306,11 @@ pub async fn ground<C: Chat>(
     separate_ids(&mut draft.claims);
     let total = draft.claims.len();
 
-    let checked: Vec<&DraftClaim> =
-        draft.claims.iter().filter(|c| passes_checks(passages, c, rules)).collect();
+    let checked: Vec<&DraftClaim> = draft.claims.iter().filter(|c| passes_checks(passages, c, rules)).collect();
     let approved = verify(model, rules, question, passages, &checked).await?;
-    let mut passed: Vec<DraftClaim> =
-        draft.claims.iter().filter(|c| approved.contains(&c.id)).cloned().collect();
+    let mut passed: Vec<DraftClaim> = draft.claims.iter().filter(|c| approved.contains(&c.id)).cloned().collect();
 
-    let failed: Vec<&DraftClaim> =
-        draft.claims.iter().filter(|c| !approved.contains(&c.id)).collect();
+    let failed: Vec<&DraftClaim> = draft.claims.iter().filter(|c| !approved.contains(&c.id)).collect();
     if !failed.is_empty() {
         repairing(failed.len());
         let shown: Vec<_> = passages
@@ -345,7 +344,7 @@ pub async fn ground<C: Chat>(
         return Err(e);
     }
     // Back into the draft's order.
-    passed.sort_by_key(|c| c.id[1..].parse::<usize>().unwrap_or(0));
+    passed.sort_by_key(|c| c.id.strip_prefix('c').and_then(|n| n.parse::<usize>().ok()).unwrap_or(0));
     let incomplete = passed.len() < total;
 
     let mut citations: Vec<Place> = vec![];
@@ -402,12 +401,8 @@ mod tests {
     }
 
     fn passages() -> Vec<Passage> {
-        let p = |page, text: &str| Passage {
-            source_id: Uuid::nil(),
-            title: "Lecture 4".into(),
-            page,
-            text: text.into(),
-        };
+        let p =
+            |page, text: &str| Passage { source_id: Uuid::nil(), title: "Lecture 4".into(), page, text: text.into() };
         vec![p(1, "Cells divide in four phases."), p(2, "The mitochondrion releases energy.")]
     }
 

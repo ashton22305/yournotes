@@ -48,14 +48,19 @@ async fn read(tx: &mut Tx, id: Uuid) -> Result<Conversation> {
         .ok_or_else(Error::not_found)
 }
 
-async fn list(State(app): State<Arc<Api>>, Session(token): Session, Path(notebook): Path<Uuid>) -> Result<Json<Vec<Conversation>>> {
+async fn list(
+    State(app): State<Arc<Api>>,
+    Session(token): Session,
+    Path(notebook): Path<Uuid>,
+) -> Result<Json<Vec<Conversation>>> {
     let mut tx = db::as_session(&app.db, &token).await?;
     app.signed_in(&mut tx).await?;
     find_notebook(&mut tx, notebook).await?;
-    let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!("{CONVERSATION} WHERE notebook_id = $1 ORDER BY created_at DESC")))
-        .bind(notebook)
-        .fetch_all(&mut *tx)
-        .await?;
+    let rows =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("{CONVERSATION} WHERE notebook_id = $1 ORDER BY created_at DESC")))
+            .bind(notebook)
+            .fetch_all(&mut *tx)
+            .await?;
     Ok(Json(rows))
 }
 
@@ -67,11 +72,12 @@ async fn add(
     let mut tx = db::as_session(&app.db, &token).await?;
     let me = app.signed_in(&mut tx).await?;
     find_notebook(&mut tx, notebook).await?;
-    let (id,): (Uuid,) = sqlx::query_as("INSERT INTO conversation (account_id, notebook_id) VALUES ($1, $2) RETURNING id")
-        .bind(me)
-        .bind(notebook)
-        .fetch_one(&mut *tx)
-        .await?;
+    let (id,): (Uuid,) =
+        sqlx::query_as("INSERT INTO conversation (account_id, notebook_id) VALUES ($1, $2) RETURNING id")
+            .bind(me)
+            .bind(notebook)
+            .fetch_one(&mut *tx)
+            .await?;
     let made = read(&mut tx, id).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(made)))
@@ -200,7 +206,11 @@ async fn read_messages(tx: &mut Tx, conversation: Uuid, from_seq: i32) -> Result
         .collect())
 }
 
-async fn messages(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<Json<Vec<Message>>> {
+async fn messages(
+    State(app): State<Arc<Api>>,
+    Session(token): Session,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<Message>>> {
     let mut tx = db::as_session(&app.db, &token).await?;
     app.signed_in(&mut tx).await?;
     read(&mut tx, id).await?;
@@ -279,12 +289,9 @@ async fn prepare(app: &Api, token: &str, conversation: Uuid) -> Result<Ready> {
     let history = recent
         .into_iter()
         .filter_map(|m| {
-            let text = m.text.unwrap_or_else(|| {
-                m.claims.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" ")
-            });
-            (!text.is_empty()).then(|| {
-                format!("{}: {}", m.role, text.chars().take(app.limits.history_chars).collect::<String>())
-            })
+            let text = m.text.unwrap_or_else(|| m.claims.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" "));
+            (!text.is_empty())
+                .then(|| format!("{}: {}", m.role, text.chars().take(app.limits.history_chars).collect::<String>()))
         })
         .collect();
     Ok(Ready { notebook, history })
@@ -375,6 +382,7 @@ async fn save(
     Ok(saved)
 }
 
+#[expect(clippy::expect_used, reason = "the shapes sent are our own structs and always serialize")]
 fn event(name: &str, data: &impl Serialize) -> Event {
     Event::default().event(name).json_data(data).expect("our own shapes serialize")
 }
@@ -456,7 +464,9 @@ async fn ask(
         events.send(last).ok();
     };
     let account = crate::log::account();
-    tokio::spawn(crate::log::REQUEST_ID.scope(request_id, crate::log::ACCOUNT.scope(std::cell::Cell::new(account), work)));
+    tokio::spawn(
+        crate::log::REQUEST_ID.scope(request_id, crate::log::ACCOUNT.scope(std::cell::Cell::new(account), work)),
+    );
     let stream = futures::stream::unfold(receiver, |mut r| async move { r.recv().await.map(|e| (Ok(e), r)) });
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(app_keepalive))))
 }
