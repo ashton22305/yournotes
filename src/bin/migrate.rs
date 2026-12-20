@@ -6,7 +6,7 @@ use yournotes::{config, db, setup, storage};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     yournotes::log::init("migrate");
-    let pool = db::pool(&config::env("DATABASE_URL"), 2)?;
+    let pool = db::pool(&config::env("DATABASE_URL"), config::Limits::load().db_connections_migrate)?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => {

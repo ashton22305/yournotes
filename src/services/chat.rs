@@ -3,7 +3,7 @@
 
 use super::api::Api;
 use super::content::find_notebook;
-use crate::answer::{self, Question, Search, Stage};
+use crate::answer::{self, Question, Search, Stage, Tuning};
 use crate::db::{self, Tx};
 use crate::error::{Dependency, Error, Result};
 use crate::grounding::{Kind, Outcome, Refusal, VerifiedAnswer};
@@ -21,8 +21,6 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
-
-const HISTORY: i64 = 6;
 
 pub fn routes() -> Router<Arc<Api>> {
     Router::new()
@@ -97,7 +95,7 @@ async fn rename(
     Path(id): Path<Uuid>,
     Body(body): Body<Titled>,
 ) -> Result<Json<Conversation>> {
-    let title = clean_line(&body.title, 200)?;
+    let title = clean_line(&body.title, app.limits.name_chars)?;
     let mut tx = db::as_session(&app.db, &token).await?;
     app.signed_in(&mut tx).await?;
     sqlx::query("UPDATE conversation SET title = $2 WHERE id = $1").bind(id).bind(title).execute(&mut *tx).await?;
@@ -128,9 +126,6 @@ struct Stored {
     refusal: Option<Refusal>,
     #[serde(default)]
     incomplete: bool,
-    /// Files not ready when the question was answered.
-    #[serde(default)]
-    skipped: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -162,7 +157,6 @@ struct Message {
     claims: Vec<StoredClaim>,
     citations: Vec<serde_json::Value>,
     incomplete: bool,
-    files_not_ready: Vec<String>,
     #[serde(with = "time::serde::rfc3339")]
     created: time::OffsetDateTime,
 }
@@ -201,7 +195,6 @@ async fn read_messages(tx: &mut Tx, conversation: Uuid, from_seq: i32) -> Result
                 .map(|c| json!({"number": c.number, "file": c.file, "title": c.title, "location": {"page": c.page}}))
                 .collect(),
             incomplete: body.incomplete,
-            files_not_ready: body.skipped,
             created,
         })
         .collect())
@@ -262,7 +255,6 @@ struct Ask {
 struct Ready {
     notebook: Uuid,
     history: Vec<String>,
-    skipped: Vec<String>,
 }
 
 /// Everything that can refuse a question before any work is done.
@@ -270,31 +262,32 @@ async fn prepare(app: &Api, token: &str, conversation: Uuid) -> Result<Ready> {
     let mut tx = db::as_session(&app.db, token).await?;
     app.signed_in(&mut tx).await?;
     let notebook = read(&mut tx, conversation).await?.notebook;
-    let files: Vec<(String, String)> = sqlx::query_as(
-        "SELECT title, status FROM source WHERE notebook_id = $1 AND status <> 'uploading' ORDER BY created_at",
-    )
-    .bind(notebook)
-    .fetch_all(&mut *tx)
-    .await?;
-    if !files.iter().any(|(_, status)| status == "ready") {
+    // Only ready files are searched; the others are left out without a word.
+    let (any_ready,): (bool,) =
+        sqlx::query_as("SELECT EXISTS (SELECT 1 FROM source WHERE notebook_id = $1 AND status = 'ready')")
+            .bind(notebook)
+            .fetch_one(&mut *tx)
+            .await?;
+    if !any_ready {
         return Err(Error::conflict("Add a file, or wait for one to be ready, before asking."));
     }
-    let skipped = files.into_iter().filter(|(_, s)| s != "ready").map(|(t, _)| t).collect();
     let (next,): (i32,) = sqlx::query_as("SELECT next_seq FROM conversation WHERE id = $1")
         .bind(conversation)
         .fetch_one(&mut *tx)
         .await?;
-    let recent = read_messages(&mut tx, conversation, next - HISTORY as i32).await?;
+    let recent = read_messages(&mut tx, conversation, next - app.limits.history_messages as i32).await?;
     let history = recent
         .into_iter()
-        .map(|m| {
+        .filter_map(|m| {
             let text = m.text.unwrap_or_else(|| {
                 m.claims.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" ")
             });
-            format!("{}: {}", m.role, text.chars().take(600).collect::<String>())
+            (!text.is_empty()).then(|| {
+                format!("{}: {}", m.role, text.chars().take(app.limits.history_chars).collect::<String>())
+            })
         })
         .collect();
-    Ok(Ready { notebook, history, skipped })
+    Ok(Ready { notebook, history })
 }
 
 /// Saves both messages and the citations in one transaction, or nothing.
@@ -305,7 +298,6 @@ async fn save(
     notebook: Uuid,
     question: &str,
     answer: &VerifiedAnswer,
-    skipped: Vec<String>,
 ) -> Result<Vec<Message>> {
     let mut tx = db::as_session(&app.db, token).await?;
     let me = app.signed_in(&mut tx).await?;
@@ -314,7 +306,7 @@ async fn save(
         "UPDATE conversation SET next_seq = next_seq + 2, title = coalesce(title, $2) WHERE id = $1 RETURNING next_seq - 2",
     )
     .bind(conversation)
-    .bind(question.lines().next().unwrap_or(question).chars().take(80).collect::<String>())
+    .bind(question.lines().next().unwrap_or(question).chars().take(app.limits.title_chars).collect::<String>())
     .fetch_optional(&mut *tx)
     .await?;
     let (seq,) = row.ok_or_else(Error::not_found)?;
@@ -347,7 +339,6 @@ async fn save(
             .collect(),
         refusal: answer.refusal(),
         incomplete: answer.incomplete(),
-        skipped,
     };
     let outcome = match answer.outcome() {
         Outcome::Answered => "answered",
@@ -396,6 +387,7 @@ async fn ask(
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     let question = body.question.trim().to_owned();
     let max = app.max_question_chars;
+    let app_keepalive = app.limits.stream_keepalive_seconds;
     if question.is_empty() || question.chars().count() > max || question.contains('\0') {
         return Err(Error::invalid(format!("Ask a question of 1 to {max} characters.")));
     }
@@ -421,16 +413,35 @@ async fn ask(
             query_prefix: &app.query_prefix,
             embed_timeout: app.embed_timeout,
             min_similarity: app.min_similarity,
+            tuning: Tuning {
+                candidates: app.limits.search_candidates,
+                keep: app.limits.search_keep,
+                rrf_k: app.limits.rrf_k,
+                keyword_terms: app.limits.keyword_terms,
+                framing_tokens: app.limits.framing_tokens,
+                min_passage_tokens: app.limits.min_passage_tokens,
+            },
+            grounding: crate::grounding::Rules {
+                max_claims: app.limits.max_claims,
+                max_citations: app.limits.max_citations,
+                max_claim_chars: app.limits.max_claim_chars,
+                draft_max_tokens: app.limits.draft_max_tokens,
+                verify_max_tokens: app.limits.verify_max_tokens,
+                quote_short_chars: app.limits.quote_short_chars,
+                quote_word_letters: app.limits.quote_word_letters,
+                quote_max_chars: app.limits.quote_max_chars,
+                quote_min_alphanumeric: app.limits.quote_min_alphanumeric,
+            },
         };
         let run = async {
             let asked = Question { session: &token, notebook: ready.notebook, text: &question, history: ready.history };
             let found = answer::answer(&search, &model, context, asked, progress).await?;
-            save(&app, &token, id, ready.notebook, &question, &found, ready.skipped).await
+            save(&app, &token, id, ready.notebook, &question, &found).await
         };
         // Under the limit after which Azure closes the request. Past it, nothing is saved.
         let result = tokio::select! {
             r = tokio::time::timeout(app.answer_timeout, run) => r.unwrap_or_else(|_| {
-                Err(Error::unavailable(Dependency::ChatModel))
+                Err(Error::too_slow())
             }),
             // The browser went away: stop, saving nothing.
             () = events.closed() => return,
@@ -444,7 +455,8 @@ async fn ask(
         };
         events.send(last).ok();
     };
-    tokio::spawn(crate::log::REQUEST_ID.scope(request_id, work));
+    let account = crate::log::account();
+    tokio::spawn(crate::log::REQUEST_ID.scope(request_id, crate::log::ACCOUNT.scope(std::cell::Cell::new(account), work)));
     let stream = futures::stream::unfold(receiver, |mut r| async move { r.recv().await.map(|e| (Ok(e), r)) });
-    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(app_keepalive))))
 }

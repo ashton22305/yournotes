@@ -8,6 +8,17 @@ static SERVICE: OnceLock<&str> = OnceLock::new();
 
 tokio::task_local! {
     pub static REQUEST_ID: String;
+    /// The account a request is for, once a service has learnt it from the database.
+    pub static ACCOUNT: std::cell::Cell<Option<uuid::Uuid>>;
+}
+
+/// Says which account the current request is for, so its log lines carry the id.
+pub fn set_account(id: uuid::Uuid) {
+    ACCOUNT.try_with(|a| a.set(Some(id))).ok();
+}
+
+pub fn account() -> Option<uuid::Uuid> {
+    ACCOUNT.try_with(std::cell::Cell::get).ok().flatten()
 }
 
 pub fn init(service: &'static str) {
@@ -29,6 +40,9 @@ fn write(level: &str, event: &str, fields: Value) {
     line.insert("service".into(), (*SERVICE.get().unwrap_or(&"yournotes")).into());
     line.insert("event".into(), event.into());
     line.insert("request_id".into(), request_id().into());
+    if let Some(id) = account() {
+        line.insert("account_id".into(), id.to_string().into());
+    }
     if let Value::Object(extra) = fields {
         line.extend(extra);
     }

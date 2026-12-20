@@ -33,10 +33,11 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_te
   END
 $$;
 
--- An admin whose sign-in, which is when the role was read, is under an hour old.
+-- An admin whose sign-in, which is when the role was read, is recent enough (a setting).
 CREATE FUNCTION is_recent_admin() RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
-  SELECT coalesce((SELECT is_admin AND signed_in_at > now() - interval '1 hour'
+  SELECT coalesce((SELECT is_admin AND signed_in_at
+                     > now() - make_interval(secs => (SELECT admin_recent_seconds FROM public.settings))
                    FROM public.live_session()), false)
 $$;
 
@@ -63,6 +64,9 @@ BEGIN
 END $$;
 CREATE POLICY one_file ON source AS RESTRICTIVE TO worker
   USING (id = (SELECT source_id FROM live_lease()));
+-- ...and its progress is written on its own job only, not on the account's others.
+CREATE POLICY one_job ON job AS RESTRICTIVE TO worker
+  USING (id = (SELECT id FROM live_lease()));
 
 CREATE POLICY own ON private_grant TO gateway
   USING (account_id = (SELECT current_account())
@@ -90,7 +94,8 @@ GRANT INSERT, SELECT ON audit TO admin;
 
 GRANT SELECT (id, email) ON account TO api;
 GRANT SELECT, INSERT (account_id, name), UPDATE (name) ON notebook TO api;
-GRANT SELECT, UPDATE (title, label) ON source TO api;
+GRANT SELECT, UPDATE (title, label, touched_at) ON source TO api;
+GRANT SELECT (source_id, parsed, chunks_total, chunks_embedded, error) ON job TO api;
 -- An upload that failed part way; finished files go through delete_source.
 GRANT DELETE ON source TO api;
 CREATE POLICY only_uploads ON source AS RESTRICTIVE FOR DELETE TO api USING (status = 'uploading');
@@ -103,21 +108,23 @@ GRANT SELECT, INSERT (account_id, notebook_id, message_id, number, source_id, so
   ON citation TO api;
 GRANT SELECT (id, account_id, context_tokens) ON endpoint TO api;
 
-GRANT SELECT, UPDATE (pages, parsed, chunks_total, chunks_embedded) ON source TO worker;
+GRANT SELECT, UPDATE (pages) ON source TO worker;
 GRANT SELECT, INSERT, DELETE ON segment TO worker;
 GRANT SELECT, DELETE, INSERT (account_id, notebook_id, source_id, seq, page, body),
   UPDATE (embedding, embedding_model) ON chunk TO worker;
-GRANT SELECT (id, account_id, notebook_id, source_id, failures, request_id, lease_hash, state)
+GRANT SELECT (id, account_id, notebook_id, source_id, failures, request_id, lease_hash, state,
+              parsed, chunks_total, chunks_embedded)
   ON job TO worker;
+GRANT UPDATE (parsed, chunks_total, chunks_embedded) ON job TO worker;
 GRANT SELECT, DELETE ON file_cleanup TO worker;
 
 GRANT SELECT (id, model_choice, chosen_endpoint), UPDATE (model_choice, chosen_endpoint)
   ON account TO gateway;
 GRANT SELECT ON private_grant TO gateway;
 GRANT SELECT, DELETE,
-  INSERT (id, account_id, name, base_url, model, context_tokens, json_schema, vision, key_cipher,
+  INSERT (id, account_id, name, base_url, model, context_tokens, vision, reasoning, key_cipher,
           key_version),
-  UPDATE (name, base_url, model, context_tokens, json_schema, vision, key_cipher, key_version,
+  UPDATE (name, base_url, model, context_tokens, vision, reasoning, key_cipher, key_version,
           revision)
   ON endpoint TO gateway;
 GRANT SELECT, INSERT (account_id, tokens) ON shared_usage TO gateway;

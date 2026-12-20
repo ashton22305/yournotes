@@ -13,7 +13,7 @@ pub fn pool(url: &str, max: u32) -> Result<PgPool> {
     let options = PgConnectOptions::from_str(url).map_err(|_| Error::internal("bad database URL"))?;
     Ok(PgPoolOptions::new()
         .max_connections(max)
-        .acquire_timeout(Duration::from_secs(10))
+        .acquire_timeout(Duration::from_secs(crate::config::Limits::load().db_acquire_seconds))
         .connect_lazy_with(options))
 }
 

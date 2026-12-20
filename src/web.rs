@@ -69,12 +69,21 @@ pub fn clean_line(text: &str, max: usize) -> Result<String> {
     Ok(text.to_owned())
 }
 
+fn request_id_lengths() -> std::ops::RangeInclusive<usize> {
+    static LENGTHS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    let (min, max) = *LENGTHS.get_or_init(|| {
+        let limits = crate::config::Limits::load();
+        (limits.request_id_min_chars, limits.request_id_max_chars)
+    });
+    min..=max
+}
+
 async fn request_log(request: Request, next: Next) -> Response {
     let id = request
         .headers()
         .get(REQUEST_ID_HEADER)
         .and_then(|v| v.to_str().ok())
-        .filter(|v| (8..=64).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        .filter(|v| request_id_lengths().contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
     let method = request.method().clone();
@@ -85,7 +94,7 @@ async fn request_log(request: Request, next: Next) -> Response {
         .map(|p| p.as_str().to_owned())
         .unwrap_or_default();
     log::REQUEST_ID
-        .scope(id, async move {
+        .scope(id, log::ACCOUNT.scope(Default::default(), async move {
             let started = Instant::now();
             let response = next.run(request).await;
             if route != "/health" {
@@ -101,7 +110,7 @@ async fn request_log(request: Request, next: Next) -> Response {
                 );
             }
             response
-        })
+        }))
         .await
 }
 
@@ -115,8 +124,10 @@ async fn same_origin(origin: std::sync::Arc<str>, request: Request, next: Next) 
     next.run(request).await
 }
 
-/// Wraps a service's routes. `origin` is set for services a browser reaches.
-pub fn service(router: Router, origin: Option<&str>) -> Router {
+/// Wraps a service's routes. `origin` is set for services a browser reaches. `body_limit` is the
+/// most a request body may hold, in bytes; a route that takes more says so itself.
+pub fn service(router: Router, origin: Option<&str>, body_limit: usize) -> Router {
+    let router = router.layer(axum::extract::DefaultBodyLimit::max(body_limit));
     let router = match origin {
         Some(origin) => {
             let origin: std::sync::Arc<str> = origin.trim_end_matches('/').into();

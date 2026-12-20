@@ -20,6 +20,8 @@
   let baseUrl = $state(start?.base_url ?? '');
   let modelName = $state(start?.model ?? '');
   let context = $state(start?.context_size ?? 8192);
+  let vision = $state(start?.capabilities?.vision ?? false);
+  let reasoning = $state(start?.capabilities?.reasoning ?? false);
   let key = $state('');
   let removeKey = $state(false);
   let error = $state('');
@@ -38,6 +40,8 @@
         base_url: baseUrl,
         model: modelName,
         context_size: context,
+        vision,
+        reasoning,
         // An empty key means none; leaving it out keeps the stored one.
         ...(removeKey ? { key: '' } : key ? { key } : {}),
         ...(start?.revision ? { revision: start.revision } : {}),
@@ -50,13 +54,15 @@
 </script>
 
 <form onsubmit={submit}>
-  <label>Name <input bind:value={name} required maxlength="100" /></label>
+  <label>Name <input bind:value={name} required /></label>
   <label>URL <input bind:value={baseUrl} required type="url" placeholder="https://api.example.com/v1" /></label>
   {#if local}
     <p>From yournotes, your computer is host.docker.internal. Your admin must allow that address for you.</p>
   {/if}
-  <label>Model <input bind:value={modelName} required maxlength="200" /></label>
-  <label>Context size in tokens <input type="number" bind:value={context} required min="4096" max="2000000" /></label>
+  <label>Model <input bind:value={modelName} required /></label>
+  <label>Context size in tokens <input type="number" bind:value={context} required /></label>
+  <label class="row"><input type="checkbox" bind:checked={vision} /> Reads images</label>
+  <label class="row"><input type="checkbox" bind:checked={reasoning} /> Reasoning model</label>
   <label>
     Key
     <input type="password" bind:value={key} required={needsKey} disabled={removeKey} autocomplete="off" />

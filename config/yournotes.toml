@@ -1,6 +1,6 @@
-# Limits for one installation. Apply a change with `docker compose up -d --force-recreate`, which
-# also reruns `migrate` to copy the database ones in. Raising max_file_mb past 100 also needs the
-# upload limit in deploy/proxy.Caddyfile raised.
+# Limits for one installation. Nothing in the code is a limit: every number is here. Apply a change
+# with `docker compose up -d --force-recreate`, which also reruns `migrate` to copy the database
+# ones in.
 max_file_mb = 100
 max_pages = 1000
 max_text_mb = 20
@@ -8,12 +8,38 @@ storage_per_user_gb = 2
 uploads_per_user = 2
 jobs_per_user = 2
 max_question_chars = 2000
+# Request bodies other than uploads, in KB.
+json_body_kb = 64
+# The most the gateway accepts in one internal model call, in MB (prompts cut to a model's context).
+internal_body_mb = 16
+# Names and text the services accept, in characters.
+name_chars = 200
+label_chars = 100
+model_name_chars = 100
+model_id_chars = 200
+email_chars = 254
+models_per_user = 20
+# What a model's context size may be set to, in tokens.
+min_model_context = 4096
+max_model_context = 2000000
+# Uploads: the file goes to the file store in blocks of this size. One that sends nothing for
+# upload_stall_seconds is dropped; one with no activity for upload_abandon_seconds is swept away.
+upload_block_mb = 4
+upload_stall_seconds = 60
+upload_abandon_seconds = 3600
 # Shared model, per user. Far above normal use: they only stop abuse.
 # Calls to the shared model at once. A person's own model always takes one at a time.
 shared_model_concurrency = 4
+own_model_concurrency = 1
 shared_tokens_per_5h = 2000000
 shared_tokens_per_day = 5000000
 session_days = 30
+# An admin action needs a sign-in this recent.
+admin_recent_seconds = 3600
+signin_seconds = 600
+# Days before a deleted account's data is removed, and before usage records are.
+deletion_days = 30
+usage_keep_days = 2
 answer_seconds = 210
 model_call_seconds = 90
 model_wait_seconds = 30
@@ -21,7 +47,78 @@ embed_query_seconds = 15
 parse_seconds = 240
 parse_memory_mb = 1024
 job_lease_seconds = 120
+job_renew_seconds = 30
 job_max_failures = 5
+# Waiting for an offline dependency backs off from the first to the second, doubling.
+backoff_base_seconds = 5
+backoff_max_seconds = 300
+# Jobs looked at when a worker claims one.
+claim_candidates = 32
+queue_hide_seconds = 30
+embed_batch = 16
+embed_batch_seconds = 120
+model_probe_seconds = 30
+# Database connections each service may hold open.
+db_connections_auth = 8
+db_connections_admin = 4
+db_connections_api = 16
+db_connections_gateway = 12
+db_connections_worker = 4
+db_connections_maintenance = 2
+db_connections_migrate = 2
+# A request id sent to a service is used only if its length is in this range.
+request_id_min_chars = 8
+request_id_max_chars = 64
+# Random characters after the fixed prefix of a new account's temporary password.
+temporary_password_chars = 24
+# How often the browser looks at the file list while a file is being processed.
+file_poll_seconds = 3
+# How often an idle worker looks for work, and how often an answer stream says it is still alive.
+worker_idle_seconds = 2
+stream_keepalive_seconds = 15
+# Waiting for a free database connection, and for the sign-in provider (Entra) to answer.
+db_acquire_seconds = 10
+provider_call_seconds = 20
+model_probe_tokens = 30
+# Largest reply accepted from a model, in MB.
+model_reply_max_mb = 4
+# A reasoning model thinks before it answers, so its reply allowance is raised by this.
+reasoning_headroom_tokens = 8000
+# Searching: passages taken from each of the keyword and meaning searches, passages kept after
+# fusing them, the fusion constant, and the most words of a question used as keywords.
+search_candidates = 30
+search_keep = 8
+rrf_k = 60
+keyword_terms = 64
+# Passages are cut near the first size and never past the second, in tokens.
+chunk_target_tokens = 350
+chunk_max_tokens = 500
+# A page is flagged (may hold more than its text) with fewer characters than this, or more than
+# this percent unreadable characters, or an image covering more than this percent of the page.
+flag_min_chars = 50
+flag_unreadable_percent = 5
+flag_image_percent = 50
+# Answering. Tokens reserved for prompts and framing, the smallest room left for passages, and the
+# reply allowance of the draft and the verifier.
+framing_tokens = 600
+min_passage_tokens = 500
+draft_max_tokens = 1500
+verify_max_tokens = 600
+# A draft with more claims, or a claim with more citations or longer text, is refused.
+max_claims = 16
+max_citations = 8
+max_claim_chars = 4000
+# Earlier messages given to the model as context, and how much of each.
+history_messages = 6
+history_chars = 600
+title_chars = 80
+# A quote shorter than this must be a whole line with real content.
+quote_short_chars = 15
+# ...with a word of at least this many letters, or an equation.
+quote_word_letters = 6
+# A longer quote is refused, and so is one with fewer letters and digits than this.
+quote_max_chars = 8000
+quote_min_alphanumeric = 3
 # Below this cosine similarity, with no keyword match, a question is "not in your material".
 # It depends on the embedding model.
 min_similarity = 0.50

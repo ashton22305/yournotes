@@ -29,9 +29,17 @@ CREATE TABLE settings (
   uploads_per_user integer NOT NULL,
   jobs_per_user integer NOT NULL,
   lease_seconds integer NOT NULL,
-  max_job_failures integer NOT NULL
+  max_job_failures integer NOT NULL,
+  admin_recent_seconds integer NOT NULL,
+  backoff_base_seconds integer NOT NULL,
+  backoff_max_seconds integer NOT NULL,
+  claim_candidates integer NOT NULL,
+  upload_abandon_seconds integer NOT NULL,
+  deletion_days integer NOT NULL,
+  usage_keep_days integer NOT NULL
 );
-INSERT INTO settings VALUES (true, 2147483648, 104857600, 2, 2, 120, 5);
+-- Placeholders: `migrate` replaces every value from the configuration file.
+INSERT INTO settings VALUES (true, 2147483648, 104857600, 2, 2, 120, 5, 3600, 5, 300, 32, 3600, 30, 2);
 
 -- ---- accounts and models
 
@@ -70,12 +78,13 @@ CREATE TABLE private_grant (             -- written only by the operator's comma
 CREATE TABLE endpoint (
   id uuid PRIMARY KEY,                   -- chosen by the gateway, which encrypts the key to it
   account_id uuid REFERENCES account ON DELETE CASCADE,   -- NULL: the shared model
-  name text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 100),
+  name text NOT NULL CHECK (name <> ''),
   base_url text NOT NULL,
-  model text NOT NULL CHECK (char_length(model) BETWEEN 1 AND 200),
-  context_tokens integer NOT NULL CHECK (context_tokens BETWEEN 4096 AND 2000000),
-  json_schema boolean NOT NULL,
+  model text NOT NULL CHECK (model <> ''),
+  context_tokens integer NOT NULL CHECK (context_tokens > 0),
+  -- Set by the person adding the model, not detected.
   vision boolean NOT NULL,
+  reasoning boolean NOT NULL,
   key_cipher bytea,
   key_version integer,
   revision integer NOT NULL DEFAULT 1,
@@ -106,7 +115,7 @@ CREATE TABLE audit (                     -- no foreign keys: records outlive acc
 CREATE TABLE notebook (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   account_id uuid NOT NULL REFERENCES account ON DELETE CASCADE,
-  name text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 200),
+  name text NOT NULL CHECK (name <> ''),
   created_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (id, account_id)
 );
@@ -116,8 +125,8 @@ CREATE TABLE source (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),   -- also the file store key
   account_id uuid NOT NULL,
   notebook_id uuid NOT NULL,
-  title text NOT NULL CHECK (char_length(title) BETWEEN 1 AND 200),
-  label text CHECK (char_length(label) BETWEEN 1 AND 100),
+  title text NOT NULL CHECK (title <> ''),
+  label text CHECK (label <> ''),
   media_type text NOT NULL,
   size_bytes bigint NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
   sha256 bytea,
@@ -125,10 +134,9 @@ CREATE TABLE source (
     CHECK (status IN ('uploading', 'queued', 'processing', 'ready', 'failed')),
   error text,
   pages integer NOT NULL DEFAULT 0,
-  parsed boolean NOT NULL DEFAULT false,
-  chunks_total integer NOT NULL DEFAULT 0,
-  chunks_embedded integer NOT NULL DEFAULT 0,
   created_at timestamptz NOT NULL DEFAULT now(),
+  -- Last sign of life of an upload, so only an idle one is swept.
+  touched_at timestamptz NOT NULL DEFAULT now(),
   FOREIGN KEY (notebook_id, account_id) REFERENCES notebook (id, account_id) ON DELETE CASCADE,
   CHECK ((status = 'uploading') = (sha256 IS NULL)),
   CHECK ((status = 'failed') = (error IS NOT NULL)),
@@ -178,7 +186,7 @@ CREATE TABLE conversation (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   account_id uuid NOT NULL,
   notebook_id uuid NOT NULL,
-  title text CHECK (char_length(title) BETWEEN 1 AND 200),
+  title text CHECK (title <> ''),
   next_seq integer NOT NULL DEFAULT 0,
   created_at timestamptz NOT NULL DEFAULT now(),
   FOREIGN KEY (notebook_id, account_id) REFERENCES notebook (id, account_id) ON DELETE CASCADE,
@@ -232,6 +240,11 @@ CREATE TABLE job (
   lease_hash bytea UNIQUE,
   lease_until timestamptz,
   request_id text NOT NULL DEFAULT '',
+  -- Progress, which the browser sees through the file.
+  parsed boolean NOT NULL DEFAULT false,
+  chunks_total integer NOT NULL DEFAULT 0,
+  chunks_embedded integer NOT NULL DEFAULT 0,
+  error text,
   FOREIGN KEY (source_id, notebook_id, account_id)
     REFERENCES source (id, notebook_id, account_id) ON DELETE CASCADE,
   CHECK ((state = 'running') = (lease_hash IS NOT NULL AND lease_until IS NOT NULL))

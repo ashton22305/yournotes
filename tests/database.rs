@@ -240,7 +240,7 @@ async fn roles_are_held_to_their_grants() {
 async fn the_shared_model_is_only_for_a_recent_admin_to_set() {
     let w = world().await;
     let a = user(&w, "a").await;
-    let insert = "INSERT INTO endpoint (id, account_id, name, base_url, model, context_tokens, json_schema, vision)
+    let insert = "INSERT INTO endpoint (id, account_id, name, base_url, model, context_tokens, vision, reasoning)
                   VALUES (gen_random_uuid(), NULL, 'n', 'https://x', 'm', 8000, false, false)";
     let mut tx = db::as_session(&w.gateway, &a.token).await.unwrap();
     assert!(sqlx::query(insert).execute(&mut *tx).await.is_err());
@@ -324,6 +324,9 @@ async fn jobs_are_claimed_once_retried_and_given_up_on() {
         .unwrap();
     assert_eq!(status, "failed");
     assert!(error.unwrap().starts_with("This file couldn't be processed"));
+    let (job_error,): (Option<String>,) =
+        sqlx::query_as("SELECT error FROM job WHERE source_id = $1").bind(source).fetch_one(&w.owner).await.unwrap();
+    assert!(job_error.is_some(), "the job records why it failed");
     // The same file again replaces the failed copy.
     upload(&w, &a, 1).await.unwrap();
     assert_eq!(seen(&w.api, &a.token, "source").await, 1);
@@ -408,4 +411,163 @@ async fn one_file_that_will_not_delete_does_not_stop_cleanup() {
     assert!(result.is_err(), "the failure is still reported");
     let left: Vec<(Uuid,)> = sqlx::query_as("SELECT source_id FROM file_cleanup").fetch_all(&w.owner).await.unwrap();
     assert_eq!(left, vec![(stuck,)]);
+}
+
+#[tokio::test]
+async fn an_upload_is_swept_when_idle_not_when_merely_old() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
+    let (slow,): (Uuid,) = sqlx::query_as("SELECT start_upload($1, 'slow.pdf', 'application/pdf')")
+        .bind(a.notebook)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let (stuck,): (Uuid,) = sqlx::query_as("SELECT start_upload($1, 'stuck.pdf', 'application/pdf')")
+        .bind(a.notebook)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    // Both began long ago; only one is still sending.
+    exec(&w.owner, "UPDATE source SET created_at = now() - interval '5 hours', touched_at = now() - interval '5 hours'").await;
+    let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
+    sqlx::query("UPDATE source SET touched_at = now() WHERE id = $1").bind(slow).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query("SELECT sweep()").execute(&w.worker).await.unwrap();
+    let left: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM source").fetch_all(&w.owner).await.unwrap();
+    assert_eq!(left, [(slow,)], "{stuck} should be gone");
+}
+
+#[tokio::test]
+async fn the_shared_model_limit_is_checked_and_reserved_in_the_database() {
+    let w = world().await;
+    let (a, b) = (user(&w, "a").await, user(&w, "b").await);
+    let reserve = |token: String, tokens: i32| {
+        let pool = w.gateway.clone();
+        async move {
+            let mut tx = db::as_session(&pool, &token).await.unwrap();
+            let row: (Option<Uuid>, Option<time::OffsetDateTime>) =
+                sqlx::query_as("SELECT id, retry_at FROM reserve_usage($1, 100, 1000)")
+                    .bind(tokens)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+            tx.commit().await.unwrap();
+            row
+        }
+    };
+    assert!(reserve(a.token.clone(), 60).await.0.is_some());
+    assert!(reserve(a.token.clone(), 60).await.0.is_some(), "under the limit until it is reached");
+    let (id, retry_at) = reserve(a.token.clone(), 60).await;
+    assert!(id.is_none() && retry_at.is_some(), "over it now, with a time to try again");
+    assert!(reserve(b.token.clone(), 60).await.0.is_some(), "another person is unaffected");
+    // Sent together, they cannot all pass.
+    let c = user(&w, "c").await;
+    let results = futures::future::join_all((0..6).map(|_| reserve(c.token.clone(), 60))).await;
+    assert_eq!(results.iter().filter(|r| r.0.is_some()).count(), 2);
+}
+
+#[tokio::test]
+async fn deleting_and_claiming_together_cannot_deadlock() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    for round in 0..8u8 {
+        let (source, _) = upload(&w, &a, round + 1).await.unwrap();
+        let delete = async {
+            let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
+            sqlx::query("SELECT delete_source($1)").bind(source).execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+        };
+        let both = async { tokio::join!(delete, claim(&w)) };
+        tokio::time::timeout(std::time::Duration::from_secs(20), both).await.expect("no deadlock");
+    }
+}
+
+#[tokio::test]
+async fn the_api_sees_a_jobs_progress_but_not_its_lease() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    upload(&w, &a, 1).await.unwrap();
+    let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
+    sqlx::query("SELECT parsed, chunks_total, chunks_embedded, error FROM job").fetch_all(&mut *tx).await.unwrap();
+    drop(tx);
+    let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
+    assert!(sqlx::query("SELECT lease_hash FROM job").fetch_all(&mut *tx).await.is_err());
+}
+
+/// DESIGN 17: every table, as user A against user B's rows. The tables are found, not listed, so
+/// one added later without row-level security fails here.
+#[tokio::test]
+async fn no_table_shows_one_user_another_users_rows() {
+    let w = world().await;
+    let (a, b) = (user(&w, "a").await, user(&w, "b").await);
+    // B owns a row in every table that has an owner.
+    let (source, _) = upload(&w, &b, 1).await.unwrap();
+    let (lease, _) = claim(&w).await.unwrap();
+    make_ready(&w, &b, source, &lease).await;
+    let mut tx = w.owner.begin().await.unwrap();
+    exec_tx(&mut tx, "SET LOCAL session_replication_role = replica").await;
+    for sql in [
+        format!("INSERT INTO segment (account_id, notebook_id, source_id, page, method, producer, body) VALUES ('{0}', '{1}', '{2}', 1, 'text', 'p', 'b')", b.id, b.notebook, source),
+        format!("INSERT INTO conversation (id, account_id, notebook_id) VALUES ('{2}', '{0}', '{1}')", b.id, b.notebook, source),
+        format!("INSERT INTO message (id, account_id, notebook_id, conversation_id, seq, role, body) VALUES ('{2}', '{0}', '{1}', '{2}', 0, 'user', '{{}}')", b.id, b.notebook, source),
+        format!("INSERT INTO citation (account_id, notebook_id, message_id, number, source_id, source_title, page) VALUES ('{0}', '{1}', '{2}', 1, '{2}', 't', 1)", b.id, b.notebook, source),
+        format!("INSERT INTO endpoint (id, account_id, name, base_url, model, context_tokens, vision, reasoning) VALUES (gen_random_uuid(), '{0}', 'n', 'https://x', 'm', 8000, false, false)", b.id),
+        format!("INSERT INTO private_grant (account_id, host, port) VALUES ('{0}', 'h', 1)", b.id),
+        format!("INSERT INTO shared_usage (account_id, tokens) VALUES ('{0}', 1)", b.id),
+    ] {
+        exec_tx(&mut tx, &sql).await;
+    }
+    tx.commit().await.unwrap();
+
+    let tables: Vec<(String,)> = sqlx::query_as(
+        "SELECT t.table_name FROM information_schema.tables t
+         JOIN information_schema.columns c USING (table_schema, table_name)
+         WHERE t.table_schema = 'public' AND t.table_type = 'BASE TABLE' AND c.column_name = 'account_id'",
+    )
+    .fetch_all(&w.owner)
+    .await
+    .unwrap();
+    assert!(tables.len() >= 10, "found only {tables:?}");
+    // `session` is for the auth service alone and `user_lock` for no one: they have no policy,
+    // only grants, which roles_are_held_to_their_grants checks.
+    for (table,) in &tables {
+        if matches!(table.as_str(), "session" | "user_lock") {
+            continue;
+        }
+        let (secured,): (bool,) = sqlx::query_as("SELECT relrowsecurity FROM pg_class WHERE relname = $1 AND relkind = 'r'")
+            .bind(table)
+            .fetch_one(&w.owner)
+            .await
+            .unwrap();
+        assert!(secured, "{table} has no row-level security");
+    }
+    for (role, pool) in [("api", &w.api), ("gateway", &w.gateway), ("worker", &w.worker), ("auth", &w.auth), ("admin", &w.admin)] {
+        for (table, _) in tables.iter().map(|(t,)| (t, ())) {
+            if role == "auth" && table == "session" {
+                continue;
+            }
+            let mut tx = db::as_session(pool, &a.token).await.unwrap();
+            let sql = format!("SELECT count(*) FROM {table} WHERE account_id = $1");
+            // A table the role has no grant on is refused outright, which is as good.
+            if let Ok((rows,)) = sqlx::query_as::<_, (i64,)>(AssertSqlSafe(sql)).bind(b.id).fetch_one(&mut *tx).await {
+                assert_eq!(rows, 0, "{role} saw B's rows in {table}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_lease_writes_progress_on_its_own_job_only() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    upload(&w, &a, 1).await.unwrap();
+    upload(&w, &a, 2).await.unwrap();
+    let (lease, mine) = claim(&w).await.unwrap();
+    let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
+    let done = sqlx::query("UPDATE job SET parsed = true").execute(&mut *tx).await.unwrap();
+    assert_eq!(done.rows_affected(), 1, "only the leased job, not the account's other one");
+    let (id,): (Uuid,) = sqlx::query_as("SELECT id FROM job WHERE parsed").fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(id, mine);
 }

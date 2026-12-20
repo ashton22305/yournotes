@@ -86,11 +86,11 @@ Disabling or deleting your own account is a `conflict`.
 | Route | Request | Result |
 |---|---|---|
 | `GET /api/endpoints` | | `{models, shared, choice}`: never keys; only admins see where the shared model is |
-| `POST /api/endpoints` | name, base URL, model, context size, key | 201, after a test call |
+| `POST /api/endpoints` | name, base URL, model, context size, vision, reasoning, key | 201, after a test call |
 | `PATCH /api/endpoints/{id}` | the same, with `revision` | 200; a changed URL needs the key again |
 | `DELETE /api/endpoints/{id}` | | 204 |
 | `PUT /api/endpoints/choice` | a model id, or `shared` | 204 |
-| `PUT /api/endpoints/shared` | name, base URL, model, context size, key | admins only; 200, after a test call |
+| `PUT /api/endpoints/shared` | name, base URL, model, context size, vision, reasoning, key | admins only; 200, after a test call |
 
 ### api: notebooks and files
 
@@ -102,8 +102,9 @@ Disabling or deleting your own account is a `conflict`.
 | `POST /api/notebooks/{id}/sources?filename=` | the PDF as the raw body | 202 file |
 | `GET`, `PATCH`, `DELETE /api/sources/{id}` | title, label | file, or 204 |
 | `GET /api/sources/{id}/original` | | the PDF, shown inline |
+| `GET /api/settings` | | the few numbers the browser needs from the configuration (`file_poll_seconds`) |
 
-While any file is processing, the browser fetches the file list again every few seconds.
+While any file is processing, the browser fetches the file list again every `file_poll_seconds`.
 
 A citation links to `/api/sources/{id}/original#page=<n>`.
 
@@ -142,11 +143,11 @@ A filled diamond means "belongs to": deleting the owner deletes it. A citation o
 | Shape | Belongs to | Fields |
 |---|---|---|
 | account | | id, email, is admin |
-| model | account | id, name, base URL, model, context size, has key, capabilities, revision |
+| model | account | id, name, base URL, model, context size, has key, capabilities (`vision`, `reasoning`), revision |
 | notebook | account | id, name, created |
 | file | notebook | id, title, label, type, size, status, progress (parsed, chunks total, chunks embedded), error, pages, created |
 | conversation | notebook | id, title, created |
-| message | conversation | id, role, question text, outcome, refusal, claims, citations, incomplete, files not ready, created |
+| message | conversation | id, role, question text, outcome, refusal, claims, citations, incomplete, created |
 | claim | message | id, text, kind (`stated` or `derived`), steps, numbers of the citations it uses |
 | citation | message | number, file id (empty once the file is deleted), file title, location |
 
@@ -168,10 +169,12 @@ No internal route is reachable through the proxy.
 
 ## Limits and timeouts
 
-All of these are set in one configuration file that every service reads at startup, so changing one
-needs a restart, not a code change. Limits the database enforces are copied into it from the same
-file when the installation starts. A user's storage limit can also be changed on the admin
-dashboard; the file gives the default. The values below are the defaults.
+**No limit is written into the code, the browser pages or the proxy.** Every size, count, length,
+time and tuning number is set in one configuration file (`config/yournotes.toml`) that every
+service reads at startup, so changing one needs a restart, not a code change. Limits the database
+enforces are copied into it from the same file when the installation starts. A user's storage limit
+can also be changed on the admin dashboard; the file gives the default. The values below are the
+defaults; the file lists them all, with comments.
 
 | Limit | Default |
 |---|---|
@@ -189,6 +192,26 @@ dashboard; the file gives the default. The values below are the defaults.
 | Parsing one file | 240 s |
 | Job lease | 120 s, renewed every 30 s |
 | Job failures before giving up | 5 |
+| Request bodies other than uploads | 64 KB; the gateway's internal model call 16 MB |
+| Names, titles, labels | 200, 200 and 100 characters; model names 100, model ids 200, emails 254 |
+| Models per person | 20 |
+| Context size a model may be given | 4,096 to 2,000,000 tokens |
+| Upload | blocks of 4 MB; dropped after 60 s with no data; swept after 3,600 s with no activity (a slow trickle counts as activity) |
+| Model concurrency | 1 for a person's own model, 4 for the shared one |
+| Admin sign-in age | 3,600 s |
+| Deleted account's data kept | 30 days |
+| Search | 30 passages from each search, 8 kept, fusion constant 60, 64 keyword terms |
+| Passages | cut near 350 tokens, never past 500 |
+| Page flagged | under 50 characters, over 5% unreadable, or an image over 50% of the page |
+| Answer | draft 1,500 and verify 600 reply tokens; at most 16 claims, 8 citations each, 4,000 characters each |
+| Conversation context | 6 earlier messages, 600 characters each |
+| Quote check | under 15 characters must be a whole line with a word of 6 letters or an equation; over 8,000 characters, or under 3 letters and digits, refused |
+| Reasoning model | 8,000 extra reply tokens |
+| Database connections | auth 8, admin 4, api 16, gateway 12, worker 4, maintenance 2 |
+| Request id sent in | used only at 8 to 64 characters |
+| Temporary password | 24 random characters after a fixed prefix |
+| File list refresh while processing | 3 s |
+| Job back-off | 5 s doubling to 300 s; 32 jobs looked at when claiming |
 
 ## Configuration
 
@@ -205,7 +228,8 @@ dashboard; the file gives the default. The values below are the defaults.
 ## Logs
 
 One JSON line per event: `time`, `level`, `service`, `event`, `request_id`, and where relevant
-`account_id`, `file_id`, `duration_ms`, `error_code`. Never document text, questions, answers,
+`account_id`, `file_id`, `duration_ms`, `error_code`. Every line written while handling a signed-in
+request carries its `account_id`. Never document text, questions, answers,
 tokens or keys. The request id travels between services and in queue messages.
 
 Audit records: time, admin, action, account acted on.

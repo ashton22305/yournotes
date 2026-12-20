@@ -99,6 +99,10 @@ impl Error {
         e.dependency = Some(d);
         e
     }
+    /// The whole answer ran past its time limit: no one dependency is to blame.
+    pub fn too_slow() -> Self {
+        Self::new(Code::Unavailable, "That took too long. Try asking again.")
+    }
     /// A dependency answered, but unusably.
     pub fn upstream(d: Dependency, message: impl Into<String>) -> Self {
         let mut e = Self::new(Code::Upstream, message);

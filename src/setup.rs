@@ -19,7 +19,9 @@ pub async fn migrate(db: &PgPool, limits: &Limits, passwords: &[(&str, String)])
     }
     sqlx::query(
         "UPDATE settings SET default_quota_bytes = $1, max_file_bytes = $2, uploads_per_user = $3,
-         jobs_per_user = $4, lease_seconds = $5, max_job_failures = $6",
+         jobs_per_user = $4, lease_seconds = $5, max_job_failures = $6, admin_recent_seconds = $7,
+         backoff_base_seconds = $8, backoff_max_seconds = $9, claim_candidates = $10,
+         upload_abandon_seconds = $11, deletion_days = $12, usage_keep_days = $13",
     )
     .bind((limits.storage_per_user_gb * 1024 * 1024 * 1024) as i64)
     .bind(limits.max_file_bytes() as i64)
@@ -27,6 +29,13 @@ pub async fn migrate(db: &PgPool, limits: &Limits, passwords: &[(&str, String)])
     .bind(limits.jobs_per_user)
     .bind(limits.job_lease_seconds)
     .bind(limits.job_max_failures)
+    .bind(limits.admin_recent_seconds)
+    .bind(limits.backoff_base_seconds)
+    .bind(limits.backoff_max_seconds)
+    .bind(limits.claim_candidates)
+    .bind(limits.upload_abandon_seconds)
+    .bind(limits.deletion_days)
+    .bind(limits.usage_keep_days)
     .execute(db)
     .await?;
     Ok(())

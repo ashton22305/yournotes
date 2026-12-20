@@ -11,8 +11,6 @@ use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 
-const BATCH: i64 = 16;
-
 pub struct Worker {
     pub db: PgPool,
     pub blobs: Blobs,
@@ -23,13 +21,19 @@ pub struct Worker {
     pub document_prefix: String,
     pub parse_timeout: Duration,
     pub renew_every: Duration,
+    pub embed_batch: i64,
+    pub embed_timeout: Duration,
+    pub queue_hide_seconds: u32,
+    pub chunk_target: usize,
+    pub chunk_max: usize,
+    pub idle_seconds: u64,
 }
 
 impl Worker {
     pub fn timeouts(limits: &Limits) -> (Duration, Duration) {
         (
             Duration::from_secs(limits.parse_seconds + 30),
-            Duration::from_secs((limits.job_lease_seconds as u64 / 4).max(1)),
+            Duration::from_secs(limits.job_renew_seconds),
         )
     }
 
@@ -116,7 +120,7 @@ impl Worker {
     async fn ingest(&self, lease: &str, source: Uuid) -> Result<()> {
         self.call(lease, "SELECT ingest_start()").await?;
         let mut tx = db::as_lease(&self.db, lease).await?;
-        let (parsed,): (bool,) = sqlx::query_as("SELECT parsed FROM source WHERE id = $1")
+        let (parsed,): (bool,) = sqlx::query_as("SELECT parsed FROM job WHERE source_id = $1")
             .bind(source)
             .fetch_one(&mut *tx)
             .await?;
@@ -162,7 +166,7 @@ impl Worker {
             .bind(&page.text)
             .execute(&mut *tx)
             .await?;
-            for body in crate::chunking::chunk(&page.text) {
+            for body in crate::chunking::chunk(&page.text, self.chunk_target, self.chunk_max) {
                 sqlx::query(
                     "INSERT INTO chunk (account_id, notebook_id, source_id, seq, page, body)
                      VALUES ($1, $2, $3, $4, $5, $6)",
@@ -178,9 +182,13 @@ impl Worker {
                 seq += 1;
             }
         }
-        sqlx::query("UPDATE source SET parsed = true, pages = $2, chunks_total = $3, chunks_embedded = 0 WHERE id = $1")
+        sqlx::query("UPDATE source SET pages = $2 WHERE id = $1")
             .bind(source)
             .bind(parsed.pages.len() as i32)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE job SET parsed = true, chunks_total = $2, chunks_embedded = 0 WHERE source_id = $1")
+            .bind(source)
             .bind(seq)
             .execute(&mut *tx)
             .await?;
@@ -192,26 +200,23 @@ impl Worker {
     async fn embed_remaining(&self, lease: &str, source: Uuid) -> Result<()> {
         loop {
             let mut tx = db::as_lease(&self.db, lease).await?;
-            let batch: Vec<(Uuid, String, String)> = sqlx::query_as(
-                "SELECT c.id, s.title, c.body FROM chunk c JOIN source s ON s.id = c.source_id
-                 WHERE c.source_id = $1 AND c.embedding IS NULL ORDER BY c.seq LIMIT $2",
+            let batch: Vec<(Uuid, String)> = sqlx::query_as(
+                "SELECT id, body FROM chunk WHERE source_id = $1 AND embedding IS NULL ORDER BY seq LIMIT $2",
             )
             .bind(source)
-            .bind(BATCH)
+            .bind(self.embed_batch)
             .fetch_all(&mut *tx)
             .await?;
             drop(tx);
             if batch.is_empty() {
                 return Ok(());
             }
-            let inputs: Vec<String> = batch
-                .iter()
-                .map(|(_, title, body)| format!("{}{title}\n{body}", self.document_prefix))
-                .collect();
-            let vectors = self.embedder.embed(&inputs, Duration::from_secs(120)).await?;
+            let inputs: Vec<String> =
+                batch.iter().map(|(_, body)| format!("{}{body}", self.document_prefix)).collect();
+            let vectors = self.embedder.embed(&inputs, self.embed_timeout).await?;
             let mut tx = db::as_lease(&self.db, lease).await?;
             sqlx::query("SELECT hold_lease()").execute(&mut *tx).await?;
-            for ((id, _, _), vector) in batch.iter().zip(&vectors) {
+            for ((id, _), vector) in batch.iter().zip(&vectors) {
                 sqlx::query("UPDATE chunk SET embedding = $2::vector, embedding_model = $3 WHERE id = $1")
                     .bind(id)
                     .bind(vector_text(vector))
@@ -220,8 +225,8 @@ impl Worker {
                     .await?;
             }
             sqlx::query(
-                "UPDATE source SET chunks_embedded =
-                 (SELECT count(*) FROM chunk WHERE source_id = $1 AND embedding IS NOT NULL) WHERE id = $1",
+                "UPDATE job SET chunks_embedded =
+                 (SELECT count(*) FROM chunk WHERE source_id = $1 AND embedding IS NOT NULL) WHERE source_id = $1",
             )
             .bind(source)
             .execute(&mut *tx)
@@ -235,7 +240,7 @@ impl Worker {
     pub async fn run_forever(&self, drain: bool, stop: Shutdown) {
         while !stop.requested() {
             let received = tokio::select! {
-                r = self.queue.receive(30) => r,
+                r = self.queue.receive(self.queue_hide_seconds) => r,
                 () = stop.wait() => return,
             };
             let message = received.unwrap_or_else(|e| {
@@ -260,7 +265,7 @@ impl Worker {
             }
             if message.is_none() {
                 tokio::select! {
-                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    () = tokio::time::sleep(Duration::from_secs(self.idle_seconds)) => {}
                     () = stop.wait() => {}
                 }
             }

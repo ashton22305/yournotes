@@ -21,7 +21,6 @@ export type Message = {
   claims: Claim[];
   citations: Citation[];
   incomplete: boolean;
-  files_not_ready: string[];
 };
 export type Model = {
   id: string;
@@ -29,6 +28,7 @@ export type Model = {
   base_url: string;
   model: string;
   context_size: number;
+  capabilities: { vision: boolean; reasoning: boolean };
   has_key: boolean;
   revision: number;
 };
@@ -42,6 +42,8 @@ export type ModelInput = {
   base_url: string;
   model: string;
   context_size: number;
+  vision: boolean;
+  reasoning: boolean;
   key?: string;
   revision?: number;
 };

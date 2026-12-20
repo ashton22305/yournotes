@@ -13,11 +13,20 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
+/// When a page is flagged as possibly holding more than its text.
+#[derive(Clone, Copy)]
+pub struct Flags {
+    pub min_chars: usize,
+    pub unreadable_percent: usize,
+    pub image_percent: f32,
+}
+
 pub struct Parser {
     pub timeout: Duration,
     pub memory_mb: u64,
     pub max_pages: u32,
     pub max_text_bytes: u64,
+    pub flags: Flags,
     pub max_file_bytes: usize,
     /// One file at a time keeps memory bounded.
     pub slot: tokio::sync::Semaphore,
@@ -30,6 +39,14 @@ pub fn router(state: Arc<Parser>) -> Router {
         .with_state(state)
 }
 
+/// The child crashed, ran out of memory or time, or said nothing on this file: the file's fault,
+/// final, in a student's words. (Waiting for the parser's one slot is not.)
+fn file_failed(detail: &str) -> Error {
+    let mut e = Error::invalid("This file couldn't be processed. Try uploading it again.");
+    e.detail = detail.into();
+    e
+}
+
 async fn parse(State(app): State<Arc<Parser>>, file: Bytes) -> Result<Json<Parsed>> {
     let _slot = app.slot.acquire().await.map_err(Error::internal)?;
     let own = std::env::current_exe().map_err(Error::internal)?;
@@ -38,7 +55,14 @@ async fn parse(State(app): State<Arc<Parser>>, file: Bytes) -> Result<Json<Parse
         .arg(format!("--as={}", app.memory_mb * 1024 * 1024))
         .arg("--")
         .arg(own)
-        .args(["child", &app.max_pages.to_string(), &app.max_text_bytes.to_string()])
+        .args([
+            "child".to_owned(),
+            app.max_pages.to_string(),
+            app.max_text_bytes.to_string(),
+            app.flags.min_chars.to_string(),
+            app.flags.unreadable_percent.to_string(),
+            app.flags.image_percent.to_string(),
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -55,20 +79,20 @@ async fn parse(State(app): State<Arc<Parser>>, file: Bytes) -> Result<Json<Parse
     };
     let output = tokio::time::timeout(app.timeout, run)
         .await
-        .map_err(|_| Error::internal("parsing took too long"))?
+        .map_err(|_| file_failed("parsing took too long"))?
         .map_err(Error::internal)?;
     if !output.status.success() {
-        return Err(Error::internal(format!("the parser child ended with {}", output.status)));
+        return Err(file_failed(&format!("the parser child ended with {}", output.status)));
     }
     match serde_json::from_slice::<std::result::Result<Parsed, String>>(&output.stdout) {
         Ok(Ok(parsed)) => Ok(Json(parsed)),
         Ok(Err(reason)) => Err(Error::invalid(reason)),
-        Err(_) => Err(Error::internal("the parser child wrote nothing usable")),
+        Err(_) => Err(file_failed("the parser child wrote nothing usable")),
     }
 }
 
 /// Runs in the child. `Err` is a reason about the file, in a student's words.
-pub fn read_pdf(bytes: &[u8], max_pages: u32, max_text_bytes: u64) -> std::result::Result<Parsed, String> {
+pub fn read_pdf(bytes: &[u8], max_pages: u32, max_text_bytes: u64, flags: Flags) -> std::result::Result<Parsed, String> {
     let dir = std::env::var("PDFIUM_DIR").unwrap_or_else(|_| "/usr/local/lib".into());
     let bindings = Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path(&dir))
         .expect("the PDFium library is installed");
@@ -93,14 +117,14 @@ pub fn read_pdf(bytes: &[u8], max_pages: u32, max_text_bytes: u64) -> std::resul
         let area = page.width().value * page.height().value;
         let large_image = page.objects().iter().any(|object| {
             object.as_image_object().is_some()
-                && object.bounds().is_ok_and(|b| b.width().value * b.height().value > area / 2.0)
+                && object.bounds().is_ok_and(|b| b.width().value * b.height().value > area * flags.image_percent / 100.0)
         });
         let chars = text.chars().count();
         let unreadable = text
             .chars()
             .filter(|&c| c == '\u{fffd}' || ('\u{e000}'..='\u{f8ff}').contains(&c))
             .count();
-        let flagged = chars < 50 || unreadable * 20 > chars || large_image;
+        let flagged = chars < flags.min_chars || unreadable * 100 > chars * flags.unreadable_percent || large_image;
         pages.push(Page { text, flagged });
     }
     Ok(Parsed { producer: "pdfium".into(), pages })

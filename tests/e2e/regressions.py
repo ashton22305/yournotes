@@ -78,7 +78,7 @@ def two_people_can_use_the_shared_model_at_once(admin):
 def a_reasoning_model_can_be_added_and_used(admin):
     person, email, _, conversation = student(admin, "reasoning")
     compose("run", "--rm", "migrate", "migrate", "grant", email, "fake", "8080")
-    own = person.call("POST", "/api/endpoints", {**MODEL, "name": "mine", "model": "fake-reasoning"}, expect=201)
+    own = person.call("POST", "/api/endpoints", {**MODEL, "name": "mine", "model": "fake-reasoning", "reasoning": True}, expect=201)
     person.call("PUT", "/api/endpoints/choice", {"choice": own["id"]}, expect=204)
     kind, result = person.ask(conversation, "Where does aerobic respiration happen?")
     check(kind == "result" and result["messages"][1]["outcome"] == "answered", f"answer: {result}")
@@ -167,10 +167,11 @@ def abandoned_uploads_free_their_slots(admin):
     check(left == "0", f"{left} abandoned uploads still hold a slot")
 
 
-def use_own(admin, name, model):
+def use_own(admin, name, model, reasoning=False):
     person, email, _, conversation = student(admin, name)
     compose("run", "--rm", "migrate", "migrate", "grant", email, "fake", "8080")
-    own = person.call("POST", "/api/endpoints", {**MODEL, "name": "mine", "model": model, "context_size": 8192},
+    own = person.call("POST", "/api/endpoints", {**MODEL, "name": "mine", "model": model, "context_size": 8192,
+                       "reasoning": reasoning},
                       expect=201)
     person.call("PUT", "/api/endpoints/choice", {"choice": own["id"]}, expect=204)
     kind, result = person.ask(conversation, "Where does aerobic respiration happen?")
@@ -179,12 +180,12 @@ def use_own(admin, name, model):
 
 
 def a_model_that_thinks_within_the_usual_settings_can_answer(admin):
-    own = use_own(admin, "thinker", "fake-thinker")
-    check(own["capabilities"]["json_schema"], "schema support was missed")
+    own = use_own(admin, "thinker", "fake-thinker", reasoning=True)
+    check(own["capabilities"]["reasoning"], "the reasoning setting was lost")
 
 
 def a_small_reasoning_model_is_not_overfilled(admin):
-    use_own(admin, "small", "fake-small-reasoning")
+    use_own(admin, "small", "fake-small-reasoning", reasoning=True)
 
 
 def main():

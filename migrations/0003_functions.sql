@@ -119,8 +119,13 @@ END $$;
 -- Deletes lock jobs before what they reach, the same order as the worker, so they cannot deadlock.
 CREATE FUNCTION delete_source(p_source uuid) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
-DECLARE uid uuid := public.caller();
+DECLARE uid uuid := public.caller(); book uuid;
 BEGIN
+  -- The documented lock order: user_lock, notebook, job, source.
+  PERFORM 1 FROM public.user_lock WHERE account_id = uid FOR UPDATE;
+  SELECT notebook_id INTO book FROM public.source WHERE id = p_source AND account_id = uid;
+  IF book IS NULL THEN RAISE EXCEPTION 'no such file' USING ERRCODE = 'YN007'; END IF;
+  PERFORM 1 FROM public.notebook WHERE id = book AND account_id = uid FOR KEY SHARE;
   PERFORM 1 FROM public.job WHERE source_id = p_source AND account_id = uid ORDER BY id FOR UPDATE;
   DELETE FROM public.source WHERE id = p_source AND account_id = uid;
   IF NOT FOUND THEN RAISE EXCEPTION 'no such file' USING ERRCODE = 'YN007'; END IF;
@@ -131,6 +136,7 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp 
 DECLARE uid uuid := public.caller();
 BEGIN
   -- Holding the notebook stops new uploads and jobs in it.
+  PERFORM 1 FROM public.user_lock WHERE account_id = uid FOR UPDATE;
   PERFORM 1 FROM public.notebook WHERE id = p_notebook AND account_id = uid FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'no such notebook' USING ERRCODE = 'YN007'; END IF;
   PERFORM 1 FROM public.job WHERE notebook_id = p_notebook ORDER BY id FOR UPDATE;
@@ -163,8 +169,10 @@ CREATE FUNCTION failed_wording() RETURNS text LANGUAGE sql IMMUTABLE AS
   $$ SELECT 'This file couldn''t be processed. Try uploading it again.' $$;
 
 CREATE FUNCTION backoff(n integer) RETURNS interval
-LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
-  SELECT make_interval(secs => least(5 * power(2, least(greatest(n, 0), 16)), 300))
+LANGUAGE sql STABLE SET search_path = pg_catalog, public, pg_temp AS $$
+  SELECT make_interval(secs => least(s.backoff_base_seconds * power(2, least(greatest(n, 0), 16)),
+                                     s.backoff_max_seconds))
+  FROM public.settings s
 $$;
 
 CREATE FUNCTION fail_job(p_job uuid, p_reason text) RETURNS void
@@ -172,7 +180,8 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $
   UPDATE public.source SET status = 'failed', error = p_reason
   WHERE id = (SELECT source_id FROM public.job WHERE id = p_job)
     AND status IN ('queued', 'processing');
-  UPDATE public.job SET state = 'failed', lease_hash = NULL, lease_until = NULL WHERE id = p_job;
+  UPDATE public.job SET state = 'failed', error = p_reason, lease_hash = NULL, lease_until = NULL
+  WHERE id = p_job;
 $$;
 
 -- Fair by user (fewest running first), at most jobs_per_user each. A job whose worker stopped
@@ -189,7 +198,7 @@ BEGIN
         OR (c.state = 'running' AND c.lease_until <= now()))
     ORDER BY (SELECT count(*) FROM public.job r WHERE r.account_id = c.account_id
               AND r.state = 'running' AND r.lease_until > now()), c.run_after, c.id
-    LIMIT 32
+    LIMIT cfg.claim_candidates
   LOOP
     PERFORM 1 FROM public.user_lock WHERE account_id = cand.account_id FOR UPDATE SKIP LOCKED;
     CONTINUE WHEN NOT FOUND;
@@ -289,15 +298,19 @@ END $$;
 
 -- ---- maintenance (the worker role, without a lease)
 
--- Uploads idle for an hour, and accounts deleted more than 30 days ago.
+-- Uploads with no activity for a while, accounts deleted long enough ago, expired sessions and
+-- old usage records. How long is in settings.
 CREATE FUNCTION sweep() RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE cfg public.settings;
 BEGIN
   IF session_user <> 'worker' THEN RAISE EXCEPTION 'worker only' USING ERRCODE = '42501'; END IF;
-  DELETE FROM public.source WHERE status = 'uploading' AND created_at < now() - interval '1 hour';
-  DELETE FROM public.account WHERE deleted_at < now() - interval '30 days';
+  SELECT * INTO cfg FROM public.settings;
+  DELETE FROM public.source WHERE status = 'uploading'
+    AND touched_at < now() - make_interval(secs => cfg.upload_abandon_seconds);
+  DELETE FROM public.account WHERE deleted_at < now() - make_interval(days => cfg.deletion_days);
   DELETE FROM public.session WHERE expires_at < now();
-  DELETE FROM public.shared_usage WHERE used_at < now() - interval '2 days';
+  DELETE FROM public.shared_usage WHERE used_at < now() - make_interval(days => cfg.usage_keep_days);
 END $$;
 
 -- Jobs whose queue message may have been lost.

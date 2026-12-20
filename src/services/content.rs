@@ -14,12 +14,8 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use std::time::Duration;
 use uuid::Uuid;
 
-const BLOCK: usize = 4 * 1024 * 1024;
-/// An upload that sends nothing for this long is abandoned.
-const IDLE: Duration = Duration::from_secs(60);
 
 pub fn routes() -> Router<Arc<Api>> {
     Router::new()
@@ -31,6 +27,7 @@ pub fn routes() -> Router<Arc<Api>> {
         )
         .route("/api/sources/{id}", get(file).patch(change_file).delete(delete_file))
         .route("/api/sources/{id}/original", get(original))
+        .route("/api/settings", get(settings))
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -47,6 +44,13 @@ const NOTEBOOK: &str = "SELECT id, name, created_at AS created FROM notebook";
 #[serde(deny_unknown_fields)]
 struct Named {
     name: String,
+}
+
+/// The few numbers the browser needs from the configuration.
+async fn settings(State(app): State<Arc<Api>>, Session(token): Session) -> Result<Json<serde_json::Value>> {
+    let mut tx = db::as_session(&app.db, &token).await?;
+    app.signed_in(&mut tx).await?;
+    Ok(Json(serde_json::json!({"file_poll_seconds": app.limits.file_poll_seconds})))
 }
 
 async fn list_notebooks(State(app): State<Arc<Api>>, Session(token): Session) -> Result<Json<Vec<Notebook>>> {
@@ -82,7 +86,7 @@ async fn add_notebook(
     Session(token): Session,
     Body(body): Body<Named>,
 ) -> Result<(StatusCode, Json<Notebook>)> {
-    let name = clean_line(&body.name, 200)?;
+    let name = clean_line(&body.name, app.limits.name_chars)?;
     let mut tx = db::as_session(&app.db, &token).await?;
     let me = app.signed_in(&mut tx).await?;
     let (id,): (Uuid,) = sqlx::query_as("INSERT INTO notebook (account_id, name) VALUES ($1, $2) RETURNING id")
@@ -101,7 +105,7 @@ async fn rename_notebook(
     Path(id): Path<Uuid>,
     Body(body): Body<Named>,
 ) -> Result<Json<Notebook>> {
-    let name = clean_line(&body.name, 200)?;
+    let name = clean_line(&body.name, app.limits.name_chars)?;
     let mut tx = db::as_session(&app.db, &token).await?;
     app.signed_in(&mut tx).await?;
     sqlx::query("UPDATE notebook SET name = $2 WHERE id = $1").bind(id).bind(name).execute(&mut *tx).await?;
@@ -187,11 +191,13 @@ impl From<FileRow> for FileView {
     }
 }
 
-const FILE: &str = "SELECT id, notebook_id, title, label, media_type, size_bytes, status, error, pages, parsed,
-    chunks_total, chunks_embedded, created_at FROM source";
+const FILE: &str = "SELECT s.id, s.notebook_id, s.title, s.label, s.media_type, s.size_bytes, s.status, s.error,
+    s.pages, coalesce(j.parsed, false) AS parsed, coalesce(j.chunks_total, 0) AS chunks_total,
+    coalesce(j.chunks_embedded, 0) AS chunks_embedded, s.created_at
+    FROM source s LEFT JOIN job j ON j.source_id = s.id";
 
 async fn read_file(tx: &mut Tx, id: Uuid) -> Result<FileView> {
-    let row: Option<FileRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("{FILE} WHERE id = $1")))
+    let row: Option<FileRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("{FILE} WHERE s.id = $1")))
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?;
@@ -209,7 +215,7 @@ async fn list_files(State(app): State<Arc<Api>>, Session(token): Session, Path(n
     app.signed_in(&mut tx).await?;
     find_notebook(&mut tx, notebook).await?;
     let rows: Vec<FileRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{FILE} WHERE notebook_id = $1 AND status <> 'uploading' ORDER BY created_at"
+        "{FILE} WHERE s.notebook_id = $1 AND s.status <> 'uploading' ORDER BY s.created_at"
     )))
     .bind(notebook)
     .fetch_all(&mut *tx)
@@ -231,9 +237,13 @@ async fn change_file(
     Path(id): Path<Uuid>,
     Body(body): Body<FileChange>,
 ) -> Result<Json<FileView>> {
-    let title = body.title.map(|t| clean_line(&t, 200)).transpose()?;
+    let title = body.title.map(|t| clean_line(&t, app.limits.name_chars)).transpose()?;
     let relabel = body.label.is_some();
-    let label = body.label.filter(|l| !l.trim().is_empty()).map(|l| clean_line(&l, 100)).transpose()?;
+    let label = body
+        .label
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| clean_line(&l, app.limits.label_chars))
+        .transpose()?;
     let mut tx = db::as_session(&app.db, &token).await?;
     app.signed_in(&mut tx).await?;
     sqlx::query("UPDATE source SET title = coalesce($2, title), label = CASE WHEN $3 THEN $4 ELSE label END WHERE id = $1")
@@ -262,7 +272,7 @@ async fn upload(
     Query(q): Query<Upload>,
     request: Request,
 ) -> Result<(StatusCode, Json<FileView>)> {
-    let title = clean_line(&q.filename, 200)?;
+    let title = clean_line(&q.filename, app.limits.name_chars)?;
     let declared = request.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
     if declared.is_some_and(|n| n > app.max_file_bytes) {
         return Err(Error::too_large());
@@ -292,15 +302,34 @@ async fn upload(
     Ok((StatusCode::ACCEPTED, Json(view)))
 }
 
+/// Still alive: only an upload with no activity is swept.
+async fn touch(pool: &sqlx::PgPool, token: &str, id: Uuid) -> Result<()> {
+    let mut tx = db::as_session(pool, token).await?;
+    sqlx::query("UPDATE source SET touched_at = now() WHERE id = $1 AND status = 'uploading'")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn receive(app: &Api, token: &str, id: Uuid, request: Request) -> Result<(Uuid, FileView)> {
     let mut body = request.into_body().into_data_stream();
     let (mut buffer, mut hash, mut size, mut blocks) = (BytesMut::new(), Sha256::new(), 0u64, 0u32);
     let mut checked = false;
+    let block_size = app.limits.upload_block_bytes();
+    let stall = std::time::Duration::from_secs(app.limits.upload_stall_seconds);
+    let mut last_touch = std::time::Instant::now();
     loop {
-        let part = tokio::time::timeout(IDLE, body.next())
+        let part = tokio::time::timeout(stall, body.next())
             .await
             .map_err(|_| Error::invalid("The upload stalled. Try again."))?;
         let end = part.is_none();
+        // A slow trickle is still life: show it at least as often as the stall limit.
+        if last_touch.elapsed() >= stall {
+            touch(&app.db, token, id).await?;
+            last_touch = std::time::Instant::now();
+        }
         if let Some(part) = part {
             let part = part.map_err(|_| Error::invalid("The upload was interrupted."))?;
             size += part.len() as u64;
@@ -316,10 +345,12 @@ async fn receive(app: &Api, token: &str, id: Uuid, request: Request) -> Result<(
             }
             checked = true;
         }
-        while buffer.len() >= BLOCK || (end && !buffer.is_empty()) {
-            let block = buffer.split_to(buffer.len().min(BLOCK)).freeze();
+        while buffer.len() >= block_size || (end && !buffer.is_empty()) {
+            let block = buffer.split_to(buffer.len().min(block_size)).freeze();
             app.blobs.put_block(&id.to_string(), blocks, block).await?;
             blocks += 1;
+            touch(&app.db, token, id).await?;
+            last_touch = std::time::Instant::now();
         }
         if end {
             break;

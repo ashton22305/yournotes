@@ -35,7 +35,7 @@
 
 <h1>Notebooks</h1>
 <form class="row" onsubmit={add}>
-  <label class="grow">Name <input bind:value={name} required maxlength="200" /></label>
+  <label class="grow">Name <input bind:value={name} required /></label>
   <button class="primary">New notebook</button>
 </form>
 {#if error}<p class="error" role="alert">{error}</p>{/if}

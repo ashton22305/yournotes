@@ -3,9 +3,6 @@
 
 use unicode_normalization::UnicodeNormalization;
 
-/// A quote shorter than this must be a whole line with real content.
-const SHORT: usize = 15;
-
 #[derive(Clone, Copy)]
 struct Unit {
     c: char,
@@ -162,8 +159,8 @@ fn ends_cleanly(text: &[Unit], end: usize) -> bool {
     !(last_numeric && i == end && digits_from(text, i + 1) == 3)
 }
 
-/// An equation, or a word of six letters or more.
-fn substantial(wanted: &[char]) -> bool {
+/// An equation, or a word of `letters` letters or more.
+fn substantial(wanted: &[char], letters: usize) -> bool {
     let equation = wanted.iter().position(|&c| c == '=').is_some_and(|k| {
         wanted[..k].iter().any(|c| c.is_alphanumeric()) && wanted[k..].iter().any(|c| c.is_alphanumeric())
     });
@@ -171,17 +168,33 @@ fn substantial(wanted: &[char]) -> bool {
     equation
         || wanted.iter().any(|c| {
             run = if c.is_alphabetic() { run + 1 } else { 0 };
-            run >= 6
+            run >= letters
         })
 }
 
-pub fn found_in(passage: &str, quote: &str) -> bool {
-    if quote.len() > 8000 {
+/// The numbers of the quote check, from the configuration.
+#[derive(Clone, Copy)]
+pub struct Quote {
+    /// A quote shorter than this must be a whole line with real content...
+    pub short: usize,
+    /// ...an equation, or a word of this many letters.
+    pub word_letters: usize,
+    /// A longer quote is refused.
+    pub max_chars: usize,
+    /// A quote with fewer letters and digits than this is refused, however long.
+    pub min_alphanumeric: usize,
+}
+
+/// `short` is the length under which a quote must be a whole line with real content: an equation,
+/// or a word of `word_letters` letters or more.
+pub fn found_in(passage: &str, quote: &str, limits: Quote) -> bool {
+    let Quote { short, word_letters, max_chars, min_alphanumeric } = limits;
+    if quote.chars().count() > max_chars {
         return false;
     }
     let wanted = quote_chars(quote);
-    let short = wanted.len() < SHORT;
-    if wanted.iter().filter(|c| c.is_alphanumeric()).count() < 3 || (short && !substantial(&wanted)) {
+    let short = wanted.len() < short;
+    if wanted.iter().filter(|c| c.is_alphanumeric()).count() < min_alphanumeric || (short && !substantial(&wanted, word_letters)) {
         return false;
     }
     let text = units(passage);
@@ -203,7 +216,11 @@ pub fn found_in(passage: &str, quote: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::found_in;
+    use super::{Quote, found_in as check};
+
+    fn found_in(passage: &str, quote: &str) -> bool {
+        check(passage, quote, Quote { short: 15, word_letters: 6, max_chars: 8000, min_alphanumeric: 3 })
+    }
 
     const TEXT: &str = "Mitosis\nCells divide in four phases.\nThe photo-\nsynthesis rate is well-\nknown.";
 
@@ -252,5 +269,15 @@ mod tests {
         assert!(!found_in("Cells have a nucleus inside.", "nucleus"));
         assert!(found_in("Parts\nnucleus\nmembrane", "nucleus"));
         assert!(!found_in("a\nthe\nb", "the"));
+    }
+
+    #[test]
+    fn a_quote_must_hold_real_content_and_not_be_endless() {
+        let passage = "----- a -----\nCells divide in four phases of growth.\n";
+        assert!(!found_in(passage, "----- a -----"), "dashes around one letter");
+        let long = "Cells divide in four phases of growth. ".repeat(300);
+        let limits = Quote { short: 15, word_letters: 6, max_chars: 100, min_alphanumeric: 3 };
+        assert!(!check(&long, &long, limits), "too long");
+        assert!(check(passage, "Cells divide in four phases of growth.", limits));
     }
 }

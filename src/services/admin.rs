@@ -15,6 +15,8 @@ use uuid::Uuid;
 
 pub struct Admin {
     pub db: PgPool,
+    pub email_chars: usize,
+    pub password_chars: usize,
     pub directory: Directory,
 }
 
@@ -32,6 +34,7 @@ async fn admin(app: &Admin, token: &str) -> Result<(Tx, Uuid)> {
         .fetch_one(&mut *tx)
         .await?;
     let id = id.ok_or_else(Error::unauthenticated)?;
+    crate::log::set_account(id);
     if !recent {
         return Err(Error::forbidden("Sign out and in again to use the admin dashboard."));
     }
@@ -77,14 +80,14 @@ struct NewAccount {
     email: String,
 }
 
-fn temporary_password() -> String {
+fn temporary_password(chars: usize) -> String {
     // Upper, lower, digit and symbol, as Entra requires, then 96 random bits.
-    format!("Aa1-{}", &crate::web::new_token()[..24])
+    format!("Aa1-{}", &crate::web::new_token()[..chars])
 }
 
-fn clean_email(email: &str) -> Result<String> {
+fn clean_email(email: &str, max: usize) -> Result<String> {
     let email = email.trim().to_lowercase();
-    let ok = email.len() <= 254
+    let ok = email.len() <= max
         && email.split_once('@').is_some_and(|(name, domain)| !name.is_empty() && domain.contains('.'))
         && !email.chars().any(|c| c.is_whitespace() || c.is_control());
     ok.then_some(email).ok_or_else(|| Error::invalid("Enter an email address."))
@@ -95,9 +98,9 @@ async fn add(
     Session(token): Session,
     Body(new): Body<NewAccount>,
 ) -> Result<(StatusCode, Json<serde_json::Value>)> {
-    let email = clean_email(&new.email)?;
+    let email = clean_email(&new.email, app.email_chars)?;
     let (mut tx, me) = admin(&app, &token).await?;
-    let password = temporary_password();
+    let password = temporary_password(app.password_chars);
     let oid = app.directory.create(&email, &password).await?;
     let saved: Result<(Uuid,)> = sqlx::query_as("INSERT INTO account (entra_oid, email) VALUES ($1, $2) RETURNING id")
         .bind(&oid)

@@ -1,6 +1,7 @@
 //! api: your notebooks, files and questions. It never holds a model key, creates a session or
 //! claims a job.
 
+use crate::config::Limits;
 use crate::db::Tx;
 use crate::error::{Error, Result};
 use crate::llm::Embedder;
@@ -12,6 +13,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 pub struct Api {
+    pub limits: Limits,
     pub db: PgPool,
     pub blobs: Blobs,
     pub queue: Queue,
@@ -30,7 +32,9 @@ impl Api {
     /// The signed-in account, which only the database can say.
     pub async fn signed_in(&self, tx: &mut Tx) -> Result<Uuid> {
         let (id,): (Option<Uuid>,) = sqlx::query_as("SELECT current_account()").fetch_one(&mut **tx).await?;
-        id.ok_or_else(Error::unauthenticated)
+        let id = id.ok_or_else(Error::unauthenticated)?;
+        crate::log::set_account(id);
+        Ok(id)
     }
 }
 

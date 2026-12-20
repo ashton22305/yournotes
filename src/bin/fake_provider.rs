@@ -148,7 +148,7 @@ async fn embeddings(Json(body): Json<Value>) -> Json<Value> {
     Json(json!({"data": data}))
 }
 
-/// Recognises our four prompts by their input. A draft quotes the line that shares the most words
+/// Recognises our prompts by their input. A draft quotes the line that shares the most words
 /// with the question.
 async fn chat(Json(body): Json<Value>) -> Response {
     // Behaves like a reasoning model, which refuses these two settings.
@@ -184,8 +184,6 @@ async fn chat(Json(body): Json<Value>) -> Response {
     let reply = if let Some(claims) = input["claims"].as_array() {
         let verdicts: Vec<_> = claims.iter().map(|c| json!({"id": c["id"], "supported": true})).collect();
         json!({"verdicts": verdicts})
-    } else if input.get("conversation").is_some() {
-        json!({"question": input["question"]})
     } else if input.get("failed_claims").is_some() {
         json!({"answerable": "full", "claims": []})
     } else if let Some(passages) = input["passages"].as_array() {
@@ -201,8 +199,6 @@ async fn chat(Json(body): Json<Value>) -> Response {
                 "kind": "stated", "steps": [], "citations": [{"evidence": id, "quote": line}]}]}),
             _ => json!({"answerable": "none", "claims": []}),
         }
-    } else if last.contains("{\"ok\": true}") {
-        json!({"ok": true})
     } else {
         json!("OK")
     };

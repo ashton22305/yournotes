@@ -20,6 +20,7 @@
   let askError = $state<ApiError | null>(null);
   let pageError = $state('');
   let uploading = $state<string[]>([]);
+  let pollSeconds = $state(3);
 
   const states = { uploading: 'Uploading', queued: 'Waiting', processing: 'Reading', ready: 'Ready', failed: '' };
   const busy = $derived(files.some((f) => f.status === 'queued' || f.status === 'processing'));
@@ -30,6 +31,7 @@
   }
   async function load() {
     try {
+      pollSeconds = (await api<{ file_poll_seconds: number }>('GET', '/api/settings')).file_poll_seconds;
       notebook = await api('GET', `/api/notebooks/${id}`);
       await loadFiles();
       conversations = await api('GET', `/api/notebooks/${id}/conversations`);
@@ -49,7 +51,7 @@
   // While any file is being processed, look again every few seconds.
   $effect(() => {
     if (!busy) return;
-    const timer = setInterval(() => loadFiles().catch(() => {}), 3000);
+    const timer = setInterval(() => loadFiles().catch(() => {}), pollSeconds * 1000);
     return () => clearInterval(timer);
   });
 
@@ -114,8 +116,7 @@
       }
       const saved = await ask(current, question, (p: Stage) => {
         working =
-          p.stage === 'understanding' ? 'Reading your question'
-          : p.stage === 'reading' ? `Reading ${p.count} passages`
+          p.stage === 'reading' ? `Reading ${p.count} passages`
           : p.stage === 'checking' ? `Checking ${p.count} claims`
           : p.stage === 'repairing' ? `Rechecking ${p.count} claims`
           : 'Searching your files';
@@ -205,7 +206,6 @@
             <textarea
               bind:value={question}
               rows="3"
-              maxlength="2000"
               required
               onkeydown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) submit(e);

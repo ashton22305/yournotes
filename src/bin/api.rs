@@ -9,8 +9,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let origin = config::env("PUBLIC_ORIGIN");
     let limits = config::Limits::load();
     let (blobs, queue) = storage::from_env()?;
+    let body_limit = limits.json_body_bytes();
     let state = Arc::new(Api {
-        db: db::pool(&config::env("DATABASE_URL"), 16)?,
+        limits: limits.clone(),
+        db: db::pool(&config::env("DATABASE_URL"), config::Limits::load().db_connections_api)?,
         blobs,
         queue,
         embedder: Embedder::from_env(),
@@ -23,6 +25,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         query_prefix: limits.embed_query_prefix,
         min_similarity: limits.min_similarity,
     });
-    web::serve(&config::env_or("LISTEN", "0.0.0.0:8080"), web::service(router(state), Some(&origin))).await?;
+    web::serve(&config::env_or("LISTEN", "0.0.0.0:8080"), web::service(router(state), Some(&origin), body_limit)).await?;
     Ok(())
 }

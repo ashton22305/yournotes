@@ -35,6 +35,3 @@
     {/if}
   {/each}
 {/if}
-{#if answer.files_not_ready.length}
-  <p class="secondary">Not ready yet, so not used: {answer.files_not_ready.join(', ')}.</p>
-{/if}

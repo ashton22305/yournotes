@@ -22,6 +22,8 @@ pub struct Auth {
     /// The public origin, such as `https://localhost:8443`.
     pub origin: String,
     pub session_days: u32,
+    /// How long the browser has to come back from the sign-in provider.
+    pub signin_seconds: u64,
 }
 
 impl Auth {
@@ -50,7 +52,7 @@ fn hash(token: &str) -> Vec<u8> {
 async fn login(State(app): State<Arc<Auth>>) -> Result<Response> {
     let (state, nonce, verifier) = (new_token(), new_token(), new_token());
     let url = app.provider.authorize_url(&app.redirect_uri(), &state, &nonce, &verifier).await?;
-    let remember = set_cookie(LOGIN_COOKIE, &format!("{state}.{nonce}.{verifier}"), 600);
+    let remember = set_cookie(LOGIN_COOKIE, &format!("{state}.{nonce}.{verifier}"), app.signin_seconds);
     Ok((AppendHeaders([(header::SET_COOKIE, remember)]), Redirect::to(&url)).into_response())
 }
 
@@ -74,14 +76,20 @@ async fn callback(State(app): State<Arc<Auth>>, headers: HeaderMap, Query(q): Qu
     let who = app.provider.redeem(&code, &app.redirect_uri(), nonce, verifier).await?;
 
     // The first sign-in creates the local record.
-    let (id,): (uuid::Uuid,) = sqlx::query_as(
+    let (id, blocked): (uuid::Uuid, bool) = sqlx::query_as(
         "INSERT INTO account (entra_oid, email) VALUES ($1, $2)
-         ON CONFLICT (entra_oid) DO UPDATE SET email = excluded.email RETURNING id",
+         ON CONFLICT (entra_oid) DO UPDATE SET email = excluded.email
+         RETURNING id, blocked_at IS NOT NULL OR deleted_at IS NOT NULL",
     )
     .bind(&who.oid)
     .bind(&who.email)
     .fetch_one(&app.db)
     .await?;
+    // A disabled or deleted account gets no session at all.
+    if blocked {
+        return Err(Error::forbidden("This account is disabled."));
+    }
+    crate::log::set_account(id);
     let token = new_token();
     let seconds = u64::from(app.session_days) * 86_400;
     sqlx::query(
@@ -114,6 +122,7 @@ async fn me(State(app): State<Arc<Auth>>, Session(token): Session) -> Result<Jso
     .fetch_optional(&mut *tx)
     .await?;
     let (id, email, is_admin) = found.ok_or_else(Error::unauthenticated)?;
+    crate::log::set_account(id);
     Ok(Json(serde_json::json!({"id": id, "email": email, "is_admin": is_admin})))
 }
 

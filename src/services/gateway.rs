@@ -19,24 +19,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 const REFUSED: &str = "The model refused the request.";
-/// Models that think spend part of their reply allowance on it, so they are given room.
-const REASONING_HEADROOM: u32 = 8000;
 
 pub struct Gateway {
     pub db: PgPool,
     pub vault: Vault,
     pub blocked: Vec<Range>,
-    pub call_timeout: Duration,
-    pub wait_timeout: Duration,
-    pub tokens_per_5h: i64,
-    pub tokens_per_day: i64,
-    pub shared_concurrency: usize,
+    pub limits: crate::config::Limits,
     /// Calls in progress per model (one gateway replica).
     queues: Mutex<HashMap<Uuid, Arc<Semaphore>>>,
-    /// What models, by id and revision, have turned out to need. Relearnt after a restart.
-    quirks: Mutex<HashMap<(Uuid, i32), Quirks>>,
 }
 
 impl Gateway {
@@ -49,14 +40,13 @@ impl Gateway {
                 .iter()
                 .map(|r| Range::parse(r).unwrap_or_else(|| panic!("bad blocked range {r}")))
                 .collect(),
-            call_timeout: Duration::from_secs(limits.model_call_seconds),
-            wait_timeout: Duration::from_secs(limits.model_wait_seconds),
-            tokens_per_5h: limits.shared_tokens_per_5h,
-            tokens_per_day: limits.shared_tokens_per_day,
-            shared_concurrency: limits.shared_model_concurrency.max(1),
+            limits: limits.clone(),
             queues: Mutex::default(),
-            quirks: Mutex::default(),
         }
+    }
+
+    fn call_timeout(&self) -> Duration {
+        Duration::from_secs(self.limits.model_call_seconds)
     }
 }
 
@@ -84,14 +74,14 @@ struct Endpoint {
     base_url: String,
     model: String,
     context_tokens: i32,
-    json_schema: bool,
     vision: bool,
+    reasoning: bool,
     key_cipher: Option<Vec<u8>>,
     key_version: Option<i32>,
     revision: i32,
 }
 
-const COLUMNS: &str = "id, account_id, name, base_url, model, context_tokens, json_schema, vision, key_cipher, key_version, revision";
+const COLUMNS: &str = "id, account_id, name, base_url, model, context_tokens, vision, reasoning, key_cipher, key_version, revision";
 
 #[derive(Serialize)]
 struct View {
@@ -114,7 +104,7 @@ impl From<Endpoint> for View {
             model: e.model,
             context_size: e.context_tokens,
             has_key: e.key_cipher.is_some(),
-            capabilities: serde_json::json!({"json_schema": e.json_schema, "vision": e.vision}),
+            capabilities: serde_json::json!({"vision": e.vision, "reasoning": e.reasoning}),
             revision: e.revision,
         }
     }
@@ -127,6 +117,12 @@ struct Settings {
     base_url: String,
     model: String,
     context_size: i32,
+    /// Whether the model reads images. Set by the person adding it.
+    #[serde(default)]
+    vision: bool,
+    /// Whether it thinks before it answers (and so takes a different request form).
+    #[serde(default)]
+    reasoning: bool,
     /// Absent: keep the stored key. Empty: no key.
     key: Option<String>,
     revision: Option<i32>,
@@ -134,7 +130,9 @@ struct Settings {
 
 async fn account(tx: &mut Tx) -> Result<Uuid> {
     let (id,): (Option<Uuid>,) = sqlx::query_as("SELECT current_account()").fetch_one(&mut **tx).await?;
-    id.ok_or_else(Error::unauthenticated)
+    let id = id.ok_or_else(Error::unauthenticated)?;
+    crate::log::set_account(id);
+    Ok(id)
 }
 
 async fn list(State(app): State<Arc<Gateway>>, Session(token): Session) -> Result<Json<serde_json::Value>> {
@@ -190,6 +188,7 @@ async fn post_model(
     key: Option<&str>,
     body: &serde_json::Value,
     timeout: Duration,
+    max_reply: usize,
 ) -> std::result::Result<serde_json::Value, Failed> {
     let down = || Error::unavailable(Dependency::ChatModel);
     let unusable = |m: &str| Error::upstream(Dependency::ChatModel, m);
@@ -215,7 +214,7 @@ async fn post_model(
     let mut bytes = Vec::new();
     while let Some(part) = response.chunk().await.map_err(|_| paid(down()))? {
         bytes.extend_from_slice(&part);
-        if bytes.len() > MAX_REPLY_BYTES {
+        if bytes.len() > max_reply {
             return Err(paid(unusable("The model's reply was too large.")));
         }
     }
@@ -230,116 +229,90 @@ fn content(reply: &serde_json::Value) -> Option<ChatReply> {
     })
 }
 
-/// What a model has turned out to need.
-#[derive(Clone, Copy, Default)]
-struct Quirks {
-    /// Another name for the reply cap, and no temperature, as OpenAI's reasoning models take.
-    newer: bool,
-    /// More reply allowance than asked for, because it thinks first.
-    roomy: bool,
-}
-
-/// The reply cap to send. Extra room never takes prompt and reply past the model's context.
-fn allowance(request: &ChatRequest, quirks: Quirks, context: usize, prompt: usize) -> u32 {
-    if !quirks.roomy {
+/// How much reply to allow. A reasoning model thinks first, so it gets `headroom` more, but never
+/// so much that prompt and reply together pass the model's context.
+fn allowance(request: &ChatRequest, reasoning: bool, headroom: u32, context: usize, prompt: usize) -> u32 {
+    if !reasoning {
         return request.max_tokens;
     }
     let free = u32::try_from(context.saturating_sub(prompt)).unwrap_or(u32::MAX);
-    (request.max_tokens + REASONING_HEADROOM).min(free).max(request.max_tokens)
+    (request.max_tokens + headroom).min(free).max(request.max_tokens)
 }
 
 fn prompt_tokens(request: &ChatRequest) -> usize {
     request.messages.iter().map(|m| estimate_tokens(&m.content)).sum()
 }
 
-fn request_body(model: &str, request: &ChatRequest, json_schema: bool, newer: bool, cap: u32) -> serde_json::Value {
+/// The one request format: OpenAI-compatible chat completions. Every model is assumed to take a
+/// JSON schema. A reasoning model takes the newer name for the reply cap and no temperature.
+fn request_body(model: &str, request: &ChatRequest, reasoning: bool, cap: u32) -> serde_json::Value {
     let mut body = serde_json::json!({"model": model, "messages": request.messages});
-    if newer {
+    if reasoning {
         body["max_completion_tokens"] = cap.into();
     } else {
         body["max_tokens"] = cap.into();
         body["temperature"] = serde_json::json!(request.temperature);
     }
-    if let (Some(schema), true) = (&request.schema, json_schema) {
+    if let Some(schema) = &request.schema {
         body["response_format"] =
             serde_json::json!({"type": "json_schema", "json_schema": {"name": "reply", "strict": true, "schema": schema}});
     }
     body
 }
 
-/// Who to call, and how much it can hold.
+/// Who to call, and how it is called.
 struct Target<'a> {
     client: &'a reqwest::Client,
     base_url: &'a str,
     key: Option<&'a str>,
     model: &'a str,
     context: usize,
+    reasoning: bool,
 }
 
-/// Sends the request the usual way first, and adapts: to the newer form if it is refused, and to
-/// more room if the reply is cut off. Also gives the tokens spent over all attempts.
+/// Sends the request once. Also gives the tokens spent.
 async fn complete(
     to: &Target<'_>,
     request: &ChatRequest,
-    json_schema: bool,
-    quirks: &mut Quirks,
+    headroom: u32,
     timeout: Duration,
+    max_reply: usize,
 ) -> (Result<serde_json::Value>, u64) {
     let prompt = prompt_tokens(request);
-    let (mut trying, mut spent, mut cut) = (*quirks, 0u64, None);
-    loop {
-        let cap = allowance(request, trying, to.context, prompt);
-        let body = request_body(to.model, request, json_schema, trying.newer, cap);
-        match post_model(to.client, to.base_url, to.key, &body, timeout).await {
-            Ok(reply) => {
-                let out = content(&reply);
-                let estimate = prompt + out.as_ref().map_or(0, |o| estimate_tokens(&o.content));
-                spent += reply["usage"]["total_tokens"].as_u64().unwrap_or(estimate as u64);
-                if out.is_some_and(|o| o.truncated) && !trying.roomy {
-                    trying.roomy = true;
-                    cut = Some(reply);
-                    continue;
-                }
-                *quirks = trying;
-                return (Ok(reply), spent);
-            }
-            Err(failed) => {
-                if failed.billed {
-                    spent += prompt as u64 + u64::from(cap);
-                }
-                if !trying.newer && failed.error.message == REFUSED {
-                    trying = Quirks { newer: true, roomy: true };
-                    continue;
-                }
-                // A retry for more room that fails leaves the cut-off reply as the answer.
-                return (cut.ok_or(failed.error), spent);
-            }
+    let cap = allowance(request, to.reasoning, headroom, to.context, prompt);
+    let body = request_body(to.model, request, to.reasoning, cap);
+    match post_model(to.client, to.base_url, to.key, &body, timeout, max_reply).await {
+        Ok(reply) => {
+            let out = content(&reply);
+            let estimate = prompt + out.as_ref().map_or(0, |o| estimate_tokens(&o.content));
+            let spent = reply["usage"]["total_tokens"].as_u64().unwrap_or(estimate as u64);
+            (Ok(reply), spent)
+        }
+        Err(failed) => {
+            let spent = if failed.billed { prompt as u64 + u64::from(cap) } else { 0 };
+            (Err(failed.error), spent)
         }
     }
 }
 
-/// A test call with synthetic input, which also learns whether the model takes a JSON schema.
-/// Vision is not probed until something needs it.
-async fn probe(to: &Target<'_>) -> Result<bool> {
-    let ask = |content: &str, schema| ChatRequest {
-        messages: vec![ChatMessage { role: "user".into(), content: content.into() }],
-        max_tokens: 30,
+/// A test call with synthetic input: is there a chat model there, and does the key work?
+async fn probe(to: &Target<'_>, limits: &crate::config::Limits) -> Result<()> {
+    let request = ChatRequest {
+        messages: vec![ChatMessage { role: "user".into(), content: "Reply with OK.".into() }],
+        max_tokens: limits.model_probe_tokens,
         temperature: 0.0,
-        schema,
+        schema: None,
     };
-    let timeout = Duration::from_secs(30);
-    let mut quirks = Quirks::default();
-    let reply = complete(to, &ask("Reply with OK.", None), false, &mut quirks, timeout).await.0?;
-    content(&reply).ok_or_else(|| Error::upstream(Dependency::ChatModel, "That isn't an OpenAI-compatible chat model."))?;
-    let schema = serde_json::json!({"type": "object", "additionalProperties": false, "required": ["ok"],
-        "properties": {"ok": {"type": "boolean"}}});
-    let request = ask("Reply with JSON: {\"ok\": true}", Some(schema));
-    Ok(complete(to, &request, true, &mut quirks, timeout)
-        .await
-        .0
-        .ok()
-        .and_then(|r| content(&r))
-        .is_some_and(|r| serde_json::from_str::<serde_json::Value>(r.content.trim()).is_ok_and(|v| v["ok"].is_boolean())))
+    let reply = complete(
+        to,
+        &request,
+        limits.reasoning_headroom_tokens,
+        Duration::from_secs(limits.model_probe_seconds),
+        limits.model_reply_max_bytes(),
+    )
+    .await
+    .0?;
+    content(&reply).map(|_| ()).ok_or_else(|| Error::upstream(Dependency::ChatModel, "That isn't an OpenAI-compatible chat model."))
 }
 
 fn binding(owner: Option<Uuid>, id: Uuid, base_url: &str) -> String {
@@ -349,10 +322,14 @@ fn binding(owner: Option<Uuid>, id: Uuid, base_url: &str) -> String {
 
 /// Checks the URL, tries the model, encrypts the key and saves. `old` is the row being changed.
 async fn save(app: &Gateway, token: &str, owner: Option<Uuid>, old: Option<Endpoint>, new: Settings) -> Result<View> {
-    let name = clean_line(&new.name, 100)?;
-    let model = clean_line(&new.model, 200)?;
-    if !(4096..=2_000_000).contains(&new.context_size) {
-        return Err(Error::invalid("The context size must be between 4,096 and 2,000,000 tokens."));
+    let limits = &app.limits;
+    let name = clean_line(&new.name, limits.model_name_chars)?;
+    let model = clean_line(&new.model, limits.model_id_chars)?;
+    if !(limits.min_model_context..=limits.max_model_context).contains(&new.context_size) {
+        return Err(Error::invalid(format!(
+            "The context size must be between {} and {} tokens.",
+            limits.min_model_context, limits.max_model_context
+        )));
     }
     let (base_url, url) = netguard::normalize(&new.base_url)?;
     let id = old.as_ref().map_or_else(Uuid::new_v4, |o| o.id);
@@ -376,19 +353,20 @@ async fn save(app: &Gateway, token: &str, owner: Option<Uuid>, old: Option<Endpo
     drop(tx); // No transaction is held open while calling out.
     let client = netguard::client(&url, allowed, &app.blocked).await?;
     let context = usize::try_from(new.context_size).unwrap_or_default();
-    let target = Target { client: &client, base_url: &base_url, key: key.as_deref(), model: &model, context };
-    let json_schema = probe(&target).await?;
+    let target =
+        Target { client: &client, base_url: &base_url, key: key.as_deref(), model: &model, context, reasoning: new.reasoning };
+    probe(&target, limits).await?;
 
     let sealed = key.map(|k| app.vault.encrypt(&k, &binding(owner, id, &base_url))).transpose()?;
     let (cipher, version) = sealed.unzip();
     let mut tx = db::as_session(&app.db, token).await?;
     let sql = if old.is_some() {
-        "UPDATE endpoint SET name = $3, base_url = $4, model = $5, context_tokens = $6, json_schema = $7,
-         vision = false, key_cipher = $8, key_version = $9, revision = revision + 1
+        "UPDATE endpoint SET name = $3, base_url = $4, model = $5, context_tokens = $6, vision = $7,
+         reasoning = $11, key_cipher = $8, key_version = $9, revision = revision + 1
          WHERE id = $1 AND account_id IS NOT DISTINCT FROM $2 AND revision = $10"
     } else {
-        "INSERT INTO endpoint (id, account_id, name, base_url, model, context_tokens, json_schema, vision,
-         key_cipher, key_version) SELECT $1, $2, $3, $4, $5, $6, $7, false, $8, $9 WHERE $10 IS NOT NULL"
+        "INSERT INTO endpoint (id, account_id, name, base_url, model, context_tokens, vision, reasoning,
+         key_cipher, key_version) SELECT $1, $2, $3, $4, $5, $6, $7, $11, $8, $9 WHERE $10 IS NOT NULL"
     };
     let done = sqlx::query(sql)
         .bind(id)
@@ -397,10 +375,11 @@ async fn save(app: &Gateway, token: &str, owner: Option<Uuid>, old: Option<Endpo
         .bind(&base_url)
         .bind(&model)
         .bind(new.context_size)
-        .bind(json_schema)
+        .bind(new.vision)
         .bind(cipher)
         .bind(version)
         .bind(old.as_ref().map_or(0, |o| new.revision.unwrap_or(o.revision)))
+        .bind(new.reasoning)
         .execute(&mut *tx)
         .await?;
     if done.rows_affected() != 1 {
@@ -422,7 +401,7 @@ async fn add(State(app): State<Arc<Gateway>>, Session(token): Session, Body(new)
         .fetch_one(&mut *tx)
         .await?;
     drop(tx);
-    if count >= 20 {
+    if count >= app.limits.models_per_user {
         return Err(Error::conflict("Delete a model before adding another."));
     }
     let view = save(&app, &token, Some(me), None, new).await?;
@@ -534,49 +513,43 @@ async fn model_info(State(app): State<Arc<Gateway>>, Session(token): Session) ->
     Ok(Json(serde_json::json!({"context_size": endpoint.context_tokens})))
 }
 
-/// Refuses once either limit is reached, saying when it frees up.
-async fn check_usage(app: &Gateway, tx: &mut Tx, me: Uuid) -> Result<()> {
-    // With both limits reached, the later of the two times is the true one.
-    let mut latest: Option<time::OffsetDateTime> = None;
-    for (hours, limit) in [(5, app.tokens_per_5h), (24, app.tokens_per_day)] {
-        // The moment enough of the oldest use leaves the window to drop below the limit.
-        let free: Option<(time::OffsetDateTime,)> = sqlx::query_as(
-            "SELECT used_at + make_interval(hours => $2) FROM (
-               SELECT used_at, sum(tokens) OVER (ORDER BY used_at DESC) AS newer FROM shared_usage
-               WHERE account_id = $1 AND used_at > now() - make_interval(hours => $2)) u
-             WHERE newer >= $3 ORDER BY used_at DESC LIMIT 1",
-        )
-        .bind(me)
-        .bind(hours)
-        .bind(limit)
-        .fetch_optional(&mut **tx)
+/// Refuses once either limit is reached, saying when it frees up. The database holds the record
+/// and does the sums.
+async fn check_usage(app: &Gateway, tx: &mut Tx) -> Result<()> {
+    let (at,): (Option<time::OffsetDateTime>,) = sqlx::query_as("SELECT usage_free_at($1, $2)")
+        .bind(app.limits.shared_tokens_per_5h)
+        .bind(app.limits.shared_tokens_per_day)
+        .fetch_one(&mut **tx)
         .await?;
-        latest = latest.max(free.map(|(at,)| at));
+    match at {
+        Some(at) => Err(limit_reached(at)),
+        None => Ok(()),
     }
-    if let Some(at) = latest {
-        let mut e = Error::new(Code::RateLimited, "You've reached the limit for the shared model.");
-        e.retry_at = at.format(&time::format_description::well_known::Rfc3339).ok();
-        return Err(e);
-    }
-    Ok(())
 }
 
-/// Checks the limit and writes down the most the call should use, one question at a time, so that
-/// questions sent together cannot all pass. Gives the id to correct afterwards.
-async fn reserve_usage(app: &Gateway, token: &str, me: Uuid, tokens: u64) -> Result<Uuid> {
+fn limit_reached(at: time::OffsetDateTime) -> Error {
+    let mut e = Error::new(Code::RateLimited, "You've reached the limit for the shared model.");
+    e.retry_at = at.format(&time::format_description::well_known::Rfc3339).ok();
+    e
+}
+
+/// Checks the limit and writes down the most the call should use. The database does both under
+/// the person's own lock, so questions sent together cannot all pass. Gives the id to correct
+/// afterwards.
+async fn reserve_usage(app: &Gateway, token: &str, tokens: u64) -> Result<Uuid> {
     let mut tx = db::as_session(&app.db, token).await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
-        .bind(me)
-        .execute(&mut *tx)
-        .await?;
-    check_usage(app, &mut tx, me).await?;
-    let (id,): (Uuid,) = sqlx::query_as("INSERT INTO shared_usage (account_id, tokens) VALUES ($1, $2) RETURNING id")
-        .bind(me)
-        .bind(i32::try_from(tokens).unwrap_or(i32::MAX))
-        .fetch_one(&mut *tx)
-        .await?;
+    let (id, at): (Option<Uuid>, Option<time::OffsetDateTime>) =
+        sqlx::query_as("SELECT id, retry_at FROM reserve_usage($1, $2, $3)")
+            .bind(i32::try_from(tokens).unwrap_or(i32::MAX))
+            .bind(app.limits.shared_tokens_per_5h)
+            .bind(app.limits.shared_tokens_per_day)
+            .fetch_one(&mut *tx)
+            .await?;
+    if let Some(at) = at {
+        return Err(limit_reached(at));
+    }
     tx.commit().await?;
-    Ok(id)
+    id.ok_or_else(|| Error::internal("no usage record"))
 }
 
 async fn chat(
@@ -588,7 +561,7 @@ async fn chat(
     let (me, endpoint) = chosen(&mut tx).await?;
     let shared = endpoint.account_id.is_none();
     if shared {
-        check_usage(&app, &mut tx, me).await?;
+        check_usage(&app, &mut tx).await?;
     }
     let (base_url, url) = netguard::normalize(&endpoint.base_url)?;
     let allowed = granted(&mut tx, endpoint.account_id, &url).await?;
@@ -599,19 +572,25 @@ async fn chat(
         .lock()
         .expect("the lock is never poisoned")
         .entry(endpoint.id)
-        .or_insert_with(|| Arc::new(Semaphore::new(if shared { app.shared_concurrency } else { 1 })))
+        .or_insert_with(|| {
+            let slots = if shared { app.limits.shared_model_concurrency } else { app.limits.own_model_concurrency };
+            Arc::new(Semaphore::new(slots.max(1)))
+        })
         .clone();
-    let slot = tokio::time::timeout(app.wait_timeout, queue.acquire_owned())
+    let slot = tokio::time::timeout(Duration::from_secs(app.limits.model_wait_seconds), queue.acquire_owned())
         .await
         .map_err(|_| Error::unavailable(Dependency::ChatModel))?
         .map_err(Error::internal)?;
 
     // Once sent, the call runs to the end even if the caller goes away, so its use is counted.
     let request_id = crate::log::REQUEST_ID.try_with(Clone::clone).unwrap_or_default();
-    let call = crate::log::REQUEST_ID.scope(request_id, async move {
-        let _slot = slot;
-        send_chat(&app, &token, me, endpoint, &base_url, &url, allowed, request).await
-    });
+    let call = crate::log::REQUEST_ID.scope(
+        request_id,
+        crate::log::ACCOUNT.scope(std::cell::Cell::new(Some(me)), async move {
+            let _slot = slot;
+            send_chat(&app, &token, me, endpoint, &base_url, &url, allowed, request).await
+        }),
+    );
     tokio::spawn(call).await.map_err(Error::internal)?.map(Json)
 }
 
@@ -624,7 +603,7 @@ async fn send_chat(
     base_url: &str,
     url: &url::Url,
     allowed: bool,
-    mut request: ChatRequest,
+    request: ChatRequest,
 ) -> Result<ChatReply> {
     let shared = endpoint.account_id.is_none();
     let key = match &endpoint.key_cipher {
@@ -636,25 +615,27 @@ async fn send_chat(
         None => None,
     };
     let client = netguard::client(url, allowed, &app.blocked).await?;
-    // Without schema support the shape is asked for in words and checked by the caller.
-    if let (Some(schema), false, Some(system)) = (&request.schema, endpoint.json_schema, request.messages.first_mut()) {
-        system.content.push_str(&format!("\nReply with JSON matching this schema and nothing else: {schema}"));
-    }
-    let version = (endpoint.id, endpoint.revision);
-    let mut quirks = app.quirks.lock().expect("the lock is never poisoned").get(&version).copied().unwrap_or_default();
     let context = usize::try_from(endpoint.context_tokens).unwrap_or_default();
+    let headroom = app.limits.reasoning_headroom_tokens;
     let reservation = if shared {
         let prompt = prompt_tokens(&request);
-        let most = prompt as u64 + u64::from(allowance(&request, quirks, context, prompt));
-        Some(reserve_usage(app, token, me, most).await?)
+        let most = prompt as u64 + u64::from(allowance(&request, endpoint.reasoning, headroom, context, prompt));
+        Some(reserve_usage(app, token, most).await?)
     } else {
         None
     };
 
     let started = Instant::now();
-    let target = Target { client: &client, base_url, key: key.as_deref(), model: &endpoint.model, context };
-    let (result, spent) = complete(&target, &request, endpoint.json_schema, &mut quirks, app.call_timeout).await;
-    app.quirks.lock().expect("the lock is never poisoned").insert(version, quirks);
+    let target = Target {
+        client: &client,
+        base_url,
+        key: key.as_deref(),
+        model: &endpoint.model,
+        context,
+        reasoning: endpoint.reasoning,
+    };
+    let (result, spent) =
+        complete(&target, &request, headroom, app.call_timeout(), app.limits.model_reply_max_bytes()).await;
     crate::log::info(
         "model_call",
         serde_json::json!({"account_id": me, "shared": shared, "duration_ms": started.elapsed().as_millis() as u64,
@@ -669,4 +650,59 @@ async fn send_chat(
             .await?;
     }
     content(&result?).ok_or_else(|| Error::upstream(Dependency::ChatModel, "The model's reply couldn't be read."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::header::LOCATION;
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn serve(router: Router) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        at
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_never_followed() {
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        let target = serve(Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                HITS.fetch_add(1, Ordering::SeqCst);
+                "{}"
+            }),
+        ))
+        .await;
+        let to = format!("http://{target}/v1/chat/completions");
+        let bounce = serve(Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let to = to.clone();
+                async move { (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, to)]).into_response() }
+            }),
+        ))
+        .await;
+        let url = netguard::normalize(&format!("http://{bounce}/v1")).unwrap().1;
+        // The address is private, so the test holds a grant for it.
+        let client = netguard::client(&url, true, &[]).await.unwrap();
+        let reply =
+            post_model(&client, &format!("http://{bounce}/v1"), None, &serde_json::json!({}), Duration::from_secs(5), 1 << 20)
+                .await;
+        let Err(failed) = reply else { panic!("a redirect is not a reply") };
+        assert_eq!(failed.error.code, Code::Upstream);
+        assert_eq!(HITS.load(Ordering::SeqCst), 0, "the redirect target was called");
+    }
+
+    #[tokio::test]
+    async fn a_name_that_resolves_to_a_private_address_needs_the_grant() {
+        // DNS is asked once, then the connection is pinned to the checked address: a name that
+        // points somewhere private is judged by where it points, whatever it is called.
+        let url = netguard::normalize("http://localhost:11434/v1").unwrap().1;
+        assert_eq!(netguard::client(&url, false, &[]).await.err().map(|e| e.code), Some(Code::Forbidden));
+        assert!(netguard::client(&url, true, &[]).await.is_ok());
+    }
 }

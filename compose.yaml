@@ -149,7 +149,7 @@ services:
     networks: [data]
     depends_on:
       postgres: {condition: service_healthy}
-      azurite: {condition: service_started}
+      azurite: {condition: service_healthy}
 
   postgres:
     image: pgvector/pgvector:pg17
@@ -172,6 +172,11 @@ services:
       AZURITE_ACCOUNTS: yournotes:${STORAGE_KEY}
     volumes: [azurite:/data]
     networks: [data]
+    # Ready when the blob and queue ports answer, so migrate does not race its start.
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 10000 && nc -z 127.0.0.1 10001"]
+      interval: 2s
+      retries: 60
 
   embedder:
     profiles: [local-embedder]

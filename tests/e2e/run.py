@@ -184,7 +184,7 @@ def main():
     check(answer["outcome"] == "answered" and answer["citations"][0]["location"] == {"page": 2}
           and answer["citations"][0]["file"] == f["id"] and "mitochondrion" in answer["claims"][0]["text"],
           f"answer: {answer}")
-    check(answer["files_not_ready"] == ["broken.pdf"], "the failed file is named")
+    check("files_not_ready" not in answer, "files that are not ready are left out without a word")
     kind, result = student.ask(conversation, "Who won the 1998 football championship?")
     check(kind == "result" and result["messages"][1]["outcome"] == "not_in_material", f"not covered: {result}")
     check(len(student.call("GET", f"/api/conversations/{conversation}/messages", expect=200)) == 4, "history saved")
@@ -197,6 +197,19 @@ def main():
     for path in [f"/api/notebooks/{notebook}", f"/api/notebooks/{notebook}/sources", f"/api/sources/{f['id']}",
                  f"/api/sources/{f['id']}/original", f"/api/conversations/{conversation}/messages"]:
         other.call("GET", path, expect=404)
+    # Every route that takes someone else's id, with every method it has: all "not found".
+    for method, path, body in [
+        ("PATCH", f"/api/notebooks/{notebook}", {"name": "x"}),
+        ("GET", f"/api/notebooks/{notebook}/conversations", None),
+        ("POST", f"/api/notebooks/{notebook}/conversations", None),
+        ("PATCH", f"/api/sources/{f['id']}", {"title": "x"}),
+        ("GET", f"/api/conversations/{conversation}", None),
+        ("PATCH", f"/api/conversations/{conversation}", {"title": "x"}),
+        ("DELETE", f"/api/conversations/{conversation}", None),
+    ]:
+        other.call(method, path, body, expect=404)
+    status, _ = upload(other, notebook, "x.pdf", lecture)
+    check(status == 404, f"uploading into another's notebook: {status}")
     other.call("DELETE", f"/api/sources/{f['id']}", expect=404)
     other.call("DELETE", f"/api/notebooks/{notebook}", expect=404)
     kind, result = other.ask(conversation, "What is mitosis?")

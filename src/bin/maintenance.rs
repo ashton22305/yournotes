@@ -6,7 +6,7 @@ use yournotes::{config, db, services::maintenance, storage, web};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     yournotes::log::init("maintenance");
-    let pool = db::pool(&config::env("DATABASE_URL"), 2)?;
+    let pool = db::pool(&config::env("DATABASE_URL"), config::Limits::load().db_connections_maintenance)?;
     let (blobs, queue) = storage::from_env()?;
     let every: Option<u64> = config::env_opt("MAINTENANCE_EVERY").map(|v| v.parse()).transpose()?;
     let stop = web::Shutdown::listen();

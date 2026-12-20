@@ -9,11 +9,32 @@ use serde_json::json;
 use std::collections::HashSet;
 use uuid::Uuid;
 
-const MAX_CLAIMS: usize = 16;
-const MAX_CITATIONS: usize = 8;
-const MAX_TEXT_CHARS: usize = 4000;
-pub const DRAFT_MAX_TOKENS: u32 = 1500;
-pub const VERIFY_MAX_TOKENS: u32 = 600;
+/// The numbers of checking, from the configuration.
+#[derive(Clone, Copy)]
+pub struct Rules {
+    pub max_claims: usize,
+    pub max_citations: usize,
+    pub max_claim_chars: usize,
+    pub draft_max_tokens: u32,
+    pub verify_max_tokens: u32,
+    /// A quote shorter than this must be a whole line with real content.
+    pub quote_short_chars: usize,
+    /// A short quote must hold a word of at least this many letters (or be an equation).
+    pub quote_word_letters: usize,
+    pub quote_max_chars: usize,
+    pub quote_min_alphanumeric: usize,
+}
+
+impl Rules {
+    fn quote(&self) -> crate::quote::Quote {
+        crate::quote::Quote {
+            short: self.quote_short_chars,
+            word_letters: self.quote_word_letters,
+            max_chars: self.quote_max_chars,
+            min_alphanumeric: self.quote_min_alphanumeric,
+        }
+    }
+}
 
 /// A passage given to the model, named `E1`, `E2`, ... in order.
 #[derive(Clone)]
@@ -154,8 +175,8 @@ fn passage<'a>(passages: &'a [Passage], alias: &str) -> Option<&'a Passage> {
     (format!("E{n}") == alias).then(|| passages.get(n.checked_sub(1)?)).flatten()
 }
 
-fn visible(text: &str) -> bool {
-    text.chars().count() <= MAX_TEXT_CHARS
+fn visible(text: &str, max: usize) -> bool {
+    text.chars().count() <= max
         && text.chars().any(char::is_alphanumeric)
         && !text.chars().any(|c| {
             (c.is_control() && c != '\n' && c != '\t')
@@ -164,15 +185,15 @@ fn visible(text: &str) -> bool {
 }
 
 /// Everything code can check without a model.
-fn passes_checks(passages: &[Passage], claim: &DraftClaim) -> bool {
-    visible(&claim.text)
+fn passes_checks(passages: &[Passage], claim: &DraftClaim, rules: &Rules) -> bool {
+    visible(&claim.text, rules.max_claim_chars)
         && match claim.kind {
             Kind::Stated => claim.steps.is_empty(),
-            Kind::Derived => !claim.steps.is_empty() && claim.steps.iter().all(|s| visible(s)),
+            Kind::Derived => !claim.steps.is_empty() && claim.steps.iter().all(|s| visible(s, rules.max_claim_chars)),
         }
-        && (1..=MAX_CITATIONS).contains(&claim.citations.len())
+        && (1..=rules.max_citations).contains(&claim.citations.len())
         && claim.citations.iter().all(|c| {
-            passage(passages, &c.evidence).is_some_and(|p| crate::quote::found_in(&p.text, &c.quote))
+            passage(passages, &c.evidence).is_some_and(|p| crate::quote::found_in(&p.text, &c.quote, rules.quote()))
         })
 }
 
@@ -199,6 +220,7 @@ struct Verdict {
 /// the question. A missing verdict means unsupported.
 async fn verify<C: Chat>(
     model: &C,
+    rules: &Rules,
     question: &str,
     passages: &[Passage],
     claims: &[&DraftClaim],
@@ -228,7 +250,7 @@ async fn verify<C: Chat>(
     let request = ChatRequest::new(
         VERIFIER,
         json!({"question": question, "passages": shown, "claims": listed}).to_string(),
-        VERIFY_MAX_TOKENS,
+        rules.verify_max_tokens,
         Some(schema),
     );
     // An unreadable reply is retried once; then it is an error.
@@ -270,20 +292,21 @@ pub async fn ground<C: Chat>(
     question: &str,
     passages: &[Passage],
     mut draft: Draft,
+    rules: &Rules,
     repairing: impl FnOnce(usize) + Send,
 ) -> Result<VerifiedAnswer> {
     if draft.answerable == Answerable::None {
         return Ok(VerifiedAnswer::not_in_material(Refusal::ModelDeclined));
     }
-    if draft.claims.is_empty() || draft.claims.len() > MAX_CLAIMS {
+    if draft.claims.is_empty() || draft.claims.len() > rules.max_claims {
         return Err(unusable());
     }
     separate_ids(&mut draft.claims);
     let total = draft.claims.len();
 
     let checked: Vec<&DraftClaim> =
-        draft.claims.iter().filter(|c| passes_checks(passages, c)).collect();
-    let approved = verify(model, question, passages, &checked).await?;
+        draft.claims.iter().filter(|c| passes_checks(passages, c, rules)).collect();
+    let approved = verify(model, rules, question, passages, &checked).await?;
     let mut passed: Vec<DraftClaim> =
         draft.claims.iter().filter(|c| approved.contains(&c.id)).cloned().collect();
 
@@ -299,7 +322,7 @@ pub async fn ground<C: Chat>(
         let request = ChatRequest::new(
             REPAIR,
             json!({"question": question, "passages": shown, "failed_claims": failed}).to_string(),
-            DRAFT_MAX_TOKENS,
+            rules.draft_max_tokens,
             Some(draft_schema()),
         );
         // A repair that cannot be read just leaves those claims out.
@@ -310,9 +333,9 @@ pub async fn ground<C: Chat>(
                 .claims
                 .into_iter()
                 .filter(|c| wanted.remove(c.id.as_str()))
-                .filter(|c| passes_checks(passages, c))
+                .filter(|c| passes_checks(passages, c, rules))
                 .collect();
-            let approved = verify(model, question, passages, &fixed.iter().collect::<Vec<_>>()).await?;
+            let approved = verify(model, rules, question, passages, &fixed.iter().collect::<Vec<_>>()).await?;
             passed.extend(fixed.into_iter().filter(|c| approved.contains(&c.id)));
         }
     }
@@ -404,6 +427,18 @@ mod tests {
         }
     }
 
+    const RULES: Rules = Rules {
+        max_claims: 16,
+        max_citations: 8,
+        max_claim_chars: 4000,
+        draft_max_tokens: 1500,
+        verify_max_tokens: 600,
+        quote_short_chars: 15,
+        quote_word_letters: 6,
+        quote_max_chars: 8000,
+        quote_min_alphanumeric: 3,
+    };
+
     const YES: &str = r#"{"verdicts":[{"id":"c1","supported":true},{"id":"c2","supported":true}]}"#;
 
     #[tokio::test]
@@ -413,7 +448,7 @@ mod tests {
             ("Cells divide in phases.", "E1", "Cells divide in four phases."),
             ("There are four.", "E1", "divide in four phases."),
         ]);
-        let a = ground(&model, "q", &passages(), d, |_| {}).await.unwrap();
+        let a = ground(&model, "q", &passages(), d, &RULES, |_| {}).await.unwrap();
         assert_eq!((a.claims().len(), a.citations().len(), a.incomplete()), (2, 1, false));
         assert!(!model.1.lock().unwrap()[0].contains("mitochondrion"), "uncited passage shown");
     }
@@ -425,7 +460,7 @@ mod tests {
             ("Real.", "E1", "Cells divide in four phases."),
             ("Invented.", "E1", "Cells divide in nine phases."),
         ]);
-        let a = ground(&model, "q", &passages(), d, |_| {}).await.unwrap();
+        let a = ground(&model, "q", &passages(), d, &RULES, |_| {}).await.unwrap();
         assert_eq!((a.claims().len(), a.incomplete()), (1, true));
         assert!(!model.1.lock().unwrap()[0].contains("Invented"));
     }
@@ -435,7 +470,7 @@ mod tests {
         let none = r#"{"verdicts":[]}"#;
         let model = Script::new(&[none, r#"{"answerable":"full","claims":[]}"#]);
         let d = draft(&[("Unsupported.", "E1", "Cells divide in four phases.")]);
-        let e = ground(&model, "q", &passages(), d, |_| {}).await.err().unwrap();
+        let e = ground(&model, "q", &passages(), d, &RULES, |_| {}).await.err().unwrap();
         assert_eq!(e.code, Code::Unverified);
     }
 
@@ -443,7 +478,7 @@ mod tests {
     async fn an_unreadable_verdict_is_an_error() {
         let model = Script::new(&["no", "still no"]);
         let d = draft(&[("A.", "E1", "Cells divide in four phases.")]);
-        let e = ground(&model, "q", &passages(), d, |_| {}).await.err().unwrap();
+        let e = ground(&model, "q", &passages(), d, &RULES, |_| {}).await.err().unwrap();
         assert_eq!(e.code, Code::Upstream);
     }
 }

@@ -1,4 +1,6 @@
-# The only way in. No internal route is reachable through it.
+# A stand-in for the real proxy, which is outside this repository: it is here only so Compose can
+# be tried locally. It does TLS and routing and nothing else. Every size and time limit is the
+# services' own, from config/yournotes.toml.
 {
 	admin off
 	auto_https disable_redirects
@@ -10,21 +12,7 @@
 	# The request id starts here; whatever the client sent is replaced.
 	request_header X-Request-Id {http.request.uuid}
 
-	@upload {
-		method POST
-		path_regexp ^/api/notebooks/[^/]+/sources$
-	}
-	handle @upload {
-		request_body {
-			# A little over max_file_mb, in the same units, so the app is the one to refuse.
-			max_size 101MiB
-		}
-		reverse_proxy api:8080
-	}
 	handle /api/* {
-		request_body {
-			max_size 64KB
-		}
 		handle /api/auth/* {
 			reverse_proxy auth:8080
 		}

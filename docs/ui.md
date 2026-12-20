@@ -28,12 +28,20 @@ sentence and a link to Settings.
   `localhost` or `127.0.0.1`, say: "From yournotes, your computer is host.docker.internal. Your
   admin must allow that address for you." Do not suggest other workarounds.
 - Saving after changing the URL asks for the key again when one was stored.
+- The form has two plain checkboxes, "Reads images" and "Reasoning model", because what a model can
+  do is stated, not detected. A checkbox to remove the stored key sits beside the key field.
+- The form sets no limits of its own: it has no maximum lengths or sizes. The service refuses a
+  value that is out of range and says what the range is.
 
 ## Files
 
 - Each file shows its name, label and state in words: "Uploading", "Waiting", "Reading",
   "Ready", or its error text. A failed file offers "Delete"; uploading the same file again
   replaces it.
+- While a file is "Reading", the line adds how far it has got: "Reading, 12 of 40".
+- A file that is ready or waiting can be renamed and given a label, and any file can be deleted.
+  Naming asks in the browser's own prompt, and deleting in its own confirmation.
+- Notebooks offer Rename and Delete beside each name in the list, in the same way.
 
 ## Never
 
@@ -67,12 +75,14 @@ sentence and a link to Settings.
 - `partial`: one line before the claims: "Your material only covers part of this."
 - `incomplete`: one line, separate from `partial`: "Some of the answer couldn't be verified and was
   left out." Both lines can appear.
-- `skipped_sources`: one secondary line naming them: "Not ready yet, so not used: Lecture 5." A
-  deleted file is "a deleted file".
+- Files that are not ready are left out of the answer without a word.
 - `Unverified` error: "Couldn't produce an answer I could verify." with "Ask again".
   It is never shown as `not_in_material`.
 - While working, one changing line of text: "Searching your files", "Reading 6 passages",
-  "Checking 4 claims". No spinner is needed.
+  "Checking 4 claims", and, if some fail checking, "Rechecking 2 claims". No spinner is needed.
+- A follow-up question is sent with the earlier messages of its conversation, so "what about the
+  second one?" makes sense to the model. The conversation title is the first question until it is
+  renamed.
 - Errors say what happened and what to do, next to what failed, and keep what the user typed.
 
 ## Copy
