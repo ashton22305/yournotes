@@ -89,12 +89,10 @@ jobs:
           scripts/setup --fake
           docker compose config -q
           COMPOSE_FILE=compose.yaml:deploy/compose.hosted-embeddings.yaml docker compose config -q
-      - uses: aquasecurity/trivy-action@0.28.0
-        with:
-          scan-type: config
-          scan-ref: .
-          severity: HIGH,CRITICAL
-          exit-code: "1"
+      - name: container and Dockerfile settings (trivy)
+        run: |
+          docker run --rm -v "$PWD:/repo" -w /repo aquasec/trivy:latest \
+            config --severity HIGH,CRITICAL --exit-code 1 .
       - uses: taiki-e/install-action@v2
         with:
           tool: gitleaks
