@@ -1,0 +1,549 @@
+//! The services, run together in this process the way a person uses them: sign in, add a model, add
+//! a file, ask a question. The test provider stands in for Entra, a chat model and the embedding API;
+//! a stand-in answers for the parser, which needs the PDFium library.
+//!
+//! Needs TEST_DATABASE_URL and TEST_STORAGE_HOST, the host of Azurite (scripts/dev provides both).
+
+mod common;
+
+use axum::Router;
+use axum::response::IntoResponse;
+use axum::routing::post;
+use common::{World, world};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+use yournotes::config::Limits;
+use yournotes::error::Error;
+use yournotes::llm::Embedder;
+use yournotes::oidc::{Directory, Provider};
+use yournotes::services::{admin, api, auth, gateway, worker};
+use yournotes::storage::{Account, Blobs, Queue};
+use yournotes::vault::Vault;
+use yournotes::web;
+
+/// Azurite's well-known development account.
+const STORAGE_ACCOUNT: &str = "devstoreaccount1";
+const STORAGE_KEY: &str = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
+const ORIGIN: &str = "https://app.test";
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// Serves a router on a free port and returns it. The port is bound before anyone else can take it.
+async fn serve(router: Router) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    port
+}
+
+struct Provider2 {
+    port: u16,
+    child: tokio::process::Child,
+}
+
+impl Drop for Provider2 {
+    fn drop(&mut self) {
+        self.child.start_kill().ok();
+    }
+}
+
+/// Starts the test provider on a free port. Another test may take the port first, which shows as the
+/// process ending at once; then it tries another.
+async fn fake_provider() -> Provider2 {
+    for _ in 0..10 {
+        let port = free_port();
+        let base = format!("http://127.0.0.1:{port}");
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_fake-provider"))
+            .env("LISTEN", format!("127.0.0.1:{port}"))
+            .env("FAKE_URL", &base)
+            .env("FAKE_PUBLIC_URL", &base)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        for _ in 0..200 {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                return Provider2 { port, child };
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    panic!("the test provider would not start");
+}
+
+/// Reads a PDF the way the parser would: two pages for a lecture, a refusal for a damaged file.
+async fn stand_in_parser(file: axum::body::Bytes) -> axum::response::Response {
+    let text = String::from_utf8_lossy(&file);
+    if text.contains("nothing else") {
+        return Error::invalid("That file is damaged.").into_response();
+    }
+    axum::Json(json!({"producer": "test", "pages": [
+        {"text": "Cell division\nMitosis produces two genetically identical daughter cells.", "flagged": false},
+        {"text": "Respiration\nThe mitochondrion is the main site of aerobic respiration.", "flagged": false},
+    ]}))
+    .into_response()
+}
+
+struct Stack {
+    w: World,
+    limits: Limits,
+    _fake: Provider2,
+    fake_url: String,
+    auth: u16,
+    admin: u16,
+    api: u16,
+    gateway: u16,
+    worker: worker::Worker,
+    blobs: Blobs,
+    queue: Queue,
+}
+
+/// A file store and queue of this test's own, in Azurite.
+async fn storage() -> (Blobs, Queue) {
+    let host = std::env::var("TEST_STORAGE_HOST").expect("TEST_STORAGE_HOST");
+    let account = Account::new(STORAGE_ACCOUNT, STORAGE_KEY).unwrap();
+    let container = format!("t{}", uuid::Uuid::new_v4().simple());
+    let blobs = Blobs::new(account.clone(), &format!("http://{host}:10000/{STORAGE_ACCOUNT}"), &container);
+    let queue = Queue::new(account, &format!("http://{host}:10001/{STORAGE_ACCOUNT}"), &container);
+    blobs.create_container().await.unwrap();
+    queue.create().await.unwrap();
+    (blobs, queue)
+}
+
+fn a_worker(w: &World, limits: &Limits, files: (Blobs, Queue), embedder: Embedder, parser: u16) -> worker::Worker {
+    let (parse_timeout, renew_every) = worker::Worker::timeouts(limits);
+    worker::Worker {
+        db: w.worker.clone(),
+        blobs: files.0,
+        queue: files.1,
+        embedder,
+        parser_url: format!("http://127.0.0.1:{parser}"),
+        http: reqwest::Client::new(),
+        document_prefix: limits.embed_document_prefix.clone(),
+        parse_timeout,
+        renew_every,
+        embed_batch: limits.embed_batch,
+        embed_timeout: Duration::from_secs(limits.embed_batch_seconds),
+        queue_hide_seconds: limits.queue_hide_seconds,
+        chunk_target: limits.chunk_target_tokens,
+        chunk_max: limits.chunk_max_tokens,
+        idle_seconds: limits.worker_idle_seconds,
+    }
+}
+
+async fn stack() -> Stack {
+    let w = world().await;
+    let limits = Limits::defaults();
+    let fake = fake_provider().await;
+    let fake_url = format!("http://127.0.0.1:{}", fake.port);
+    let (blobs, queue) = storage().await;
+    let body = limits.json_body_bytes();
+
+    let auth = serve(web::service(
+        auth::router(Arc::new(auth::Auth {
+            db: w.auth.clone(),
+            provider: Provider::new(&fake_url, "yournotes", "fake"),
+            origin: ORIGIN.into(),
+            session_days: limits.session_days,
+            signin_seconds: limits.signin_seconds,
+        })),
+        Some(ORIGIN),
+        body,
+    ))
+    .await;
+    let admin = serve(web::service(
+        admin::router(Arc::new(admin::Admin {
+            db: w.admin.clone(),
+            email_chars: limits.email_chars,
+            password_chars: limits.temporary_password_chars,
+            directory: Directory {
+                provider: Provider::new(&fake_url, "yournotes-admin", "fake"),
+                graph: format!("{fake_url}/graph"),
+                tenant_domain: "example.onmicrosoft.com".into(),
+            },
+        })),
+        Some(ORIGIN),
+        body,
+    ))
+    .await;
+
+    let keys = format!("1:{}", base64_32());
+    let gate = Arc::new(gateway::Gateway::new(w.gateway.clone(), Vault::parse(&keys).unwrap(), &limits));
+    let management = serve(web::service(gateway::management(gate.clone()), Some(ORIGIN), body)).await;
+    let inner = serve(web::service(gateway::internal(gate), None, limits.internal_body_mb * 1024 * 1024)).await;
+
+    let embedder = Embedder::new(&format!("{fake_url}/v1"), None, "fake-embedding");
+    let api = serve(web::service(
+        api::router(Arc::new(api::Api {
+            limits: limits.clone(),
+            db: w.api.clone(),
+            blobs: blobs.clone(),
+            queue: queue.clone(),
+            embedder: embedder.clone(),
+            gateway_url: format!("http://127.0.0.1:{inner}"),
+            http: reqwest::Client::new(),
+            max_file_bytes: limits.max_file_bytes(),
+            max_question_chars: limits.max_question_chars,
+            answer_timeout: Duration::from_secs(limits.answer_seconds),
+            embed_timeout: Duration::from_secs(limits.embed_query_seconds),
+            query_prefix: limits.embed_query_prefix.clone(),
+            min_similarity: limits.min_similarity,
+        })),
+        Some(ORIGIN),
+        body,
+    ))
+    .await;
+    let parser = serve(Router::new().route("/parse", post(stand_in_parser))).await;
+    let worker = a_worker(&w, &limits, (blobs.clone(), queue.clone()), embedder, parser);
+    Stack { w, limits, _fake: fake, fake_url, auth, admin, api, gateway: management, worker, blobs, queue }
+}
+
+fn base64_32() -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode([7u8; 32])
+}
+
+/// A browser: it keeps cookies and sends each call to the service the proxy would send it to.
+struct Person {
+    http: reqwest::Client,
+    cookies: std::sync::Mutex<BTreeMap<String, String>>,
+    ports: [u16; 4],
+}
+
+struct Reply {
+    status: u16,
+    headers: reqwest::header::HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+}
+
+impl Person {
+    fn new(s: &Stack) -> Self {
+        let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        Self { http, cookies: Default::default(), ports: [s.auth, s.admin, s.api, s.gateway] }
+    }
+
+    fn port(&self, path: &str) -> u16 {
+        let [auth, admin, api, gateway] = self.ports;
+        if path.starts_with("/api/auth/") {
+            auth
+        } else if path.starts_with("/api/admin/") {
+            admin
+        } else if path.starts_with("/api/endpoints") {
+            gateway
+        } else {
+            api
+        }
+    }
+
+    async fn send(&self, method: &str, path: &str, body: Option<Vec<u8>>, type_: &str, origin: Option<&str>) -> Reply {
+        let url = format!("http://127.0.0.1:{}{path}", self.port(path));
+        let mut request = self.http.request(method.parse().unwrap(), url);
+        if method != "GET" {
+            request = request.header("origin", origin.unwrap_or(ORIGIN));
+        }
+        let cookie: Vec<String> = self.cookies.lock().unwrap().iter().map(|(k, v)| format!("{k}={v}")).collect();
+        if !cookie.is_empty() {
+            request = request.header("cookie", cookie.join("; "));
+        }
+        if let Some(body) = body {
+            request = request.header("content-type", type_).body(body);
+        }
+        let response = request.send().await.unwrap();
+        for value in response.headers().get_all("set-cookie") {
+            let first = value.to_str().unwrap().split(';').next().unwrap();
+            let (name, value) = first.split_once('=').unwrap();
+            let mut jar = self.cookies.lock().unwrap();
+            if value.is_empty() {
+                jar.remove(name);
+            } else {
+                jar.insert(name.into(), value.into());
+            }
+        }
+        let (status, headers) = (response.status().as_u16(), response.headers().clone());
+        Reply { status, headers, body: response.bytes().await.unwrap().to_vec() }
+    }
+
+    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> Reply {
+        let body = body.map(|b| serde_json::to_vec(&b).unwrap());
+        self.send(method, path, body, "application/json", None).await
+    }
+
+    /// A call that must answer `expect`.
+    async fn ok(&self, method: &str, path: &str, body: Option<Value>, expect: u16) -> Value {
+        let reply = self.call(method, path, body).await;
+        assert_eq!(reply.status, expect, "{method} {path}: {}", String::from_utf8_lossy(&reply.body));
+        reply.json()
+    }
+
+    async fn sign_in(&self, email: &str) -> u16 {
+        let login = self.call("GET", "/api/auth/login", None).await;
+        assert_eq!(login.status, 303);
+        let there = login.headers["location"].to_str().unwrap().to_owned();
+        let mut url = url::Url::parse(&there).unwrap();
+        url.query_pairs_mut().append_pair("email", email);
+        let back = self.http.get(url).send().await.unwrap();
+        if back.status().as_u16() != 303 {
+            return back.status().as_u16(); // the test provider refuses a disabled account
+        }
+        let back = url::Url::parse(back.headers()["location"].to_str().unwrap()).unwrap();
+        let callback = format!("{}?{}", back.path(), back.query().unwrap());
+        self.call("GET", &callback, None).await.status
+    }
+
+    async fn upload(&self, notebook: &str, name: &str, data: &[u8]) -> Reply {
+        let path = format!("/api/notebooks/{notebook}/sources?filename={name}");
+        self.send("POST", &path, Some(data.to_vec()), "application/pdf", None).await
+    }
+
+    /// The last event of an answer: its name and what it carried.
+    async fn ask(&self, conversation: &str, question: &str) -> (String, Value) {
+        let path = format!("/api/conversations/{conversation}/messages");
+        let reply = self.call("POST", &path, Some(json!({"question": question}))).await;
+        if reply.status != 200 {
+            return ("error".into(), reply.json());
+        }
+        let text = String::from_utf8(reply.body).unwrap();
+        let last = text.split("\n\n").filter(|b| b.contains("event:")).last().unwrap();
+        let name = last.lines().find_map(|l| l.strip_prefix("event:")).unwrap().trim().to_owned();
+        let data = last.lines().find_map(|l| l.strip_prefix("data:")).unwrap().trim();
+        (name, serde_json::from_str(data).unwrap())
+    }
+}
+
+const LECTURE: &[u8] = b"%PDF-1.4\nLECTURE Mitosis and the mitochondrion\n%%EOF\n";
+
+/// Runs every waiting job.
+async fn process(s: &Stack) {
+    let stop = web::Shutdown::listen();
+    while s.worker.run_one(&stop).await.unwrap() {}
+}
+
+fn id(value: &Value) -> String {
+    value["id"].as_str().unwrap().to_owned()
+}
+
+/// An admin and a student, signed in, with the shared model set.
+struct Cast {
+    admin: Person,
+    student: Person,
+    email: String,
+    student_id: String,
+    model: Value,
+}
+
+async fn cast(s: &Stack) -> Cast {
+    // The shared model sits on a private address, so an operator has to allow it first.
+    let port: u16 = s.fake_url.rsplit(':').next().unwrap().parse().unwrap();
+    yournotes::setup::grant(&s.w.owner, "shared", "127.0.0.1", port).await.unwrap();
+    let admin = Person::new(s);
+    assert_eq!(admin.sign_in("admin@example.com").await, 303);
+    let model =
+        json!({"name": "Shared", "base_url": format!("{}/v1", s.fake_url), "model": "fake", "context_size": 16000});
+    admin.ok("PUT", "/api/endpoints/shared", Some(model.clone()), 200).await;
+    let email = "student@example.com".to_owned();
+    let added = admin.ok("POST", "/api/admin/accounts", Some(json!({"email": email})), 201).await;
+    let student = Person::new(s);
+    assert_eq!(student.sign_in(&email).await, 303);
+    Cast { admin, student, email, student_id: id(&added), model }
+}
+
+#[tokio::test]
+async fn the_doors_are_shut_to_strangers_and_to_other_origins() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let guest = Person::new(&s);
+    guest.ok("GET", "/api/notebooks", None, 401).await;
+    assert_eq!(guest.call("POST", "/api/notebooks", Some(json!({"name": "x"}))).await.status, 401);
+    let me = c.admin.ok("GET", "/api/auth/me", None, 200).await;
+    assert!(me["is_admin"].as_bool().unwrap());
+    let evil =
+        c.admin.send("POST", "/api/notebooks", Some(b"{}".to_vec()), "application/json", Some("https://evil.example"));
+    assert_eq!(evil.await.status, 403);
+    assert!(
+        c.admin.send("POST", "/api/notebooks", Some(vec![b'x'; 100_000]), "application/json", None).await.status >= 400
+    );
+    c.student.ok("GET", "/api/admin/accounts", None, 403).await;
+    c.student.ok("PUT", "/api/endpoints/shared", Some(c.model.clone()), 403).await;
+    let seen = c.student.ok("GET", "/api/endpoints", None, 200).await;
+    assert_eq!(seen["shared"], json!({"name": "Shared", "model": "fake"}), "a student does not see where it is");
+    let mine = json!({"name": "mine", "base_url": c.model["base_url"], "model": "fake", "context_size": 16000});
+    c.student.ok("POST", "/api/endpoints", Some(mine), 403).await;
+    assert_eq!(c.student.ok("GET", "/api/settings", None, 200).await["deletion_days"], 30);
+    assert_eq!(c.student.call("POST", "/api/auth/logout", None).await.status, 204);
+    c.student.ok("GET", "/api/notebooks", None, 401).await;
+}
+
+#[tokio::test]
+async fn a_file_is_read_and_a_question_answered_from_it() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    assert_eq!(student.upload(&notebook, "notes.txt", b"plain text").await.status, 422);
+    let file = student.upload(&notebook, "lecture.pdf", LECTURE).await;
+    assert_eq!(file.status, 202, "{}", String::from_utf8_lossy(&file.body));
+    let file = id(&file.json());
+    assert_eq!(student.upload(&notebook, "again.pdf", LECTURE).await.status, 409, "the same file twice");
+    let bad = id(&student.upload(&notebook, "broken.pdf", b"%PDF-1.4\nnothing else").await.json());
+    process(&s).await;
+    let done = student.ok("GET", &format!("/api/sources/{file}"), None, 200).await;
+    assert_eq!((&done["status"], &done["pages"]), (&json!("ready"), &json!(2)), "{done}");
+    assert!(done["progress"]["chunks_embedded"].as_u64().unwrap() > 0);
+    assert_eq!(student.ok("GET", &format!("/api/sources/{bad}"), None, 200).await["status"], "failed");
+    let original = student.call("GET", &format!("/api/sources/{file}/original"), None).await;
+    assert_eq!((original.status, original.body.as_slice()), (200, LECTURE));
+    let listed = student.ok("GET", &format!("/api/notebooks/{notebook}/sources"), None, 200).await;
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+    let renamed = json!({"title": "Lecture 1", "label": "week 1"});
+    student.ok("PATCH", &format!("/api/sources/{file}"), Some(renamed), 200).await;
+    student.ok("PATCH", &format!("/api/notebooks/{notebook}"), Some(json!({"name": "Biology 101"})), 200).await;
+    assert_eq!(student.ok("GET", "/api/notebooks", None, 200).await.as_array().unwrap().len(), 1);
+    student.ok("GET", &format!("/api/notebooks/{notebook}"), None, 200).await;
+
+    let conversation = id(&student.ok("POST", &format!("/api/notebooks/{notebook}/conversations"), None, 201).await);
+    let (kind, result) = student.ask(&conversation, "Where does aerobic respiration happen?").await;
+    assert_eq!(kind, "result", "{result}");
+    let answer = &result["messages"][1];
+    assert_eq!(answer["outcome"], "answered", "{answer}");
+    assert_eq!(answer["citations"][0]["location"], json!({"page": 2}));
+    assert!(answer["claims"][0]["text"].as_str().unwrap().contains("mitochondrion"));
+    let (kind, result) = student.ask(&conversation, "Who won the 1998 football championship?").await;
+    assert_eq!((kind.as_str(), &result["messages"][1]["outcome"]), ("result", &json!("not_in_material")));
+    let history = student.ok("GET", &format!("/api/conversations/{conversation}/messages"), None, 200).await;
+    assert_eq!(history.as_array().unwrap().len(), 4);
+    student.ok("GET", &format!("/api/conversations/{conversation}"), None, 200).await;
+    student.ok("PATCH", &format!("/api/conversations/{conversation}"), Some(json!({"title": "Cells"})), 200).await;
+    let all = student.ok("GET", &format!("/api/notebooks/{notebook}/conversations"), None, 200).await;
+    assert_eq!(all.as_array().unwrap().len(), 1);
+    let (kind, result) = student.ask(&conversation, &"x".repeat(s.limits.max_question_chars + 1)).await;
+    assert_eq!((kind.as_str(), &result["code"]), ("error", &json!("invalid")));
+
+    // Deleting a file keeps the citation's name and page.
+    student.ok("DELETE", &format!("/api/sources/{file}"), None, 204).await;
+    let history = student.ok("GET", &format!("/api/conversations/{conversation}/messages"), None, 200).await;
+    let old = &history[1]["citations"][0];
+    assert_eq!((&old["file"], &old["title"]), (&Value::Null, &json!("Lecture 1")));
+    student.ok("DELETE", &format!("/api/conversations/{conversation}"), None, 204).await;
+    yournotes::services::maintenance::run(&s.w.worker, &s.blobs, &s.queue).await.unwrap();
+    student.ok("DELETE", &format!("/api/notebooks/{notebook}"), None, 204).await;
+}
+
+#[tokio::test]
+async fn another_person_reaches_none_of_it() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let notebook = id(&c.student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    let file = id(&c.student.upload(&notebook, "lecture.pdf", LECTURE).await.json());
+    let conversation = id(&c.student.ok("POST", &format!("/api/notebooks/{notebook}/conversations"), None, 201).await);
+    let other = Person::new(&s);
+    c.admin.ok("POST", "/api/admin/accounts", Some(json!({"email": "other@example.com"})), 201).await;
+    assert_eq!(other.sign_in("other@example.com").await, 303);
+    for path in [
+        format!("/api/notebooks/{notebook}"),
+        format!("/api/notebooks/{notebook}/sources"),
+        format!("/api/sources/{file}"),
+        format!("/api/sources/{file}/original"),
+        format!("/api/conversations/{conversation}/messages"),
+        format!("/api/conversations/{conversation}"),
+        format!("/api/notebooks/{notebook}/conversations"),
+    ] {
+        other.ok("GET", &path, None, 404).await;
+    }
+    for (method, path, body) in [
+        ("PATCH", format!("/api/notebooks/{notebook}"), Some(json!({"name": "x"}))),
+        ("POST", format!("/api/notebooks/{notebook}/conversations"), None),
+        ("PATCH", format!("/api/sources/{file}"), Some(json!({"title": "x"}))),
+        ("PATCH", format!("/api/conversations/{conversation}"), Some(json!({"title": "x"}))),
+        ("DELETE", format!("/api/conversations/{conversation}"), None),
+        ("DELETE", format!("/api/sources/{file}"), None),
+        ("DELETE", format!("/api/notebooks/{notebook}"), None),
+    ] {
+        other.ok(method, &path, body, 404).await;
+    }
+    assert_eq!(other.upload(&notebook, "x.pdf", LECTURE).await.status, 404);
+    let (kind, result) = other.ask(&conversation, "What is mitosis?").await;
+    assert_eq!((kind.as_str(), &result["code"]), ("error", &json!("not_found")));
+}
+
+#[tokio::test]
+async fn a_student_uses_their_own_model_until_it_is_removed_or_the_shared_one_runs_out() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let port: u16 = s.fake_url.rsplit(':').next().unwrap().parse().unwrap();
+    let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    student.upload(&notebook, "lecture.pdf", LECTURE).await;
+    process(&s).await;
+    let conversation = id(&student.ok("POST", &format!("/api/notebooks/{notebook}/conversations"), None, 201).await);
+
+    yournotes::setup::grant(&s.w.owner, &c.email, "127.0.0.1", port).await.unwrap();
+    let mut mine = c.model.clone();
+    mine["name"] = json!("mine");
+    mine["key"] = json!("sk-test-key");
+    let own = student.ok("POST", "/api/endpoints", Some(mine), 201).await;
+    let own_id = id(&own);
+    assert!(own["has_key"].as_bool().unwrap() && !own.to_string().contains("sk-test-key"), "a key is never returned");
+    let someone = Person::new(&s);
+    c.admin.ok("POST", "/api/admin/accounts", Some(json!({"email": "other@example.com"})), 201).await;
+    assert_eq!(someone.sign_in("other@example.com").await, 303);
+    someone.ok("PATCH", &format!("/api/endpoints/{own_id}"), Some(c.model.clone()), 404).await;
+    someone.ok("PUT", "/api/endpoints/choice", Some(json!({"choice": own_id})), 404).await;
+    let edit = json!({"name": "renamed", "revision": 1, "base_url": c.model["base_url"], "model": "fake", "context_size": 16000});
+    let changed = student.ok("PATCH", &format!("/api/endpoints/{own_id}"), Some(edit), 200).await;
+    assert!(changed["revision"] == 2 && changed["has_key"].as_bool().unwrap(), "an edit keeps the key: {changed}");
+    let moved = json!({"name": "renamed", "revision": 2, "base_url": format!("{}/v1/x", s.fake_url), "model": "fake", "context_size": 16000});
+    student.ok("PATCH", &format!("/api/endpoints/{own_id}"), Some(moved), 422).await;
+    student.ok("PUT", "/api/endpoints/choice", Some(json!({"choice": own_id})), 204).await;
+    let (kind, result) = student.ask(&conversation, "What is the mitochondrion?").await;
+    assert_eq!((kind.as_str(), &result["messages"][1]["outcome"]), ("result", &json!("answered")), "{result}");
+    student.ok("DELETE", &format!("/api/endpoints/{own_id}"), None, 204).await;
+    let (kind, result) = student.ask(&conversation, "What is the mitochondrion?").await;
+    assert!(kind == "error" && result["message"].as_str().unwrap().contains("Choose a model"), "{result}");
+
+    student.ok("PUT", "/api/endpoints/choice", Some(json!({"choice": "shared"})), 204).await;
+    let used = s.limits.shared_tokens_per_5h;
+    sqlx::query("INSERT INTO shared_usage (account_id, tokens) SELECT id, $1 FROM account WHERE email = $2")
+        .bind(used)
+        .bind(&c.email)
+        .execute(&s.w.owner)
+        .await
+        .unwrap();
+    let (kind, result) = student.ask(&conversation, "What is the mitochondrion?").await;
+    assert!(kind == "error" && result["code"] == "rate_limited" && !result["retry_at"].is_null(), "{result}");
+}
+
+#[tokio::test]
+async fn an_admin_limits_disables_and_deletes_accounts() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let rows = c.admin.ok("GET", "/api/admin/accounts", None, 200).await;
+    assert!(rows.as_array().unwrap().iter().all(|r| r.as_object().unwrap().len() == 5), "{rows}");
+    let notebook = id(&c.student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    let path = format!("/api/admin/accounts/{}", c.student_id);
+    c.admin.ok("PATCH", &path, Some(json!({"storage_limit": 10})), 200).await;
+    let refused = c.student.upload(&notebook, "big.pdf", LECTURE).await;
+    assert_eq!(refused.status, 409, "{}", String::from_utf8_lossy(&refused.body));
+    c.admin.ok("PATCH", &path, Some(json!({"enabled": false})), 200).await;
+    c.student.ok("GET", "/api/notebooks", None, 401).await;
+    assert_eq!(c.student.sign_in(&c.email).await, 403, "a disabled account cannot sign in");
+    c.admin.ok("PATCH", &path, Some(json!({"enabled": true})), 200).await;
+    assert_eq!(c.student.sign_in(&c.email).await, 303);
+    c.admin.ok("DELETE", &path, None, 204).await;
+    assert_eq!(c.student.sign_in(&c.email).await, 403, "a deleted account cannot sign in");
+    let me = id(&c.admin.ok("GET", "/api/auth/me", None, 200).await);
+    c.admin.ok("DELETE", &format!("/api/admin/accounts/{me}"), None, 409).await;
+}

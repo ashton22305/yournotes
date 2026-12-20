@@ -1,54 +1,19 @@
 //! The database is the last line between users, so it is tested directly, as each service's role.
 //! Needs TEST_DATABASE_URL (scripts/dev provides one).
 
+mod common;
+
+use common::{World, world};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 use yournotes::config::Limits;
 use yournotes::error::Code;
 use yournotes::{db, setup};
 
-struct World {
-    owner: PgPool,
-    auth: PgPool,
-    admin: PgPool,
-    api: PgPool,
-    worker: PgPool,
-    gateway: PgPool,
-}
-
 struct User {
     id: Uuid,
     token: String,
     notebook: Uuid,
-}
-
-/// A fresh database per test.
-async fn world() -> World {
-    let base = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
-    let server = db::pool(&base, 1).unwrap();
-    let name = format!("t{}", Uuid::new_v4().simple());
-    // Roles are shared by the whole server, so migrations run one at a time.
-    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one = LOCK.lock().await;
-    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&server).await.unwrap();
-    let url = |user: &str, password: &str| {
-        let mut u = url::Url::parse(&base).unwrap();
-        u.set_username(user).unwrap();
-        u.set_password(Some(password)).unwrap();
-        u.set_path(&name);
-        db::pool(u.as_str(), 4).unwrap()
-    };
-    let owner = url("postgres", "test");
-    let passwords: Vec<_> = setup::ROLES.iter().map(|r| (*r, "pw".to_owned())).collect();
-    setup::migrate(&owner, &Limits::defaults(), &passwords).await.unwrap();
-    World {
-        owner,
-        auth: url("auth", "pw"),
-        admin: url("admin", "pw"),
-        api: url("api", "pw"),
-        worker: url("worker", "pw"),
-        gateway: url("gateway", "pw"),
-    }
 }
 
 async fn exec(pool: &PgPool, sql: &str) {

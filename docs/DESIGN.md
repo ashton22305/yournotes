@@ -889,11 +889,17 @@ CI also runs checks that need no judgement, and each fails the build (`.github/w
 | `jscpd` | Copied code, in Rust, TypeScript, Svelte and Python |
 | `cargo deny`, `npm audit` | Advisories, licences, banned crates (a second TLS stack), where crates come from |
 | `hadolint`, `trivy config`, `docker compose config`, `gitleaks` | Dockerfiles, container settings, Compose files, secrets in the history |
+| `cargo llvm-cov --fail-under-lines 85` | At least 85% of the Rust lines are run by the cargo tests (unit, database and service tests). Left out: the start-up code in `src/bin`, which only runs as a process, and the parser service, which needs the PDFium library |
 | `cargo mutants --in-diff` (pull requests) | Each changed line of Rust is altered a little, and the tests must fail. A test that passes either way proves nothing |
 
 Mutation testing covers only the lines a pull request changes, so its cost follows the size of the
-change. It runs the unit and database tests; handlers and glue that only the end-to-end tests reach
-are left out of it (`.cargo/mutants.toml`).
+change. It runs the unit, database and service tests; the upload loop, which only the end-to-end
+tests reach, is left out of it (`.cargo/mutants.toml`).
+
+The service tests (`tests/services.rs`) run auth, admin, api and gateway and the worker in one
+process, against a real Postgres, Azurite and the test provider, and walk through what a person
+does: sign in, add a model, add a file, ask, and try to reach someone else's data. The end-to-end
+tests still run the real containers.
 
 ## 18. Build order
 

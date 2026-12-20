@@ -74,6 +74,7 @@ with sync_playwright() as p:
     page.get_by_label("Name").fill(title)
     page.get_by_label("URL").fill("http://fake:8080/v1")
     page.get_by_label("Model", exact=True).fill("fake")
+    page.get_by_label("Context size in tokens").fill("16000")  # there is no default to leave
     page.get_by_label("Key", exact=True).fill("sk-test-key")
     page.get_by_role("button", name="Save").click()
     mine = page.locator("fieldset div.row").filter(has_text=title)

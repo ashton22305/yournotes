@@ -54,7 +54,7 @@ volumes together, and `GATEWAY_KEYS` from `.env` separately.
 Everything builds in containers.
 
 ```sh
-scripts/dev cargo test --all-features     # unit and database tests, with a throwaway Postgres
+scripts/dev cargo test --all-features     # unit, database and service tests, with a throwaway Postgres and Azurite
 scripts/dev cargo clippy --all-features --all-targets
 scripts/dev cargo fmt --check
 python3 scripts/checks/limits.py          # no limit in code; config, struct and docs agree
