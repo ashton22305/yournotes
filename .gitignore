@@ -7,3 +7,4 @@ web/.astro/
 __pycache__/
 /changes.diff
 /mutants.out*/
+/pdfium/

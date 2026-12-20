@@ -2,6 +2,7 @@
 #![allow(dead_code, reason = "each test binary uses some of this")]
 
 use sqlx::{AssertSqlSafe, PgPool};
+use std::time::Duration;
 use uuid::Uuid;
 use yournotes::config::Limits;
 use yournotes::{db, setup};
@@ -45,4 +46,73 @@ pub async fn world() -> World {
         worker: url("worker", "pw"),
         gateway: url("gateway", "pw"),
     }
+}
+
+/// A minimal text PDF, one list of lines per page.
+pub fn pdf(pages: &[&[&str]]) -> Vec<u8> {
+    let mut objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        vec![],
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ];
+    let mut kids = vec![];
+    for lines in pages {
+        let shown: String = lines.iter().map(|l| format!("({l}) Tj T* ")).collect();
+        let text = format!("BT /F1 12 Tf 72 720 Td 16 TL {shown}ET");
+        objects.push(format!("<< /Length {} >>\nstream\n{text}\nendstream", text.len()).into_bytes());
+        let content = objects.len();
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content} 0 R >>"
+            )
+            .into_bytes(),
+        );
+        kids.push(format!("{} 0 R", objects.len()));
+    }
+    objects[1] = format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), kids.len()).into_bytes();
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![];
+    for (n, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n", n + 1).as_bytes());
+        out.extend(body);
+        out.extend(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for offset in offsets {
+        out.extend(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend(
+        format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes(),
+    );
+    out
+}
+
+/// The parser service, as its own process: it reads each file in a child of itself. `settings` change
+/// lines of the shipped configuration, such as `("max_pages", "2")`.
+pub async fn parser_process(settings: &[(&str, &str)]) -> (tokio::process::Child, u16) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut config = String::new();
+    for line in include_str!("../../config/yournotes.toml").lines() {
+        let changed = settings.iter().find(|(key, _)| line.starts_with(&format!("{key} = ")));
+        config.push_str(&changed.map_or(line.to_owned(), |(key, value)| format!("{key} = {value}")));
+        config.push('\n');
+    }
+    let file = std::env::temp_dir().join(format!("yn-{port}.toml"));
+    std::fs::write(&file, config).unwrap();
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_parser"))
+        .env("LISTEN", format!("127.0.0.1:{port}"))
+        .env("YN_CONFIG", &file)
+        .envs(std::env::var("PDFIUM_DIR").map(|d| ("PDFIUM_DIR", d)))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            return (child, port);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the parser did not start");
 }

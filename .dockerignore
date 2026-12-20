@@ -10,3 +10,4 @@ web/node_modules
 web/dist
 web/.astro
 !deploy/web.Caddyfile
+!scripts/fetch-pdfium

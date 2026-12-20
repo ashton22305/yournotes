@@ -8,10 +8,6 @@ publish = false
 # The fake sign-in, chat and embedding provider used by tests. Never in a release image.
 testkit = ["dep:rsa"]
 
-[[test]]
-name = "services"
-required-features = ["testkit"]
-
 [[bin]]
 name = "fake-provider"
 path = "src/bin/fake_provider.rs"
@@ -71,3 +67,16 @@ cognitive_complexity = "warn"
 
 [profile.dev]
 debug = 0
+
+# The test provider makes a 2048-bit RSA key each time it starts, which takes tens of seconds
+# unoptimized and made the service tests fail on a busy machine.
+[profile.dev.package.rsa]
+opt-level = 3
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+[profile.dev.package.num-integer]
+opt-level = 3
+[profile.dev.package.num-traits]
+opt-level = 3
+[profile.dev.package.num-iter]
+opt-level = 3

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Downloads the PDFium library the parser reads files with, into DIR/lib (default ./pdfium).
+# The one place that says which build: the parser image, CI and scripts/dev all call this.
+#   PDFIUM_ARCH=arm64|x64 overrides the machine's own.
+set -euo pipefail
+dir="${1:-pdfium}"
+arch="${PDFIUM_ARCH:-$([ "$(uname -m)" = aarch64 ] && echo arm64 || echo x64)}"
+[ -e "$dir/lib/libpdfium.so" ] && exit 0
+mkdir -p "$dir"
+curl -fsSL "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8179/pdfium-linux-$arch.tgz" \
+  | tar -xz -C "$dir"

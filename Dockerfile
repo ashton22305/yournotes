@@ -21,10 +21,9 @@ COPY --from=build /out/ /usr/local/bin/
 
 FROM debian:trixie-slim AS pdfium
 ARG TARGETARCH
+COPY scripts/fetch-pdfium /usr/local/bin/
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
- && arch=$([ "$TARGETARCH" = arm64 ] && echo arm64 || echo x64) \
- && curl -fsSL -o /tmp/p.tgz "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8179/pdfium-linux-$arch.tgz" \
- && mkdir /pdfium && tar -xzf /tmp/p.tgz -C /pdfium
+ && PDFIUM_ARCH=$([ "$TARGETARCH" = arm64 ] && echo arm64 || echo x64) fetch-pdfium /pdfium
 
 # The parser image holds no other service's program.
 FROM base AS parser

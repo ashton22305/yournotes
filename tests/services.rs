@@ -4,18 +4,18 @@
 //!
 //! Needs TEST_DATABASE_URL and TEST_STORAGE_HOST, the host of Azurite (scripts/dev provides both).
 
+// Only with the test provider, which these tests start.
+#![cfg(feature = "testkit")]
+
 mod common;
 
 use axum::Router;
-use axum::response::IntoResponse;
-use axum::routing::post;
-use common::{World, world};
+use common::{World, parser_process, pdf, world};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use yournotes::config::Limits;
-use yournotes::error::Error;
 use yournotes::llm::Embedder;
 use yournotes::oidc::{Directory, Provider};
 use yournotes::services::{admin, api, auth, gateway, worker};
@@ -79,23 +79,11 @@ async fn fake_provider() -> Provider2 {
     panic!("the test provider would not start");
 }
 
-/// Reads a PDF the way the parser would: two pages for a lecture, a refusal for a damaged file.
-async fn stand_in_parser(file: axum::body::Bytes) -> axum::response::Response {
-    let text = String::from_utf8_lossy(&file);
-    if text.contains("nothing else") {
-        return Error::invalid("That file is damaged.").into_response();
-    }
-    axum::Json(json!({"producer": "test", "pages": [
-        {"text": "Cell division\nMitosis produces two genetically identical daughter cells.", "flagged": false},
-        {"text": "Respiration\nThe mitochondrion is the main site of aerobic respiration.", "flagged": false},
-    ]}))
-    .into_response()
-}
-
 struct Stack {
     w: World,
     limits: Limits,
     _fake: Provider2,
+    _parser: tokio::process::Child,
     fake_url: String,
     auth: u16,
     admin: u16,
@@ -201,9 +189,22 @@ async fn stack() -> Stack {
         body,
     ))
     .await;
-    let parser = serve(Router::new().route("/parse", post(stand_in_parser))).await;
+    let (parser_child, parser) = parser_process(&[]).await;
     let worker = a_worker(&w, &limits, (blobs.clone(), queue.clone()), embedder, parser);
-    Stack { w, limits, _fake: fake, fake_url, auth, admin, api, gateway: management, worker, blobs, queue }
+    Stack {
+        w,
+        limits,
+        _fake: fake,
+        _parser: parser_child,
+        fake_url,
+        auth,
+        admin,
+        api,
+        gateway: management,
+        worker,
+        blobs,
+        queue,
+    }
 }
 
 fn base64_32() -> String {
@@ -324,7 +325,12 @@ impl Person {
     }
 }
 
-const LECTURE: &[u8] = b"%PDF-1.4\nLECTURE Mitosis and the mitochondrion\n%%EOF\n";
+fn lecture() -> Vec<u8> {
+    pdf(&[
+        &["Cell division", "Mitosis produces two genetically identical daughter cells."],
+        &["Respiration", "The mitochondrion is the main site of aerobic respiration."],
+    ])
+}
 
 /// Runs every waiting job.
 async fn process(s: &Stack) {
@@ -394,10 +400,10 @@ async fn a_file_is_read_and_a_question_answered_from_it() {
     let student = &c.student;
     let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
     assert_eq!(student.upload(&notebook, "notes.txt", b"plain text").await.status, 422);
-    let file = student.upload(&notebook, "lecture.pdf", LECTURE).await;
+    let file = student.upload(&notebook, "lecture.pdf", &lecture()).await;
     assert_eq!(file.status, 202, "{}", String::from_utf8_lossy(&file.body));
     let file = id(&file.json());
-    assert_eq!(student.upload(&notebook, "again.pdf", LECTURE).await.status, 409, "the same file twice");
+    assert_eq!(student.upload(&notebook, "again.pdf", &lecture()).await.status, 409, "the same file twice");
     let bad = id(&student.upload(&notebook, "broken.pdf", b"%PDF-1.4\nnothing else").await.json());
     process(&s).await;
     let done = student.ok("GET", &format!("/api/sources/{file}"), None, 200).await;
@@ -405,7 +411,7 @@ async fn a_file_is_read_and_a_question_answered_from_it() {
     assert!(done["progress"]["chunks_embedded"].as_u64().unwrap() > 0);
     assert_eq!(student.ok("GET", &format!("/api/sources/{bad}"), None, 200).await["status"], "failed");
     let original = student.call("GET", &format!("/api/sources/{file}/original"), None).await;
-    assert_eq!((original.status, original.body.as_slice()), (200, LECTURE));
+    assert_eq!((original.status, original.body), (200, lecture()));
     let listed = student.ok("GET", &format!("/api/notebooks/{notebook}/sources"), None, 200).await;
     assert_eq!(listed.as_array().unwrap().len(), 2);
     let renamed = json!({"title": "Lecture 1", "label": "week 1"});
@@ -447,7 +453,7 @@ async fn another_person_reaches_none_of_it() {
     let s = stack().await;
     let c = cast(&s).await;
     let notebook = id(&c.student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
-    let file = id(&c.student.upload(&notebook, "lecture.pdf", LECTURE).await.json());
+    let file = id(&c.student.upload(&notebook, "lecture.pdf", &lecture()).await.json());
     let conversation = id(&c.student.ok("POST", &format!("/api/notebooks/{notebook}/conversations"), None, 201).await);
     let other = Person::new(&s);
     c.admin.ok("POST", "/api/admin/accounts", Some(json!({"email": "other@example.com"})), 201).await;
@@ -474,7 +480,7 @@ async fn another_person_reaches_none_of_it() {
     ] {
         other.ok(method, &path, body, 404).await;
     }
-    assert_eq!(other.upload(&notebook, "x.pdf", LECTURE).await.status, 404);
+    assert_eq!(other.upload(&notebook, "x.pdf", &lecture()).await.status, 404);
     let (kind, result) = other.ask(&conversation, "What is mitosis?").await;
     assert_eq!((kind.as_str(), &result["code"]), ("error", &json!("not_found")));
 }
@@ -486,7 +492,7 @@ async fn a_student_uses_their_own_model_until_it_is_removed_or_the_shared_one_ru
     let student = &c.student;
     let port: u16 = s.fake_url.rsplit(':').next().unwrap().parse().unwrap();
     let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
-    student.upload(&notebook, "lecture.pdf", LECTURE).await;
+    student.upload(&notebook, "lecture.pdf", &lecture()).await;
     process(&s).await;
     let conversation = id(&student.ok("POST", &format!("/api/notebooks/{notebook}/conversations"), None, 201).await);
 
@@ -535,7 +541,7 @@ async fn an_admin_limits_disables_and_deletes_accounts() {
     let notebook = id(&c.student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
     let path = format!("/api/admin/accounts/{}", c.student_id);
     c.admin.ok("PATCH", &path, Some(json!({"storage_limit": 10})), 200).await;
-    let refused = c.student.upload(&notebook, "big.pdf", LECTURE).await;
+    let refused = c.student.upload(&notebook, "big.pdf", &lecture()).await;
     assert_eq!(refused.status, 409, "{}", String::from_utf8_lossy(&refused.body));
     c.admin.ok("PATCH", &path, Some(json!({"enabled": false})), 200).await;
     c.student.ok("GET", "/api/notebooks", None, 401).await;
