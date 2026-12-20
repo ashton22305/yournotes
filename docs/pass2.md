@@ -39,7 +39,7 @@ Out, and left for the third pass or later:
 | D2 | Word and PowerPoint, old and new formats, are read inside the parser with the `office_oxide` crate. No LibreOffice, no new image, no PDF conversion (section 6) |
 | D3 | Notes are versioned. A citation names the version it used. Search uses only the current version (section 5) |
 | D4 | The evaluation uses the free GLM through the shared model. It is run on demand, not in every pull request, and it must tolerate a 429 |
-| D5 | Mutation targets (section 3): 85% of viable mutants caught over the crate, 95% in the modules that guard access, keys, addresses and quotes. In a pull request, every missed mutant is fixed or listed with a reason. Proposed, not yet agreed |
+| D5 | Mutation targets (section 3): 85% of viable mutants caught over the crate, 95% in the modules that guard access, keys, addresses and quotes. In a pull request, every missed mutant is fixed or listed with a reason. Agreed |
 | D6 | Nothing in this pass needs a real Entra tenant. Sign-in code stays as it is, still unverified |
 | D7 | No data migration. The only first-pass data is on one development machine, and `migrations/FROZEN` is still 0, so schema changes edit the existing migrations in place and the local database is reset. `FROZEN` is raised at the first real release, not before |
 | D8 | Every new limit goes in `config/yournotes.toml` and `docs/contracts.md`, like the first pass (`scripts/checks/limits.py` enforces it) |
