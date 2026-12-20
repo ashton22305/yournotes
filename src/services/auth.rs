@@ -145,6 +145,13 @@ async fn logout(State(app): State<Arc<Auth>>, Session(token): Session) -> Result
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_failed_sign_in_is_forbidden_and_says_nothing_of_why() {
+        let e = super::failed();
+        assert_eq!(e.code, crate::error::Code::Forbidden);
+        assert_eq!(e.message, "Sign-in failed. Go back and try again.");
+    }
+
+    #[test]
     fn a_session_lasts_whole_days() {
         assert_eq!(super::session_seconds(30), 2_592_000);
     }

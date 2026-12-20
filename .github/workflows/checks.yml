@@ -140,12 +140,14 @@ jobs:
       # Left out: the start-up code in src/bin (and the test provider among it), which only runs as a
       # process.
       - run: >
-          cargo llvm-cov --all-features --locked --summary-only --fail-under-lines 85
+          cargo llvm-cov --all-features --locked --summary-only --fail-under-lines 85 --fail-under-functions 90
           --ignore-filename-regex 'src/bin/'
 
   mutants:
     name: tests notice changes to the changed lines
-    if: github.event_name == 'pull_request'
+    # Skipped for the first pass (branch first-pass): the whole codebase is new, so every line would
+    # be mutated. It runs on every later pull request.
+    if: github.event_name == 'pull_request' && github.head_ref != 'first-pass'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     services:

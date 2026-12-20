@@ -142,3 +142,24 @@ impl IntoResponse for Error {
         response
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_out_of_time_is_unavailable_and_blames_no_dependency() {
+        let e = Error::too_slow();
+        assert_eq!(e.code, Code::Unavailable);
+        assert_eq!(e.status(), 503);
+        assert!(e.dependency.is_none());
+    }
+
+    #[test]
+    fn every_code_has_the_status_the_contract_names() {
+        assert_eq!(Error::not_found().status(), 404);
+        assert_eq!(Error::invalid("x").status(), 422);
+        assert_eq!(Error::forbidden("x").status(), 403);
+        assert_eq!(Error::upstream(Dependency::ChatModel, "x").status(), 502);
+    }
+}

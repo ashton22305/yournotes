@@ -170,3 +170,13 @@ impl Shutdown {
         self.0.clone().wait_for(|stop| *stop).await.ok();
     }
 }
+
+#[cfg(test)]
+mod shutdown {
+    use super::*;
+
+    #[tokio::test]
+    async fn nobody_has_asked_to_stop_yet() {
+        assert!(!Shutdown::listen().unwrap().requested());
+    }
+}

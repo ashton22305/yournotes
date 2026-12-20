@@ -217,3 +217,54 @@ pub fn env(name: &str) -> Result<String, ConfigError> {
 pub fn env_or(name: &str, default: &str) -> Result<String, ConfigError> {
     Ok(env_opt(name)?.unwrap_or_else(|| default.to_owned()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str, text: &str) -> String {
+        let path = std::env::temp_dir().join(format!("yournotes-{}-{name}", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_config_error_says_what_is_wrong_and_becomes_an_internal_error() {
+        let e = ConfigError::new("X is not set".into());
+        assert_eq!(e.to_string(), "X is not set");
+        let e = crate::error::Error::from(e);
+        assert_eq!(e.code, crate::error::Code::Internal);
+        assert_eq!(e.status(), 500);
+    }
+
+    #[test]
+    fn settings_come_from_the_environment_or_the_default() {
+        assert!(env("PATH").unwrap().contains('/'));
+        assert!(env_opt("YN_SURELY_NOT_SET").unwrap().is_none());
+        assert_eq!(env_or("YN_SURELY_NOT_SET", "fallback").unwrap(), "fallback");
+        assert!(env_or("PATH", "fallback").unwrap().contains('/'));
+        assert!(env("YN_SURELY_NOT_SET").unwrap_err().to_string().contains("YN_SURELY_NOT_SET is not set"));
+    }
+
+    #[test]
+    fn a_config_file_is_read_checked_and_named_when_it_is_wrong() {
+        let shipped = include_str!("../config/yournotes.toml");
+        let good = scratch("good.toml", shipped);
+        assert!(Limits::from_file(&good).is_ok());
+        let broken = scratch("broken.toml", "this is not = = toml");
+        assert!(Limits::from_file(&broken).unwrap_err().to_string().contains("bad config"));
+        let missing = Limits::from_file("/nonexistent/yournotes.toml").unwrap_err().to_string();
+        assert!(missing.contains("cannot read /nonexistent/yournotes.toml"));
+        for path in [good, broken] {
+            std::fs::remove_file(path).ok();
+        }
+    }
+
+    #[test]
+    fn the_shipped_config_is_the_default() {
+        assert!(Limits::defaults().is_ok());
+        if std::env::var("YN_CONFIG").is_err() {
+            assert!(Limits::load().is_ok());
+        }
+    }
+}

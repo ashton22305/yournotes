@@ -153,3 +153,40 @@ pub fn vector_text(v: &[f32]) -> String {
     let parts: Vec<String> = v.iter().map(f32::to_string).collect();
     format!("[{}]", parts.join(","))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Code;
+
+    fn reply(content: &str, truncated: bool) -> ChatReply {
+        ChatReply { content: content.into(), truncated }
+    }
+
+    fn parsed(r: &ChatReply) -> Option<serde_json::Value> {
+        parse_reply(r)
+    }
+
+    #[test]
+    fn json_is_read_with_or_without_a_code_fence_and_never_when_cut_short() {
+        let want = Some(serde_json::json!({"a": 1}));
+        assert_eq!(parsed(&reply("{\"a\": 1}", false)), want);
+        assert_eq!(parsed(&reply("```json\n{\"a\": 1}\n```", false)), want);
+        assert_eq!(parsed(&reply("```\n{\"a\": 1}\n```", false)), want);
+        assert_eq!(parsed(&reply("{\"a\": 1}", true)), None);
+        assert_eq!(parsed(&reply("not json", false)), None);
+    }
+
+    #[test]
+    fn the_two_ways_the_embedder_fails_are_told_apart() {
+        assert_eq!(down().code, Code::Unavailable);
+        assert_eq!(unusable().code, Code::Upstream);
+    }
+
+    #[test]
+    fn the_embedder_needs_its_address_and_model() {
+        if std::env::var("EMBEDDING_URL").is_err() {
+            assert!(Embedder::from_env().is_err());
+        }
+    }
+}

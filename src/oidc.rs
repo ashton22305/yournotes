@@ -364,3 +364,15 @@ mod tests {
         assert!(check_id_token(&earlier, &published(), ISSUER, CLIENT, "a-new-sign-in").is_err());
     }
 }
+
+#[cfg(test)]
+mod failures {
+    use super::*;
+    use crate::error::Code;
+
+    #[test]
+    fn an_identity_provider_that_cannot_be_reached_is_unavailable_and_one_that_misbehaves_is_an_upstream_failure() {
+        assert_eq!(down().code, Code::Unavailable);
+        assert_eq!(refused().code, Code::Upstream);
+    }
+}

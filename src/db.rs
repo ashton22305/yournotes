@@ -77,3 +77,22 @@ fn from_database(db: &dyn sqlx::error::DatabaseError) -> Error {
     out.detail = format!("database error {:?} {:?}", code.as_deref(), db.constraint());
     out
 }
+
+#[cfg(test)]
+mod driver_errors {
+    use super::*;
+    use crate::error::Code;
+
+    #[test]
+    fn what_the_driver_says_becomes_what_the_person_is_told() {
+        assert_eq!(from_driver(sqlx::Error::RowNotFound).code, Code::NotFound);
+        assert_eq!(from_driver(sqlx::Error::PoolTimedOut).code, Code::Unavailable);
+        assert_eq!(from_driver(sqlx::Error::PoolClosed).code, Code::Unavailable);
+        assert_eq!(from_driver(sqlx::Error::WorkerCrashed).code, Code::Internal);
+    }
+
+    #[test]
+    fn a_database_address_that_cannot_be_read_is_refused_before_any_connection() {
+        assert!(pool("not a url", 1, 1).is_err());
+    }
+}

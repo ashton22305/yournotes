@@ -884,13 +884,13 @@ CI also runs checks that need no judgement, and each fails the build (`.github/w
 | `scripts/checks/contracts.py` | Every browser-facing route, and every error code with its status and retry flag, is the same in the code and in `contracts.md` |
 | `scripts/checks/migrations.py` | A migration that has shipped (`migrations/FROZEN`) is never edited |
 | `tests/access.snap` | Each role's column grants, policies, function rights and row security, as text. A change to who can reach what shows in the diff and fails until the snapshot is updated on purpose |
-| `cargo fmt`, `cargo clippy -D warnings` (in the test workflow) | Formatting. The lints in `Cargo.toml`: no `unwrap`, `expect`, `panic`, string slicing or printing in service code without a stated reason, and a limit on function length and complexity (`clippy.toml`) |
+| `cargo fmt`, `cargo clippy -D warnings` (in the test workflow) | Formatting. The lints in `Cargo.toml`: no `unwrap`, `expect`, `panic`, string slicing or printing in service code, and limits of 15 complexity, 20 lines and 5 arguments per function (`clippy.toml`). No `allow` or `expect` attribute outside tests (`scripts/checks/exceptions.py`). The web code is held to the same limits by ESLint |
 | `cargo machete`, `knip` | Dependencies, files and exports that nothing uses |
 | `jscpd` | Copied code, in Rust, TypeScript, Svelte and Python |
 | `cargo deny`, `npm audit` | Advisories, licences, banned crates (a second TLS stack), where crates come from |
 | `hadolint`, `trivy config`, `docker compose config`, `gitleaks` | Dockerfiles, container settings, Compose files, secrets in the history |
-| `cargo llvm-cov --fail-under-lines 85` | At least 85% of the Rust lines are run by the cargo tests (unit, database and service tests). Left out: the start-up code in `src/bin`, which only runs as a process |
-| `cargo mutants --in-diff` (pull requests) | Each changed line of Rust is altered a little, and the tests must fail. A test that passes either way proves nothing |
+| `cargo llvm-cov --fail-under-lines 85 --fail-under-functions 90` | At least 85% of the Rust lines and 90% of the functions are run by the cargo tests (unit, database and service tests). Left out: the start-up code in `src/bin`, which only runs as a process |
+| `cargo mutants --in-diff` (pull requests, except the first pass, whose whole codebase is new) | Each changed line of Rust is altered a little, and the tests must fail. A test that passes either way proves nothing |
 
 Mutation testing covers only the lines a pull request changes, so its cost follows the size of the
 change. It runs the unit, database and service tests; the upload loop, which only the end-to-end

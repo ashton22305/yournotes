@@ -779,3 +779,27 @@ mod tests {
         assert!(netguard::client(&url, true, &[]).await.is_ok());
     }
 }
+
+#[cfg(test)]
+mod refusals {
+    use super::*;
+    use crate::error::Code;
+
+    #[test]
+    fn a_models_status_says_whose_fault_it_is() {
+        assert!(refusal_for(200).is_none());
+        for status in [401, 403, 404, 400, 422, 302] {
+            assert_eq!(refusal_for(status).unwrap().code, Code::Upstream, "{status}");
+        }
+        for status in [429, 500, 503] {
+            assert_eq!(refusal_for(status).unwrap().code, Code::Unavailable, "{status}");
+        }
+    }
+
+    #[test]
+    fn a_failure_is_billed_only_when_the_model_may_have_worked() {
+        assert!(!unpaid(down()).billed);
+        assert!(paid(down()).billed);
+        assert_eq!(paid(unusable("x")).error.code, Code::Upstream);
+    }
+}

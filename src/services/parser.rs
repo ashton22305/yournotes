@@ -155,3 +155,63 @@ pub fn read_pdf(
     }
     Ok(Parsed { producer: "pdfium".into(), pages })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Code;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{ExitStatus, Output};
+
+    fn output(code: i32, stdout: &str) -> Output {
+        Output { status: ExitStatus::from_raw(code << 8), stdout: stdout.as_bytes().to_vec(), stderr: Vec::new() }
+    }
+
+    fn parser() -> Parser {
+        Parser {
+            timeout: Duration::from_secs(1),
+            memory_mb: 64,
+            max_pages: 7,
+            max_text_bytes: 900,
+            flags: Flags { min_chars: 5, unreadable_percent: 40, image_percent: 12.5 },
+            max_file_bytes: 1000,
+            slot: tokio::sync::Semaphore::new(1),
+        }
+    }
+
+    #[test]
+    fn the_child_is_told_its_limits_in_order() {
+        assert_eq!(child_args(&parser()), ["child", "7", "900", "5", "40", "12.5"]);
+    }
+
+    #[test]
+    fn a_failed_file_is_the_files_fault_and_keeps_the_detail_for_the_log() {
+        let e = file_failed("it crashed");
+        assert_eq!(e.code, Code::Invalid);
+        assert_eq!(e.detail, "it crashed");
+    }
+
+    #[test]
+    fn the_childs_answer_is_read_or_blamed_on_the_file() {
+        let good = serde_json::to_string(&Ok::<_, String>(Parsed { producer: "p".into(), pages: Vec::new() })).unwrap();
+        assert_eq!(answer_of(&output(0, &good)).unwrap().producer, "p");
+        let reason = serde_json::to_string(&Err::<Parsed, _>("too many pages".to_owned())).unwrap();
+        assert_eq!(answer_of(&output(0, &reason)).err().unwrap().code, Code::Invalid);
+        assert_eq!(answer_of(&output(0, "garbage")).err().unwrap().detail, "the parser child wrote nothing usable");
+        assert!(answer_of(&output(1, &good)).err().unwrap().detail.contains("ended with"));
+    }
+
+    #[tokio::test]
+    async fn a_file_is_fed_to_the_child_and_its_output_comes_back() {
+        let cat = tokio::process::Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let out = feed(cat, b"some bytes").await.unwrap();
+        assert_eq!(out.stdout, b"some bytes");
+    }
+
+    #[tokio::test]
+    async fn the_child_starts_under_a_memory_limit() {
+        let mut child = spawn_child(&parser()).unwrap();
+        assert!(child.stdin.take().is_some());
+        child.kill().await.unwrap();
+    }
+}

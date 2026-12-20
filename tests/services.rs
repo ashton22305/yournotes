@@ -595,3 +595,14 @@ async fn an_admin_limits_disables_and_deletes_accounts() {
         "{actions:?}"
     );
 }
+
+#[tokio::test]
+async fn a_queued_message_is_hidden_while_it_is_handled_and_gone_once_deleted() {
+    let (_, queue) = storage().await;
+    assert!(queue.receive(30).await.unwrap().is_none(), "an empty queue has nothing to give");
+    queue.send("hello").await.unwrap();
+    let message = queue.receive(30).await.unwrap().expect("the message");
+    assert!(queue.receive(30).await.unwrap().is_none(), "hidden from everyone else for now");
+    queue.delete(&message).await.unwrap();
+    queue.delete(&message).await.unwrap();
+}

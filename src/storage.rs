@@ -204,3 +204,17 @@ pub fn from_env() -> Result<(Blobs, Queue)> {
     let blobs = Blobs::new(account.clone(), &env("BLOB_URL")?, "files");
     Ok((blobs, Queue::new(account, &env("QUEUE_URL")?, "jobs")))
 }
+
+#[cfg(test)]
+mod xml {
+    use super::*;
+
+    #[test]
+    fn a_tag_is_the_text_between_its_markers() {
+        let xml = "<Message><Id>a1</Id><Receipt>r&amp;2</Receipt></Message>";
+        assert_eq!(tag(xml, "Id"), Some("a1"));
+        assert_eq!(tag(xml, "Receipt"), Some("r&amp;2"));
+        assert_eq!(tag(xml, "Missing"), None);
+        assert_eq!(tag("<Id>unclosed", "Id"), None);
+    }
+}

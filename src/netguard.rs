@@ -214,3 +214,21 @@ mod tests {
         assert!(normalize("file:///etc/passwd").is_err());
     }
 }
+
+#[cfg(test)]
+mod addresses {
+    use super::*;
+
+    #[test]
+    fn an_address_must_be_a_url_that_is_plain() {
+        assert_eq!(normalize("not a url").unwrap_err().code, crate::error::Code::Invalid);
+        assert_eq!(normalize("https://x.example/v1/?q=1").unwrap_err().code, crate::error::Code::Invalid);
+        assert_eq!(normalize(" https://x.example/v1/ ").unwrap().0, "https://x.example/v1");
+    }
+
+    #[tokio::test]
+    async fn a_name_that_does_not_exist_is_unavailable() {
+        let url = Url::parse("https://nothing.invalid/").unwrap();
+        assert_eq!(resolve(&url).await.unwrap_err().code, crate::error::Code::Unavailable);
+    }
+}
