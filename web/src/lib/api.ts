@@ -116,6 +116,41 @@ export async function upload(notebook: string, file: File): Promise<SourceFile> 
 
 export type Stage = { stage: string; count: number | null };
 
+/** One server-sent event: its name and its decoded data, or nothing for a block without both. */
+function parseBlock(block: string): { name: string; parsed: unknown } | null {
+  const lines = block.split('\n');
+  const name = lines
+    .find((l) => l.startsWith('event:'))
+    ?.slice(6)
+    .trim();
+  const data = lines
+    .filter((l) => l.startsWith('data:'))
+    .map((l) => l.slice(5).trimStart())
+    .join('\n');
+  if (!name || !data) return null;
+  return { name, parsed: JSON.parse(data) };
+}
+
+/** The complete event blocks in a buffer, and what is left over after them. */
+function takeBlocks(buffer: string): { blocks: string[]; rest: string } {
+  const parts = buffer.split('\n\n');
+  return { blocks: parts.slice(0, -1), rest: parts[parts.length - 1] ?? '' };
+}
+
+/** Reports progress, throws a reported error, and returns the messages of the final result. */
+function handle(event: { name: string; parsed: unknown } | null, onProgress: (p: Stage) => void): Message[] | null {
+  if (event?.name === 'progress') onProgress(event.parsed as Stage);
+  if (event?.name === 'error') throw toError(event.parsed as ErrorBody);
+  return event?.name === 'result' ? (event.parsed as { messages: Message[] }).messages : null;
+}
+
+const DROPPED = 'The connection dropped. Reload to see whether the answer was saved.';
+
+function readerOf(response: Response) {
+  if (!response.body) throw new ApiError('unavailable', 'The connection dropped.', true);
+  return response.body.pipeThrough(new TextDecoderStream()).getReader();
+}
+
 /** Asks, reporting progress, and returns the saved question and answer. */
 export async function ask(conversation: string, question: string, onProgress: (p: Stage) => void): Promise<Message[]> {
   const response = await send(`/api/conversations/${conversation}/messages`, {
@@ -123,34 +158,19 @@ export async function ask(conversation: string, question: string, onProgress: (p
     body: JSON.stringify({ question }),
     headers: { 'content-type': 'application/json' },
   });
-  if (!response.body) throw new ApiError('unavailable', 'The connection dropped.', true);
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  const reader = readerOf(response);
   let buffer = '';
   for (;;) {
     const { value, done } = await reader.read().catch(() => ({ value: undefined, done: true }));
     if (done) break;
-    buffer += value ?? '';
-    let end: number;
-    while ((end = buffer.indexOf('\n\n')) >= 0) {
-      const block = buffer.slice(0, end);
-      buffer = buffer.slice(end + 2);
-      const lines = block.split('\n');
-      const name = lines
-        .find((l) => l.startsWith('event:'))
-        ?.slice(6)
-        .trim();
-      const data = lines
-        .filter((l) => l.startsWith('data:'))
-        .map((l) => l.slice(5).trimStart())
-        .join('\n');
-      if (!name || !data) continue;
-      const parsed: unknown = JSON.parse(data);
-      if (name === 'progress') onProgress(parsed as Stage);
-      if (name === 'result') return (parsed as { messages: Message[] }).messages;
-      if (name === 'error') throw toError(parsed as ErrorBody);
+    const taken = takeBlocks(buffer + (value ?? ''));
+    buffer = taken.rest;
+    for (const block of taken.blocks) {
+      const result = handle(parseBlock(block), onProgress);
+      if (result) return result;
     }
   }
-  throw new ApiError('unavailable', 'The connection dropped. Reload to see whether the answer was saved.', true);
+  throw new ApiError('unavailable', DROPPED, true);
 }
 
 export const message = (e: unknown) => (e instanceof Error ? e.message : 'Something went wrong.');

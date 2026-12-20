@@ -22,6 +22,10 @@ export default ts.config(
       // One-line handlers such as onclick={() => remove(n)} are how Svelte handlers are written.
       '@typescript-eslint/no-confusing-void-expression': ['error', { ignoreArrowShorthand: true }],
       '@typescript-eslint/restrict-template-expressions': ['error', { allowNumber: true }],
+      // The same limits as the Rust code (clippy.toml).
+      complexity: ['error', 15],
+      'max-lines-per-function': ['error', { max: 20, skipBlankLines: true, skipComments: true }],
+      'max-params': ['error', 5],
       eqeqeq: ['error', 'always'],
       'no-restricted-syntax': [
         'error',

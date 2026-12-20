@@ -114,27 +114,28 @@
     }
   }
 
+  function progressText(p: Stage): string {
+    const verbs: Record<string, string> = { reading: 'Reading', checking: 'Checking', repairing: 'Rechecking' };
+    const verb = verbs[p.stage];
+    if (!verb) return 'Searching your files';
+    return `${verb} ${p.count} ${p.stage === 'reading' ? 'passages' : 'claims'}`;
+  }
+
+  async function conversationToAsk(): Promise<string> {
+    if (current) return current;
+    const made = await api<Conversation>('POST', `/api/notebooks/${id}/conversations`);
+    conversations = [made, ...conversations];
+    current = made.id;
+    return made.id;
+  }
+
   async function submit(event?: Event) {
     event?.preventDefault();
     if (!question.trim() || working || !ready) return;
     askError = null;
     working = 'Searching your files';
     try {
-      if (!current) {
-        const made = await api<Conversation>('POST', `/api/notebooks/${id}/conversations`);
-        conversations = [made, ...conversations];
-        current = made.id;
-      }
-      const saved = await ask(current, question, (p: Stage) => {
-        working =
-          p.stage === 'reading'
-            ? `Reading ${p.count} passages`
-            : p.stage === 'checking'
-              ? `Checking ${p.count} claims`
-              : p.stage === 'repairing'
-                ? `Rechecking ${p.count} claims`
-                : 'Searching your files';
-      });
+      const saved = await ask(await conversationToAsk(), question, (p: Stage) => (working = progressText(p)));
       messages = [...messages, ...saved];
       question = '';
       conversations = await api('GET', `/api/notebooks/${id}/conversations`);
