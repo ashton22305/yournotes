@@ -9,4 +9,5 @@ FROM caddy:2-alpine
 COPY --from=build /web/dist /srv
 COPY deploy/web.Caddyfile /etc/caddy/Caddyfile
 # Serves static files on port 8080 and writes nothing.
+ENV XDG_CONFIG_HOME=/tmp XDG_DATA_HOME=/tmp
 USER 10001:10001

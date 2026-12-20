@@ -59,7 +59,13 @@ jobs:
       - run: scripts/setup --fake
       - run: docker compose up -d --build
       - name: wait for the proxy
-        run: curl -ksf --retry 60 --retry-delay 2 --retry-connrefused https://localhost:8443/signin >/dev/null
+        run: |
+          # The port answers before the proxy has its certificate, so a TLS error is not final either.
+          for i in $(seq 60); do
+            curl -ksf https://localhost:8443/signin >/dev/null && exit 0
+            sleep 2
+          done
+          exit 1
       - run: python3 tests/e2e/run.py
       - run: python3 tests/e2e/regressions.py
       - name: browser
