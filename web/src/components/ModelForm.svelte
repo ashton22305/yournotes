@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { message, type Model, type ModelInput } from '../lib/api';
 
   let {
@@ -29,26 +29,40 @@
   let removeKey = $state(false);
   let error = $state('');
   let saving = $state(false);
+  let form: HTMLFormElement;
+  let open = $state(!untrack(() => simple));
 
   const local = $derived(/\/\/(localhost|127\.0\.0\.1)([:/]|$)/i.test(baseUrl));
   const needsKey = $derived(!!start?.has_key && !removeKey && baseUrl !== start.base_url);
 
+  /** Whether every field is right. If one is not, shows the person, even when it is folded away. */
+  async function allValid(): Promise<boolean> {
+    if (form.checkValidity()) return true;
+    open = true;
+    await tick();
+    form.reportValidity();
+    return false;
+  }
+
+  const input = (): ModelInput => ({
+    name,
+    base_url: baseUrl,
+    model: modelName,
+    context_size: Number(context),
+    vision,
+    reasoning,
+    // An empty key means none; leaving it out keeps the stored one.
+    ...(removeKey ? { key: '' } : key ? { key } : {}),
+    ...(start?.revision ? { revision: start.revision } : {}),
+  });
+
   async function submit(event: SubmitEvent) {
     event.preventDefault();
+    if (!(await allValid())) return;
     saving = true;
     error = '';
     try {
-      await save({
-        name,
-        base_url: baseUrl,
-        model: modelName,
-        context_size: Number(context),
-        vision,
-        reasoning,
-        // An empty key means none; leaving it out keeps the stored one.
-        ...(removeKey ? { key: '' } : key ? { key } : {}),
-        ...(start?.revision ? { revision: start.revision } : {}),
-      });
+      await save(input());
     } catch (e) {
       error = message(e);
     }
@@ -56,8 +70,8 @@
   }
 </script>
 
-<form onsubmit={submit}>
-  <details open={!simple}>
+<form bind:this={form} onsubmit={submit} novalidate>
+  <details bind:open>
     <summary>{simple ? 'Model and provider' : 'Details'}</summary>
     <label>Name <input bind:value={name} required /></label>
     <label>URL <input bind:value={baseUrl} required type="url" placeholder="https://api.example.com/v1" /></label>
@@ -80,7 +94,7 @@
   <p>{notice}</p>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   <div class="row">
-    <button class="primary" disabled={saving}>Save</button>
+    <button class="primary" disabled={saving}>{saving ? 'Checking the model…' : 'Save'}</button>
     <button type="button" onclick={cancel}>Cancel</button>
   </div>
 </form>
