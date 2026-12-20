@@ -415,6 +415,9 @@ async fn the_doors_are_shut_to_strangers_and_to_other_origins() {
     let mine = json!({"name": "mine", "base_url": c.model["base_url"], "model": "fake", "context_size": 16000});
     c.student.ok("POST", "/api/endpoints", Some(mine), 403).await;
     assert_eq!(c.student.ok("GET", "/api/settings", None, 200).await["deletion_days"], 30);
+    let settings = c.student.ok("GET", "/api/settings", None, 200).await;
+    assert_eq!(settings["default_model"]["base_url"], "https://openrouter.ai/api/v1");
+    assert_eq!(settings["default_model"]["model"], "z-ai/glm-5.3:free");
     assert_eq!(c.student.call("POST", "/api/auth/logout", None).await.status, 204);
     c.student.ok("GET", "/api/notebooks", None, 401).await;
 }

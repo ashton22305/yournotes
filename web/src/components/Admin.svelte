@@ -9,6 +9,7 @@
   let error = $state('');
   let shared = $state<Models['shared']>(null);
   let editing = $state(false);
+  let suggested = $state<Models['shared']>(null);
   let deletionDays = $state<number | null>(null);
 
   const GB = 1024 ** 3;
@@ -48,7 +49,9 @@
   }
   void run(async () => {
     me = await api('GET', '/api/auth/me');
-    deletionDays = (await api<{ deletion_days: number }>('GET', '/api/settings')).deletion_days;
+    const settings = await api<{ deletion_days: number; default_model: Models['shared'] }>('GET', '/api/settings');
+    deletionDays = settings.deletion_days;
+    suggested = settings.default_model;
     await loadShared();
   });
 </script>
@@ -92,7 +95,8 @@
 <h2>Shared model</h2>
 {#if editing}
   <ModelForm
-    model={shared}
+    model={shared ?? suggested}
+    simple={!shared}
     notice="Questions and passages from the files of everyone using it are sent to this model."
     save={saveShared}
     cancel={() => (editing = false)}

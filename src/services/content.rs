@@ -57,9 +57,19 @@ fn is_pdf(start: &[u8], end: bool) -> Option<bool> {
 async fn settings(State(app): State<Arc<Api>>, Session(token): Session) -> Result<Json<serde_json::Value>> {
     let mut tx = db::as_session(&app.db, &token).await?;
     app.signed_in(&mut tx).await?;
-    Ok(Json(
-        serde_json::json!({"file_poll_seconds": app.limits.file_poll_seconds, "deletion_days": app.limits.deletion_days}),
-    ))
+    let l = &app.limits;
+    let default_model = serde_json::json!({
+        "name": l.default_model_name,
+        "base_url": l.default_model_url,
+        "model": l.default_model_id,
+        "context_size": l.default_model_context,
+        "capabilities": {"vision": false, "reasoning": l.default_model_reasoning},
+    });
+    Ok(Json(serde_json::json!({
+        "file_poll_seconds": l.file_poll_seconds,
+        "deletion_days": l.deletion_days,
+        "default_model": default_model,
+    })))
 }
 
 async fn list_notebooks(State(app): State<Arc<Api>>, Session(token): Session) -> Result<Json<Vec<Notebook>>> {

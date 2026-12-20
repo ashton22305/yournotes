@@ -22,6 +22,13 @@ models_per_user = 20
 # What a model's context size may be set to, in tokens.
 min_model_context = 4096
 max_model_context = 2000000
+# What the admin's "Set shared model" form starts with: OpenRouter's free GLM 5.3, so that only a
+# key is needed. The context is set below what the model offers, for a free service that may serve less.
+default_model_name = "GLM 5.3 (free, OpenRouter)"
+default_model_url = "https://openrouter.ai/api/v1"
+default_model_id = "z-ai/glm-5.3:free"
+default_model_context = 128000
+default_model_reasoning = true
 # Uploads: the file goes to the file store in blocks of this size. One that sends nothing for
 # upload_stall_seconds is dropped; one with no activity for upload_abandon_seconds is swept away.
 upload_block_mb = 4

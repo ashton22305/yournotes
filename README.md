@@ -23,7 +23,7 @@ docker compose run --rm migrate migrate grant shared fake 8080
 ```
 
 Open <https://localhost:8443> and accept the local certificate. Sign in as `admin@example.com`, then
-on the Admin page choose "Set shared model": URL `http://fake:8080/v1`, any name and model, context 16000.
+on the Admin page choose "Set shared model", open "Model and provider" and enter URL `http://fake:8080/v1`, any name and model, context 16000.
 
 ## Run it for real
 
@@ -38,7 +38,9 @@ on the Admin page choose "Set shared model": URL `http://fake:8080/v1`, any name
    `https://<tenant-id>.ciamlogin.com/<tenant-id>/v2.0`, and the tenant domain like
    `<tenant>.onmicrosoft.com`.
 3. `docker compose up -d --build`. The first build downloads a small embedding model (146 MB).
-4. Sign in and set the shared model on the Admin page.
+4. Sign in and set the shared model on the Admin page. The form starts as OpenRouter's free GLM 5.3
+   (`z-ai/glm-5.3:free`), so it asks only for your OpenRouter key; the defaults are in
+   `config/yournotes.toml`, and "Model and provider" changes them.
 
 A model on your own computer is `http://host.docker.internal:<port>/v1`, and needs a grant:
 

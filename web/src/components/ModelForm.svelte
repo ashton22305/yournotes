@@ -4,11 +4,14 @@
 
   let {
     model,
+    simple = false,
     notice,
     save,
     cancel,
   }: {
     model: Partial<Model> | null;
+    /** Only the key is asked for; the rest is shown folded away, already filled in. */
+    simple?: boolean;
     notice: string;
     save: (input: ModelInput) => Promise<void>;
     cancel: () => void;
@@ -54,18 +57,21 @@
 </script>
 
 <form onsubmit={submit}>
-  <label>Name <input bind:value={name} required /></label>
-  <label>URL <input bind:value={baseUrl} required type="url" placeholder="https://api.example.com/v1" /></label>
-  {#if local}
-    <p>From yournotes, your computer is host.docker.internal. Your admin must allow that address for you.</p>
-  {/if}
-  <label>Model <input bind:value={modelName} required /></label>
-  <label>Context size in tokens <input type="number" bind:value={context} required /></label>
-  <label class="row"><input type="checkbox" bind:checked={vision} /> Reads images</label>
-  <label class="row"><input type="checkbox" bind:checked={reasoning} /> Reasoning model</label>
+  <details open={!simple}>
+    <summary>{simple ? 'Model and provider' : 'Details'}</summary>
+    <label>Name <input bind:value={name} required /></label>
+    <label>URL <input bind:value={baseUrl} required type="url" placeholder="https://api.example.com/v1" /></label>
+    {#if local}
+      <p>From yournotes, your computer is host.docker.internal. Your admin must allow that address for you.</p>
+    {/if}
+    <label>Model <input bind:value={modelName} required /></label>
+    <label>Context size in tokens <input type="number" bind:value={context} required /></label>
+    <label class="row"><input type="checkbox" bind:checked={vision} /> Reads images</label>
+    <label class="row"><input type="checkbox" bind:checked={reasoning} /> Reasoning model</label>
+  </details>
   <label>
     Key
-    <input type="password" bind:value={key} required={needsKey} disabled={removeKey} autocomplete="off" />
+    <input type="password" bind:value={key} required={needsKey || simple} disabled={removeKey} autocomplete="off" />
     {#if start?.has_key}<span class="secondary">Leave empty to keep the stored key.</span>{/if}
   </label>
   {#if start?.has_key}

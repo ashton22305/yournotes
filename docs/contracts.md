@@ -102,7 +102,7 @@ Disabling or deleting your own account is a `conflict`.
 | `POST /api/notebooks/{id}/sources?filename=` | the PDF as the raw body | 202 file |
 | `GET`, `PATCH`, `DELETE /api/sources/{id}` | title, label | file, or 204 |
 | `GET /api/sources/{id}/original` | | the PDF, shown inline |
-| `GET /api/settings` | | the few numbers the browser needs from the configuration (`file_poll_seconds`, `deletion_days`) |
+| `GET /api/settings` | | what the browser needs from the configuration (`file_poll_seconds`, `deletion_days`, and `default_model`: the name, URL, model, context size and reasoning flag the shared-model form starts with) |
 
 While any file is processing, the browser fetches the file list again every `file_poll_seconds`.
 
@@ -196,6 +196,7 @@ defaults; the file lists them all, with comments.
 | Names, titles, labels | 200, 200 and 100 characters; conversation titles 80; model names 100, model ids 200, emails 254 |
 | Models per person | 20 |
 | Context size a model may be given | 4,096 to 2,000,000 tokens |
+| Context size the shared-model form starts with | 128,000 tokens |
 | Upload | blocks of 4 MB; dropped after 60 s with no data; swept after 3,600 s with no activity (a slow trickle counts as activity) |
 | Model concurrency | 1 for a person's own model, 4 for the shared one |
 | Admin sign-in age | 3,600 s |

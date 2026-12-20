@@ -337,8 +337,13 @@ async fn probe(to: &Target<'_>, limits: &crate::config::Limits) -> Result<()> {
     };
     let bounds =
         Bounds { timeout: Duration::from_secs(limits.model_probe_seconds), max_reply: limits.model_reply_max_bytes() };
-    let reply = complete(to, &request, limits.reasoning_headroom_tokens, bounds).await.0?;
-    content(&reply)
+    // No headroom: a reasoning model may spend all of this thinking, and an empty reply cut short is
+    // still proof that the address, the key and the model name work.
+    let reply = complete(to, &request, 0, bounds).await.0?;
+    reply
+        .get("choices")
+        .and_then(serde_json::Value::as_array)
+        .filter(|choices| !choices.is_empty())
         .map(|_| ())
         .ok_or_else(|| Error::upstream(Dependency::ChatModel, "That isn't an OpenAI-compatible chat model."))
 }
@@ -777,6 +782,36 @@ mod tests {
         let url = netguard::normalize("http://localhost:11434/v1").unwrap().1;
         assert_eq!(netguard::client(&url, false, &[]).await.err().map(|e| e.code), Some(Code::Forbidden));
         assert!(netguard::client(&url, true, &[]).await.is_ok());
+    }
+
+    async fn probed(reply: &'static str, reasoning: bool) -> (Result<()>, serde_json::Value) {
+        static SEEN: std::sync::Mutex<Option<serde_json::Value>> = std::sync::Mutex::new(None);
+        let answer = post(move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+            *SEEN.lock().unwrap() = Some(body);
+            ([(axum::http::header::CONTENT_TYPE, "application/json")], reply)
+        });
+        let at = serve(Router::new().route("/v1/chat/completions", answer)).await;
+        let base = format!("http://{at}/v1");
+        let client = netguard::client(&netguard::normalize(&base).unwrap().1, true, &[]).await.unwrap();
+        let target =
+            Target { client: &client, base_url: &base, key: Some("k"), model: "m", context: 128_000, reasoning };
+        let result = probe(&target, &crate::config::Limits::defaults().unwrap()).await;
+        (result, SEEN.lock().unwrap().take().unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_reasoning_model_that_spends_the_test_call_thinking_still_saves() {
+        let cut_short = r#"{"choices":[{"message":{"content":null},"finish_reason":"length"}]}"#;
+        let (result, body) = probed(cut_short, true).await;
+        result.unwrap();
+        let limits = crate::config::Limits::defaults().unwrap();
+        assert_eq!(body["max_completion_tokens"], limits.model_probe_tokens, "no headroom for a test call");
+    }
+
+    #[tokio::test]
+    async fn something_that_is_not_a_chat_model_does_not_save() {
+        let (result, _) = probed(r#"{"hello":"world"}"#, false).await;
+        assert_eq!(result.unwrap_err().code, Code::Upstream);
     }
 }
 
