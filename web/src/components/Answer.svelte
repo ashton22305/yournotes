@@ -2,7 +2,7 @@
   import type { Message } from '../lib/api';
 
   let { answer }: { answer: Message } = $props();
-  const cited = (n: number) => answer.citations.find((c) => c.number === n)!;
+  const cited = (n: number) => answer.citations.filter((c) => c.number === n);
 </script>
 
 {#if answer.outcome === 'not_in_material'}
@@ -13,12 +13,12 @@
   {#each answer.claims as claim (claim.id)}
     <p>
       {claim.text}
-      {#each claim.citations.map(cited) as c (c.number)}
+      {#each claim.citations.flatMap(cited) as c (c.number)}
         <span class="cite">
           {#if c.file}
-            <a href={`/api/sources/${c.file}/original#page=${c.location.page}`} target="_blank" rel="noopener"
-              >{c.title}, page {c.location.page}</a
-            >
+            <a href={`/api/sources/${c.file}/original#page=${c.location.page}`} target="_blank" rel="noopener">
+              {c.title}, page {c.location.page}
+            </a>
           {:else}
             {c.title}, page {c.location.page}
           {/if}
@@ -29,7 +29,7 @@
       <details>
         <summary>Worked out from your material</summary>
         <ol>
-          {#each claim.steps as step}<li>{step}</li>{/each}
+          {#each claim.steps as step, i (i)}<li>{step}</li>{/each}
         </ol>
       </details>
     {/if}

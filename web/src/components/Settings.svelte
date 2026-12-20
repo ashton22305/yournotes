@@ -31,10 +31,18 @@
     await load();
   }
   function remove(m: Model) {
-    if (confirm(`Delete "${m.name}"?`)) run(async () => (await api('DELETE', `/api/endpoints/${m.id}`), load()));
+    if (confirm(`Delete "${m.name}"?`))
+      void run(async () => {
+        await api('DELETE', `/api/endpoints/${m.id}`);
+        await load();
+      });
   }
-  const signOut = () => run(async () => (await api('POST', '/api/auth/logout'), location.assign('/signin')));
-  run(load);
+  const signOut = () =>
+    run(async () => {
+      await api('POST', '/api/auth/logout');
+      location.assign('/signin');
+    });
+  void run(load);
 </script>
 
 <h1>Settings</h1>
@@ -43,7 +51,13 @@
   <fieldset>
     <legend>Model</legend>
     <label class="choice">
-      <input type="radio" name="model" checked={data.choice === 'shared'} disabled={!data.shared} onchange={() => choose('shared')} />
+      <input
+        type="radio"
+        name="model"
+        checked={data.choice === 'shared'}
+        disabled={!data.shared}
+        onchange={() => choose('shared')}
+      />
       <span>
         Shared model{data.shared ? ` (${data.shared.name})` : ', not set up yet'}
         <br /><span class="secondary">Questions and passages from your files are sent to it.</span>

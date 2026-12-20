@@ -1,5 +1,10 @@
 ---
 import '../styles/app.css';
+interface Props {
+  title: string;
+  wide?: boolean;
+  bare?: boolean;
+}
 const { title, wide = false, bare = false } = Astro.props;
 ---
 
@@ -12,16 +17,22 @@ const { title, wide = false, bare = false } = Astro.props;
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   </head>
   <body>
-    {
-      !bare && (
-        <nav class="row">
-          <a class="grow" href="/">yournotes</a>
-          <a id="admin-link" href="/admin" hidden>Admin</a>
-          <a href="/settings">Settings</a>
-        </nav>
-      )
-    }
-    <main class:list={{ wide }}><slot /></main>
-    {!bare && <script>import '../lib/header';</script>}
+    {!bare && (
+      <nav class="row">
+        <a class="grow" href="/">
+          yournotes
+        </a>
+        <a id="admin-link" href="/admin" hidden>
+          Admin
+        </a>
+        <a href="/settings">Settings</a>
+      </nav>
+    )}
+    <main class:list={{ wide }}>
+      <slot />
+    </main>
+    {!bare && <script>
+      import '../lib/header';
+    </script>}
   </body>
 </html>
