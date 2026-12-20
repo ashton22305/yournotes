@@ -9,11 +9,11 @@ use std::time::Duration;
 
 pub type Tx = Transaction<'static, Postgres>;
 
-pub fn pool(url: &str, max: u32) -> Result<PgPool> {
+pub fn pool(url: &str, max: u32, acquire_seconds: u64) -> Result<PgPool> {
     let options = PgConnectOptions::from_str(url).map_err(|_| Error::internal("bad database URL"))?;
     Ok(PgPoolOptions::new()
         .max_connections(max)
-        .acquire_timeout(Duration::from_secs(crate::config::Limits::load().db_acquire_seconds))
+        .acquire_timeout(Duration::from_secs(acquire_seconds))
         .connect_lazy_with(options))
 }
 
@@ -34,31 +34,46 @@ async fn with_setting(pool: &PgPool, name: &str, value: &str) -> Result<Tx> {
 
 impl From<sqlx::Error> for Error {
     fn from(e: sqlx::Error) -> Self {
-        let Some(db) = e.as_database_error() else {
-            return match e {
-                sqlx::Error::RowNotFound => Error::not_found(),
-                sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => {
-                    Error::unavailable(Dependency::Database)
-                }
-                other => Error::internal(format!("database: {other}")),
-            };
-        };
-        match db.code().as_deref() {
-            Some("YN001") => Error::lease_lost(),
-            Some("YN002") => Error::too_large(),
-            Some("YN003") => Error::conflict("You're out of storage. Delete a file to make room."),
-            Some("YN004") => Error::conflict("That file is already in this notebook."),
-            Some("YN005") => Error::conflict("A file this answer used was just deleted. Ask again."),
-            Some("YN007") => Error::not_found(),
-            Some("YN008") => Error::conflict("Wait for your other uploads to finish."),
-            Some("YN011") => Error::invalid("That file is empty."),
-            Some("42501") if db.message() == "no live credential" => Error::unauthenticated(),
-            code => {
-                // The constraint name, never the values.
-                let mut out = Error::new(Code::Internal, "Something went wrong.");
-                out.detail = format!("database error {code:?} {:?}", db.constraint());
-                out
-            }
+        match e.as_database_error() {
+            Some(db) => from_database(db),
+            None => from_driver(e),
         }
     }
+}
+
+fn from_driver(e: sqlx::Error) -> Error {
+    match e {
+        sqlx::Error::RowNotFound => Error::not_found(),
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => {
+            Error::unavailable(Dependency::Database)
+        }
+        other => Error::internal(format!("database: {other}")),
+    }
+}
+
+/// What the database's own error codes mean to the person (docs/contracts.md).
+fn known_code(code: &str, message: &str) -> Option<Error> {
+    Some(match code {
+        "YN001" => Error::lease_lost(),
+        "YN002" => Error::too_large(),
+        "YN003" => Error::conflict("You're out of storage. Delete a file to make room."),
+        "YN004" => Error::conflict("That file is already in this notebook."),
+        "YN005" => Error::conflict("A file this answer used was just deleted. Ask again."),
+        "YN007" => Error::not_found(),
+        "YN008" => Error::conflict("Wait for your other uploads to finish."),
+        "YN011" => Error::invalid("That file is empty."),
+        "42501" if message == "no live credential" => Error::unauthenticated(),
+        _ => return None,
+    })
+}
+
+fn from_database(db: &dyn sqlx::error::DatabaseError) -> Error {
+    let code = db.code();
+    if let Some(known) = code.as_deref().and_then(|c| known_code(c, db.message())) {
+        return known;
+    }
+    // The constraint name, never the values.
+    let mut out = Error::new(Code::Internal, "Something went wrong.");
+    out.detail = format!("database error {:?} {:?}", code.as_deref(), db.constraint());
+    out
 }

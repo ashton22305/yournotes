@@ -2,9 +2,10 @@
 //! A follow-up is not rewritten: the model gets the earlier messages as context.
 //! Code decides the steps; the model only fills in results.
 
+use crate::config::Limits;
 use crate::db;
 use crate::error::{Dependency, Error, Result};
-use crate::grounding::{self, Draft, Passage, Refusal, VerifiedAnswer};
+use crate::grounding::{self, Draft, Material, Passage, Refusal, Rules, VerifiedAnswer};
 use crate::llm::{Chat, ChatRequest, Embedder, estimate_tokens, parse_reply, vector_text};
 use serde::Serialize;
 use serde_json::json;
@@ -12,22 +13,6 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 use std::time::Duration;
 use uuid::Uuid;
-
-/// The numbers of the search, from the configuration.
-#[derive(Clone, Copy)]
-pub struct Tuning {
-    /// Passages taken from each of the keyword and meaning searches.
-    pub candidates: i64,
-    /// Passages kept after fusing the two.
-    pub keep: usize,
-    pub rrf_k: f64,
-    /// Most words of a question used as keywords.
-    pub keyword_terms: usize,
-    /// Tokens for prompts, schema and framing of one call.
-    pub framing_tokens: usize,
-    /// Less room than this for passages is an error.
-    pub min_passage_tokens: usize,
-}
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -50,11 +35,7 @@ pub struct Question<'a> {
 pub struct Search<'a> {
     pub db: &'a PgPool,
     pub embedder: &'a Embedder,
-    pub query_prefix: &'a str,
-    pub embed_timeout: Duration,
-    pub min_similarity: f64,
-    pub tuning: Tuning,
-    pub grounding: grounding::Rules,
+    pub limits: &'a Limits,
 }
 
 #[derive(Clone, sqlx::FromRow)]
@@ -91,6 +72,67 @@ fn fuse(lists: [&[Found]; 2], rrf_k: f64) -> Vec<Found> {
     out.into_iter().map(|(_, f)| f).collect()
 }
 
+const KEYWORD_SCORE: &str = "ts_rank_cd(c.search, q)::float8 AS score
+    FROM chunk c JOIN source s ON s.id = c.source_id, websearch_to_tsquery('english', $2) q
+    WHERE c.notebook_id = $1 AND s.status = 'ready' AND c.search @@ q
+    ORDER BY score DESC, c.id LIMIT $3";
+
+async fn keyword_hits(tx: &mut db::Tx, search: &Search<'_>, notebook: Uuid, query: &str) -> Result<Vec<Found>> {
+    let sql = sqlx::AssertSqlSafe(format!("{SELECT} {KEYWORD_SCORE}"));
+    let terms = or_query(query, search.limits.keyword_terms);
+    let found = sqlx::query_as(sql).bind(notebook).bind(terms).bind(search.limits.search_candidates);
+    Ok(found.fetch_all(&mut **tx).await?)
+}
+
+/// Only vectors from the same model and of the same size are comparable. The planner must not
+/// compare sizes before filtering, hence the CASE.
+const MEANING_SCORE: &str = "(CASE WHEN c.embedding_model = $2 AND vector_dims(c.embedding) = $4
+                        THEN 1 - (c.embedding <=> $3::vector) END)::float8 AS score";
+const MEANING_ORDER: &str =
+    "AND c.embedding_model = $2 AND vector_dims(c.embedding) = $4 ORDER BY score DESC NULLS LAST, c.id LIMIT $5";
+
+async fn meaning_hits(tx: &mut db::Tx, search: &Search<'_>, notebook: Uuid, vector: &[f32]) -> Result<Vec<Found>> {
+    let sql = sqlx::AssertSqlSafe(format!("{SELECT} {MEANING_SCORE} {FROM} {MEANING_ORDER}"));
+    let found = sqlx::query_as(sql).bind(notebook).bind(&search.embedder.model).bind(vector_text(vector));
+    Ok(found.bind(vector.len() as i32).bind(search.limits.search_candidates).fetch_all(&mut **tx).await?)
+}
+
+/// The best of the ranked passages that fit, in order.
+fn within_budget(ranked: Vec<Found>, keep: usize, budget: usize) -> Vec<Found> {
+    let (mut used, mut kept) = (0, vec![]);
+    for found in ranked.into_iter().take(keep) {
+        let size = estimate_tokens(&found.body);
+        if used + size <= budget {
+            used += size;
+            kept.push(found);
+        }
+    }
+    kept
+}
+
+async fn neighbours(tx: &mut db::Tx, notebook: Uuid, source: Uuid, seq: i32) -> Result<Vec<Found>> {
+    let sql = sqlx::AssertSqlSafe(format!(
+        "{SELECT} 0::float8 AS score {FROM} AND c.source_id = $2 AND c.seq IN ($3 - 1, $3 + 1) ORDER BY c.seq"
+    ));
+    Ok(sqlx::query_as(sql).bind(notebook).bind(source).bind(seq).fetch_all(&mut **tx).await?)
+}
+
+/// Then the passages either side, while there is room.
+async fn add_neighbours(tx: &mut db::Tx, notebook: Uuid, kept: &mut Vec<Found>, budget: usize) -> Result<()> {
+    let mut used: usize = kept.iter().map(|f| estimate_tokens(&f.body)).sum();
+    let primaries: Vec<(Uuid, i32)> = kept.iter().map(|f| (f.source_id, f.seq)).collect();
+    for (source, seq) in primaries {
+        for found in neighbours(tx, notebook, source, seq).await? {
+            let size = estimate_tokens(&found.body);
+            if used + size <= budget && !kept.iter().any(|k| k.id == found.id) {
+                used += size;
+                kept.push(found);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The passages for a question, or none when nothing is relevant enough (the gate).
 pub async fn retrieve(
     search: &Search<'_>,
@@ -99,71 +141,20 @@ pub async fn retrieve(
     query: &str,
     budget: usize,
 ) -> Result<Vec<Passage>> {
-    let input = format!("{}{query}", search.query_prefix);
-    let vector = search.embedder.embed(&[input], search.embed_timeout).await?.remove(0);
-
+    let input = format!("{}{query}", search.limits.embed_query_prefix);
+    let timeout = Duration::from_secs(search.limits.embed_query_seconds);
+    let vector = search.embedder.embed(&[input], timeout).await?.remove(0);
     let mut tx = db::as_session(search.db, session).await?;
-    let keyword: Vec<Found> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{SELECT} ts_rank_cd(c.search, q)::float8 AS score
-         FROM chunk c JOIN source s ON s.id = c.source_id, websearch_to_tsquery('english', $2) q
-         WHERE c.notebook_id = $1 AND s.status = 'ready' AND c.search @@ q
-         ORDER BY score DESC, c.id LIMIT $3"
-    )))
-    .bind(notebook)
-    .bind(or_query(query, search.tuning.keyword_terms))
-    .bind(search.tuning.candidates)
-    .fetch_all(&mut *tx)
-    .await?;
-    // Only vectors from the same model and of the same size are comparable. The planner must not
-    // compare sizes before filtering, hence the CASE.
-    let semantic: Vec<Found> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{SELECT} (CASE WHEN c.embedding_model = $2 AND vector_dims(c.embedding) = $4
-                        THEN 1 - (c.embedding <=> $3::vector) END)::float8 AS score
-         {FROM} AND c.embedding_model = $2 AND vector_dims(c.embedding) = $4
-         ORDER BY score DESC NULLS LAST, c.id LIMIT $5"
-    )))
-    .bind(notebook)
-    .bind(&search.embedder.model)
-    .bind(vector_text(&vector))
-    .bind(vector.len() as i32)
-    .bind(search.tuning.candidates)
-    .fetch_all(&mut *tx)
-    .await?;
-
+    let keyword = keyword_hits(&mut tx, search, notebook, query).await?;
+    let semantic = meaning_hits(&mut tx, search, notebook, &vector).await?;
     // Refuse only when the meaning is far off and no word matches. Deliberately loose.
-    let close = semantic.first().is_some_and(|f| f.score >= search.min_similarity);
+    let close = semantic.first().is_some_and(|f| f.score >= search.limits.min_similarity);
     if !close && keyword.is_empty() {
         return Ok(vec![]);
     }
-
-    let mut used = 0;
-    let mut kept: Vec<Found> = vec![];
-    for found in fuse([&keyword, &semantic], search.tuning.rrf_k).into_iter().take(search.tuning.keep) {
-        let size = estimate_tokens(&found.body);
-        if used + size <= budget {
-            used += size;
-            kept.push(found);
-        }
-    }
-    // Then the passages either side, while there is room.
-    let primaries: Vec<(Uuid, i32)> = kept.iter().map(|f| (f.source_id, f.seq)).collect();
-    for (source, seq) in primaries {
-        let near: Vec<Found> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "{SELECT} 0::float8 AS score {FROM} AND c.source_id = $2 AND c.seq IN ($3 - 1, $3 + 1) ORDER BY c.seq"
-        )))
-        .bind(notebook)
-        .bind(source)
-        .bind(seq)
-        .fetch_all(&mut *tx)
-        .await?;
-        for found in near {
-            let size = estimate_tokens(&found.body);
-            if used + size <= budget && !kept.iter().any(|k| k.id == found.id) {
-                used += size;
-                kept.push(found);
-            }
-        }
-    }
+    let ranked = fuse([&keyword, &semantic], search.limits.rrf_k);
+    let mut kept = within_budget(ranked, search.limits.search_keep, budget);
+    add_neighbours(&mut tx, notebook, &mut kept, budget).await?;
     Ok(kept
         .into_iter()
         .map(|f| Passage { source_id: f.source_id, title: f.title, page: f.page, text: f.body })
@@ -181,6 +172,39 @@ understand what the question refers to: it is never evidence, so cite passages o
 \"claims\":[{\"id\":\"c1\",\"text\":\"...\",\"kind\":\"stated|derived\",\"steps\":[],\
 \"citations\":[{\"evidence\":\"E1\",\"quote\":\"...\"}]}]}";
 
+/// The most room the passages can have: what is left of the model's context after the rest.
+fn passage_budget(limits: &Limits, rules: &Rules, question: &Question<'_>, context_tokens: usize) -> Result<usize> {
+    // The verifier's call is the largest: framing, question, passages, a draft's claims, its reply.
+    let reserved = limits.framing_tokens
+        + 2 * estimate_tokens(question.text)
+        + estimate_tokens(&question.history.join(" "))
+        + (rules.draft_max_tokens + rules.verify_max_tokens) as usize;
+    let budget = context_tokens.saturating_sub(reserved);
+    if budget < limits.min_passage_tokens {
+        return Err(Error::upstream(Dependency::ChatModel, "This model's context is too small for that question."));
+    }
+    Ok(budget)
+}
+
+fn draft_request(question: &Question<'_>, passages: &[Passage], max_tokens: u32) -> ChatRequest {
+    let numbered = passages.iter().enumerate();
+    let shown: Vec<_> = numbered
+        .map(|(i, p)| json!({"id": format!("E{}", i + 1), "file": p.title, "page": p.page, "text": p.text}))
+        .collect();
+    let body = json!({"conversation": question.history, "question": question.text, "passages": shown});
+    ChatRequest::new(DRAFT, body.to_string(), max_tokens, Some(grounding::draft_schema()))
+}
+
+/// An unreadable draft is asked for once more; then it is an error.
+async fn draft<C: Chat>(model: &C, request: ChatRequest) -> Result<Draft> {
+    for _ in 0..2 {
+        if let Some(draft) = parse_reply::<Draft>(&model.chat(request.clone()).await?) {
+            return Ok(draft);
+        }
+    }
+    Err(grounding::unusable())
+}
+
 pub async fn answer<C: Chat>(
     search: &Search<'_>,
     model: &C,
@@ -189,44 +213,17 @@ pub async fn answer<C: Chat>(
     progress: impl Fn(Stage, Option<usize>) + Send + Sync,
 ) -> Result<VerifiedAnswer> {
     progress(Stage::Searching, None);
-    let rules = &search.grounding;
-    // The verifier's call is the largest: framing, question, passages, a draft's claims, its reply.
-    let reserved = search.tuning.framing_tokens
-        + 2 * estimate_tokens(question.text)
-        + estimate_tokens(&question.history.join(" "))
-        + (rules.draft_max_tokens + rules.verify_max_tokens) as usize;
-    let budget = context_tokens.saturating_sub(reserved);
-    if budget < search.tuning.min_passage_tokens {
-        return Err(Error::upstream(Dependency::ChatModel, "This model's context is too small for that question."));
-    }
+    let rules = Rules::from(search.limits);
+    let budget = passage_budget(search.limits, &rules, &question, context_tokens)?;
     // The search is for the question as asked: the earlier messages are only for the model.
     let passages = retrieve(search, question.session, question.notebook, question.text, budget).await?;
     if passages.is_empty() {
         return Ok(VerifiedAnswer::not_in_material(Refusal::BelowGate));
     }
-
     progress(Stage::Reading, Some(passages.len()));
-    let shown: Vec<_> = passages
-        .iter()
-        .enumerate()
-        .map(|(i, p)| json!({"id": format!("E{}", i + 1), "file": p.title, "page": p.page, "text": p.text}))
-        .collect();
-    let request = ChatRequest::new(
-        DRAFT,
-        json!({"conversation": question.history, "question": question.text, "passages": shown}).to_string(),
-        rules.draft_max_tokens,
-        Some(grounding::draft_schema()),
-    );
-    let mut draft = None;
-    for _ in 0..2 {
-        draft = parse_reply::<Draft>(&model.chat(request.clone()).await?);
-        if draft.is_some() {
-            break;
-        }
-    }
-    let draft = draft.ok_or_else(grounding::unusable)?;
-
+    let draft = draft(model, draft_request(&question, &passages, rules.draft_max_tokens)).await?;
     progress(Stage::Checking, Some(draft.claims.len()));
     // The verbatim question is the only source of given values.
-    grounding::ground(model, question.text, &passages, draft, rules, |n| progress(Stage::Repairing, Some(n))).await
+    let material = Material { question: question.text, passages: &passages };
+    grounding::ground(model, &rules, &material, draft, |n| progress(Stage::Repairing, Some(n))).await
 }

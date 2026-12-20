@@ -6,6 +6,10 @@
 
 // Only with the test provider, which these tests start.
 #![cfg(feature = "testkit")]
+#![expect(
+    clippy::too_many_lines,
+    reason = "a scenario reads top to bottom, as a person would do it; its helpers are short"
+)]
 
 mod common;
 
@@ -53,27 +57,33 @@ impl Drop for Provider2 {
     }
 }
 
-/// Starts the test provider on a free port. Another test may take the port first, which shows as the
-/// process ending at once; then it tries another.
+/// Starts the test provider on `port`. None if it ended at once, as when another test took the port.
+async fn start_on(port: u16) -> Option<Provider2> {
+    let base = format!("http://127.0.0.1:{port}");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_fake-provider"))
+        .env("LISTEN", format!("127.0.0.1:{port}"))
+        .env("FAKE_URL", &base)
+        .env("FAKE_PUBLIC_URL", &base)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if child.try_wait().unwrap().is_some() {
+            return None;
+        }
+        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            return Some(Provider2 { port, child });
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    None
+}
+
+/// Starts the test provider on a free port, trying another if the port was taken first.
 async fn fake_provider() -> Provider2 {
     for _ in 0..10 {
-        let port = free_port();
-        let base = format!("http://127.0.0.1:{port}");
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_fake-provider"))
-            .env("LISTEN", format!("127.0.0.1:{port}"))
-            .env("FAKE_URL", &base)
-            .env("FAKE_PUBLIC_URL", &base)
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        for _ in 0..200 {
-            if child.try_wait().unwrap().is_some() {
-                break;
-            }
-            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-                return Provider2 { port, child };
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Some(provider) = start_on(free_port()).await {
+            return provider;
         }
     }
     panic!("the test provider would not start");
@@ -85,10 +95,8 @@ struct Stack {
     _fake: Provider2,
     _parser: tokio::process::Child,
     fake_url: String,
-    auth: u16,
-    admin: u16,
-    api: u16,
-    gateway: u16,
+    /// The auth, admin, api and gateway services.
+    ports: [u16; 4],
     worker: worker::Worker,
     blobs: Blobs,
     queue: Queue,
@@ -107,7 +115,6 @@ async fn storage() -> (Blobs, Queue) {
 }
 
 fn a_worker(w: &World, limits: &Limits, files: (Blobs, Queue), embedder: Embedder, parser: u16) -> worker::Worker {
-    let (parse_timeout, renew_every) = worker::Worker::timeouts(limits);
     worker::Worker {
         db: w.worker.clone(),
         blobs: files.0,
@@ -115,96 +122,93 @@ fn a_worker(w: &World, limits: &Limits, files: (Blobs, Queue), embedder: Embedde
         embedder,
         parser_url: format!("http://127.0.0.1:{parser}"),
         http: reqwest::Client::new(),
-        document_prefix: limits.embed_document_prefix.clone(),
-        parse_timeout,
-        renew_every,
-        embed_batch: limits.embed_batch,
-        embed_timeout: Duration::from_secs(limits.embed_batch_seconds),
-        queue_hide_seconds: limits.queue_hide_seconds,
-        chunk_target: limits.chunk_target_tokens,
-        chunk_max: limits.chunk_max_tokens,
-        idle_seconds: limits.worker_idle_seconds,
+        limits: limits.clone(),
+    }
+}
+
+/// What each service needs to start, and a way to start it as the binaries do.
+struct Parts<'a> {
+    w: &'a World,
+    limits: &'a Limits,
+    fake_url: &'a str,
+}
+
+impl Parts<'_> {
+    async fn serve(&self, router: Router, origin: Option<&str>, body: usize) -> u16 {
+        serve(web::service(router, origin, body, self.limits)).await
+    }
+
+    fn provider(&self, client: &str) -> Provider {
+        Provider::new(self.fake_url, client, "fake", self.limits.provider_call_seconds).unwrap()
+    }
+
+    async fn auth(&self) -> u16 {
+        let state = auth::Auth {
+            db: self.w.auth.clone(),
+            provider: self.provider("yournotes"),
+            origin: ORIGIN.into(),
+            session_days: self.limits.session_days,
+            signin_seconds: self.limits.signin_seconds,
+        };
+        self.serve(auth::router(Arc::new(state)), Some(ORIGIN), self.limits.json_body_bytes()).await
+    }
+
+    async fn admin(&self) -> u16 {
+        let directory = Directory {
+            provider: self.provider("yournotes-admin"),
+            graph: format!("{}/graph", self.fake_url),
+            tenant_domain: "example.onmicrosoft.com".into(),
+        };
+        let state = admin::Admin {
+            db: self.w.admin.clone(),
+            email_chars: self.limits.email_chars,
+            password_chars: self.limits.temporary_password_chars,
+            directory,
+        };
+        self.serve(admin::router(Arc::new(state)), Some(ORIGIN), self.limits.json_body_bytes()).await
+    }
+
+    /// The management port a browser reaches, and the internal one only the api and worker call.
+    async fn gateway(&self) -> (u16, u16) {
+        let keys = format!("1:{}", base64_32());
+        let vault = Vault::parse(&keys).unwrap();
+        let gate = Arc::new(gateway::Gateway::new(self.w.gateway.clone(), vault, self.limits).unwrap());
+        let management = self.serve(gateway::management(gate.clone()), Some(ORIGIN), self.limits.json_body_bytes());
+        let internal = self.limits.internal_body_mb * 1024 * 1024;
+        (management.await, self.serve(gateway::internal(gate), None, internal).await)
+    }
+
+    async fn api(&self, files: &(Blobs, Queue), embedder: &Embedder, gateway_port: u16) -> u16 {
+        let state = api::Api {
+            limits: self.limits.clone(),
+            db: self.w.api.clone(),
+            blobs: files.0.clone(),
+            queue: files.1.clone(),
+            embedder: embedder.clone(),
+            gateway_url: format!("http://127.0.0.1:{gateway_port}"),
+            http: reqwest::Client::new(),
+        };
+        self.serve(api::router(Arc::new(state)), Some(ORIGIN), self.limits.json_body_bytes()).await
+    }
+
+    /// The ports of the auth, admin, api and gateway services.
+    async fn start(&self, files: &(Blobs, Queue), embedder: &Embedder) -> [u16; 4] {
+        let (gateway, internal) = self.gateway().await;
+        [self.auth().await, self.admin().await, self.api(files, embedder, internal).await, gateway]
     }
 }
 
 async fn stack() -> Stack {
     let w = world().await;
-    let limits = Limits::defaults();
+    let limits = Limits::defaults().unwrap();
     let fake = fake_provider().await;
     let fake_url = format!("http://127.0.0.1:{}", fake.port);
-    let (blobs, queue) = storage().await;
-    let body = limits.json_body_bytes();
-
-    let auth = serve(web::service(
-        auth::router(Arc::new(auth::Auth {
-            db: w.auth.clone(),
-            provider: Provider::new(&fake_url, "yournotes", "fake"),
-            origin: ORIGIN.into(),
-            session_days: limits.session_days,
-            signin_seconds: limits.signin_seconds,
-        })),
-        Some(ORIGIN),
-        body,
-    ))
-    .await;
-    let admin = serve(web::service(
-        admin::router(Arc::new(admin::Admin {
-            db: w.admin.clone(),
-            email_chars: limits.email_chars,
-            password_chars: limits.temporary_password_chars,
-            directory: Directory {
-                provider: Provider::new(&fake_url, "yournotes-admin", "fake"),
-                graph: format!("{fake_url}/graph"),
-                tenant_domain: "example.onmicrosoft.com".into(),
-            },
-        })),
-        Some(ORIGIN),
-        body,
-    ))
-    .await;
-
-    let keys = format!("1:{}", base64_32());
-    let gate = Arc::new(gateway::Gateway::new(w.gateway.clone(), Vault::parse(&keys).unwrap(), &limits));
-    let management = serve(web::service(gateway::management(gate.clone()), Some(ORIGIN), body)).await;
-    let inner = serve(web::service(gateway::internal(gate), None, limits.internal_body_mb * 1024 * 1024)).await;
-
+    let files = storage().await;
     let embedder = Embedder::new(&format!("{fake_url}/v1"), None, "fake-embedding");
-    let api = serve(web::service(
-        api::router(Arc::new(api::Api {
-            limits: limits.clone(),
-            db: w.api.clone(),
-            blobs: blobs.clone(),
-            queue: queue.clone(),
-            embedder: embedder.clone(),
-            gateway_url: format!("http://127.0.0.1:{inner}"),
-            http: reqwest::Client::new(),
-            max_file_bytes: limits.max_file_bytes(),
-            max_question_chars: limits.max_question_chars,
-            answer_timeout: Duration::from_secs(limits.answer_seconds),
-            embed_timeout: Duration::from_secs(limits.embed_query_seconds),
-            query_prefix: limits.embed_query_prefix.clone(),
-            min_similarity: limits.min_similarity,
-        })),
-        Some(ORIGIN),
-        body,
-    ))
-    .await;
+    let ports = Parts { w: &w, limits: &limits, fake_url: &fake_url }.start(&files, &embedder).await;
     let (parser_child, parser) = parser_process(&[]).await;
-    let worker = a_worker(&w, &limits, (blobs.clone(), queue.clone()), embedder, parser);
-    Stack {
-        w,
-        limits,
-        _fake: fake,
-        _parser: parser_child,
-        fake_url,
-        auth,
-        admin,
-        api,
-        gateway: management,
-        worker,
-        blobs,
-        queue,
-    }
+    let worker = a_worker(&w, &limits, files.clone(), embedder, parser);
+    Stack { w, limits, _fake: fake, _parser: parser_child, fake_url, ports, worker, blobs: files.0, queue: files.1 }
 }
 
 fn base64_32() -> String {
@@ -234,7 +238,7 @@ impl Reply {
 impl Person {
     fn new(s: &Stack) -> Self {
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
-        Self { http, cookies: Default::default(), ports: [s.auth, s.admin, s.api, s.gateway] }
+        Self { http, cookies: Default::default(), ports: s.ports }
     }
 
     fn port(&self, path: &str) -> u16 {
@@ -250,20 +254,12 @@ impl Person {
         }
     }
 
-    async fn send(&self, method: &str, path: &str, body: Option<Vec<u8>>, type_: &str, origin: Option<&str>) -> Reply {
-        let url = format!("http://127.0.0.1:{}{path}", self.port(path));
-        let mut request = self.http.request(method.parse().unwrap(), url);
-        if method != "GET" {
-            request = request.header("origin", origin.unwrap_or(ORIGIN));
-        }
-        let cookie: Vec<String> = self.cookies.lock().unwrap().iter().map(|(k, v)| format!("{k}={v}")).collect();
-        if !cookie.is_empty() {
-            request = request.header("cookie", cookie.join("; "));
-        }
-        if let Some(body) = body {
-            request = request.header("content-type", type_).body(body);
-        }
-        let response = request.send().await.unwrap();
+    fn cookie_header(&self) -> Option<String> {
+        let jar = self.cookies.lock().unwrap();
+        (!jar.is_empty()).then(|| jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; "))
+    }
+
+    fn remember_cookies(&self, response: &reqwest::Response) {
         for value in response.headers().get_all("set-cookie") {
             let first = value.to_str().unwrap().split(';').next().unwrap();
             let (name, value) = first.split_once('=').unwrap();
@@ -274,13 +270,30 @@ impl Person {
                 jar.insert(name.into(), value.into());
             }
         }
+    }
+
+    /// `body` is the bytes and their content type.
+    async fn send(&self, method: &str, path: &str, body: Option<(Vec<u8>, &str)>, origin: Option<&str>) -> Reply {
+        let url = format!("http://127.0.0.1:{}{path}", self.port(path));
+        let mut request = self.http.request(method.parse().unwrap(), url);
+        if method != "GET" {
+            request = request.header("origin", origin.unwrap_or(ORIGIN));
+        }
+        if let Some(cookie) = self.cookie_header() {
+            request = request.header("cookie", cookie);
+        }
+        if let Some((bytes, type_)) = body {
+            request = request.header("content-type", type_).body(bytes);
+        }
+        let response = request.send().await.unwrap();
+        self.remember_cookies(&response);
         let (status, headers) = (response.status().as_u16(), response.headers().clone());
         Reply { status, headers, body: response.bytes().await.unwrap().to_vec() }
     }
 
     async fn call(&self, method: &str, path: &str, body: Option<Value>) -> Reply {
-        let body = body.map(|b| serde_json::to_vec(&b).unwrap());
-        self.send(method, path, body, "application/json", None).await
+        let body = body.map(|b| (serde_json::to_vec(&b).unwrap(), "application/json"));
+        self.send(method, path, body, None).await
     }
 
     /// A call that must answer `expect`.
@@ -315,7 +328,7 @@ impl Person {
 
     async fn upload(&self, notebook: &str, name: &str, data: &[u8]) -> Reply {
         let path = format!("/api/notebooks/{notebook}/sources?filename={name}");
-        self.send("POST", &path, Some(data.to_vec()), "application/pdf", None).await
+        self.send("POST", &path, Some((data.to_vec(), "application/pdf")), None).await
     }
 
     /// The last event of an answer: its name and what it carried.
@@ -342,7 +355,7 @@ fn lecture() -> Vec<u8> {
 
 /// Runs every waiting job.
 async fn process(s: &Stack) {
-    let stop = web::Shutdown::listen();
+    let stop = web::Shutdown::listen().unwrap();
     while s.worker.run_one(&stop).await.unwrap() {}
 }
 
@@ -384,11 +397,16 @@ async fn the_doors_are_shut_to_strangers_and_to_other_origins() {
     assert_eq!(guest.call("POST", "/api/notebooks", Some(json!({"name": "x"}))).await.status, 401);
     let me = c.admin.ok("GET", "/api/auth/me", None, 200).await;
     assert!(me["is_admin"].as_bool().unwrap());
-    let evil =
-        c.admin.send("POST", "/api/notebooks", Some(b"{}".to_vec()), "application/json", Some("https://evil.example"));
+    let evil = c.admin.send(
+        "POST",
+        "/api/notebooks",
+        Some((b"{}".to_vec(), "application/json")),
+        Some("https://evil.example"),
+    );
     assert_eq!(evil.await.status, 403);
     assert!(
-        c.admin.send("POST", "/api/notebooks", Some(vec![b'x'; 100_000]), "application/json", None).await.status >= 400
+        c.admin.send("POST", "/api/notebooks", Some((vec![b'x'; 100_000], "application/json")), None).await.status
+            >= 400
     );
     c.student.ok("GET", "/api/admin/accounts", None, 403).await;
     c.student.ok("PUT", "/api/endpoints/shared", Some(c.model.clone()), 403).await;

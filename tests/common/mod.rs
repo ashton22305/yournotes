@@ -7,6 +7,9 @@ use uuid::Uuid;
 use yournotes::config::Limits;
 use yournotes::{db, setup};
 
+/// Long enough for a busy test machine.
+const ACQUIRE_SECONDS: u64 = 30;
+
 pub struct World {
     /// The database name, for a service that is given a connection string.
     pub name: String,
@@ -18,58 +21,49 @@ pub struct World {
     pub gateway: PgPool,
 }
 
+/// A pool for one role on the test's own database.
+fn pool_as(base: &str, name: &str, user: &str, password: &str) -> PgPool {
+    let mut u = url::Url::parse(base).unwrap();
+    u.set_username(user).unwrap();
+    u.set_password(Some(password)).unwrap();
+    u.set_path(name);
+    db::pool(u.as_str(), 4, ACQUIRE_SECONDS).unwrap()
+}
+
 /// A fresh database per test.
 pub async fn world() -> World {
     let base = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
-    let server = db::pool(&base, 1).unwrap();
+    let server = db::pool(&base, 1, ACQUIRE_SECONDS).unwrap();
     let name = format!("t{}", Uuid::new_v4().simple());
     // Roles are shared by the whole server, so migrations run one at a time.
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one = LOCK.lock().await;
     sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&server).await.unwrap();
-    let url = |user: &str, password: &str| {
-        let mut u = url::Url::parse(&base).unwrap();
-        u.set_username(user).unwrap();
-        u.set_password(Some(password)).unwrap();
-        u.set_path(&name);
-        db::pool(u.as_str(), 4).unwrap()
-    };
+    let url = |user: &str, password: &str| pool_as(&base, &name, user, password);
     let owner = url("postgres", "test");
     let passwords: Vec<_> = setup::ROLES.iter().map(|r| (*r, "pw".to_owned())).collect();
-    setup::migrate(&owner, &Limits::defaults(), &passwords).await.unwrap();
-    World {
-        name: name.clone(),
-        owner,
-        auth: url("auth", "pw"),
-        admin: url("admin", "pw"),
-        api: url("api", "pw"),
-        worker: url("worker", "pw"),
-        gateway: url("gateway", "pw"),
-    }
+    setup::migrate(&owner, &Limits::defaults().unwrap(), &passwords).await.unwrap();
+    let (auth, admin, api) = (url("auth", "pw"), url("admin", "pw"), url("api", "pw"));
+    World { name: name.clone(), owner, auth, admin, api, worker: url("worker", "pw"), gateway: url("gateway", "pw") }
 }
 
-/// A minimal text PDF, one list of lines per page.
-pub fn pdf(pages: &[&[&str]]) -> Vec<u8> {
-    let mut objects: Vec<Vec<u8>> = vec![
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        vec![],
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
-    ];
+/// The page objects of a text PDF, after the catalog, page tree and font: a stream and a page each.
+fn page_objects(pages: &[&[&str]], objects: &mut Vec<Vec<u8>>) -> Vec<String> {
     let mut kids = vec![];
     for lines in pages {
         let shown: String = lines.iter().map(|l| format!("({l}) Tj T* ")).collect();
         let text = format!("BT /F1 12 Tf 72 720 Td 16 TL {shown}ET");
         objects.push(format!("<< /Length {} >>\nstream\n{text}\nendstream", text.len()).into_bytes());
         let content = objects.len();
-        objects.push(
-            format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content} 0 R >>"
-            )
-            .into_bytes(),
-        );
+        let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >>";
+        objects.push(format!("{page} /Contents {content} 0 R >>").into_bytes());
         kids.push(format!("{} 0 R", objects.len()));
     }
-    objects[1] = format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), kids.len()).into_bytes();
+    kids
+}
+
+/// The objects as a file, with the table of where each starts.
+fn assemble(objects: &[Vec<u8>]) -> Vec<u8> {
     let mut out = b"%PDF-1.4\n".to_vec();
     let mut offsets = vec![];
     for (n, body) in objects.iter().enumerate() {
@@ -83,24 +77,37 @@ pub fn pdf(pages: &[&[&str]]) -> Vec<u8> {
     for offset in offsets {
         out.extend(format!("{offset:010} 00000 n \n").as_bytes());
     }
-    out.extend(
-        format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes(),
-    );
+    let trailer = format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1);
+    out.extend(trailer.as_bytes());
     out
 }
 
-/// The parser service, as its own process: it reads each file in a child of itself. `settings` change
-/// lines of the shipped configuration, such as `("max_pages", "2")`.
-pub async fn parser_process(settings: &[(&str, &str)]) -> (tokio::process::Child, u16) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+/// A minimal text PDF, one list of lines per page.
+pub fn pdf(pages: &[&[&str]]) -> Vec<u8> {
+    let font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec();
+    let mut objects: Vec<Vec<u8>> = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), vec![], font];
+    let kids = page_objects(pages, &mut objects);
+    objects[1] = format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), kids.len()).into_bytes();
+    assemble(&objects)
+}
+
+/// The shipped configuration, with some lines changed.
+fn config_with(settings: &[(&str, &str)]) -> String {
     let mut config = String::new();
     for line in include_str!("../../config/yournotes.toml").lines() {
         let changed = settings.iter().find(|(key, _)| line.starts_with(&format!("{key} = ")));
         config.push_str(&changed.map_or(line.to_owned(), |(key, value)| format!("{key} = {value}")));
         config.push('\n');
     }
+    config
+}
+
+/// The parser service, as its own process: it reads each file in a child of itself. `settings` change
+/// lines of the shipped configuration, such as `("max_pages", "2")`.
+pub async fn parser_process(settings: &[(&str, &str)]) -> (tokio::process::Child, u16) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let file = std::env::temp_dir().join(format!("yn-{port}.toml"));
-    std::fs::write(&file, config).unwrap();
+    std::fs::write(&file, config_with(settings)).unwrap();
     let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_parser"))
         .env("LISTEN", format!("127.0.0.1:{port}"))
         .env("YN_CONFIG", &file)

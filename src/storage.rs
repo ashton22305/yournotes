@@ -24,25 +24,35 @@ impl Account {
         })
     }
 
-    async fn call(&self, method: Method, url: Url, content_type: &str, body: Bytes) -> Result<reqwest::Response> {
-        let date = time::OffsetDateTime::now_utc()
-            .format(time::macros::format_description!(
-                "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
-            ))
-            .map_err(Error::internal)?;
-        let length = if body.is_empty() { String::new() } else { body.len().to_string() };
+    /// The signed resource: the path and the sorted query, each parameter on its own line.
+    fn resource(&self, url: &Url) -> String {
         let mut resource = format!("/{}{}", self.name, url.path());
         let mut query: Vec<(String, String)> = url.query_pairs().into_owned().collect();
         query.sort();
         for (k, v) in &query {
             resource.push_str(&format!("\n{}:{v}", k.to_lowercase()));
         }
+        resource
+    }
+
+    /// The date of a call and its signature.
+    fn sign(&self, method: &Method, url: &Url, content_type: &str, length: usize) -> Result<(String, String)> {
+        let format = time::macros::format_description!(
+            "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
+        );
+        let date = time::OffsetDateTime::now_utc().format(format).map_err(Error::internal)?;
+        let length = if length == 0 { String::new() } else { length.to_string() };
+        let resource = self.resource(url);
         let to_sign = format!(
             "{method}\n\n\n{length}\n\n{content_type}\n\n\n\n\n\n\nx-ms-date:{date}\nx-ms-version:2021-08-06\n{resource}"
         );
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).map_err(Error::internal)?;
         mac.update(to_sign.as_bytes());
-        let signature = BASE64.encode(mac.finalize().into_bytes());
+        Ok((date, BASE64.encode(mac.finalize().into_bytes())))
+    }
+
+    async fn call(&self, method: Method, url: Url, content_type: &str, body: Bytes) -> Result<reqwest::Response> {
+        let (date, signature) = self.sign(&method, &url, content_type, body.len())?;
         let mut request = self
             .http
             .request(method.clone(), url)
@@ -189,9 +199,8 @@ impl Queue {
 
 /// Built from the environment by the services that hold storage credentials.
 pub fn from_env() -> Result<(Blobs, Queue)> {
-    let account = Account::new(&crate::config::env("STORAGE_ACCOUNT"), &crate::config::env("STORAGE_KEY"))?;
-    Ok((
-        Blobs::new(account.clone(), &crate::config::env("BLOB_URL"), "files"),
-        Queue::new(account, &crate::config::env("QUEUE_URL"), "jobs"),
-    ))
+    use crate::config::env;
+    let account = Account::new(&env("STORAGE_ACCOUNT")?, &env("STORAGE_KEY")?)?;
+    let blobs = Blobs::new(account.clone(), &env("BLOB_URL")?, "files");
+    Ok((blobs, Queue::new(account, &env("QUEUE_URL")?, "jobs")))
 }

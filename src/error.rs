@@ -111,25 +111,29 @@ impl Error {
     }
 
     pub fn status(&self) -> u16 {
+        self.status_code().as_u16()
+    }
+
+    pub fn status_code(&self) -> axum::http::StatusCode {
+        use axum::http::StatusCode;
         match self.code {
-            Code::Unauthenticated => 401,
-            Code::Forbidden => 403,
-            Code::NotFound => 404,
-            Code::Conflict | Code::LeaseLost => 409,
-            Code::TooLarge => 413,
-            Code::Invalid => 422,
-            Code::RateLimited => 429,
-            Code::Internal => 500,
-            Code::Upstream | Code::Unverified => 502,
-            Code::Unavailable => 503,
+            Code::Unauthenticated => StatusCode::UNAUTHORIZED,
+            Code::Forbidden => StatusCode::FORBIDDEN,
+            Code::NotFound => StatusCode::NOT_FOUND,
+            Code::Conflict | Code::LeaseLost => StatusCode::CONFLICT,
+            Code::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Code::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
+            Code::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Code::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            Code::Upstream | Code::Unverified => StatusCode::BAD_GATEWAY,
+            Code::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 }
 
 impl IntoResponse for Error {
-    #[expect(clippy::expect_used, reason = "every status is a fixed, valid number")]
     fn into_response(self) -> Response {
-        let status = axum::http::StatusCode::from_u16(self.status()).expect("a fixed status");
+        let status = self.status_code();
         if !self.detail.is_empty() {
             crate::log::error("request_failed", serde_json::json!({"detail": self.detail}));
         }

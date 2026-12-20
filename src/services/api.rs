@@ -9,7 +9,6 @@ use crate::storage::{Blobs, Queue};
 use axum::Router;
 use sqlx::PgPool;
 use std::sync::Arc;
-use std::time::Duration;
 use uuid::Uuid;
 
 pub struct Api {
@@ -20,12 +19,6 @@ pub struct Api {
     pub embedder: Embedder,
     pub gateway_url: String,
     pub http: reqwest::Client,
-    pub max_file_bytes: u64,
-    pub max_question_chars: usize,
-    pub answer_timeout: Duration,
-    pub embed_timeout: Duration,
-    pub query_prefix: String,
-    pub min_similarity: f64,
 }
 
 impl Api {

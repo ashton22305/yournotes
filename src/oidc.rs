@@ -39,18 +39,17 @@ fn refused() -> Error {
     Error::upstream(Dependency::SignIn, "Sign-in failed. Try again.")
 }
 
-/// Checks an ID token: signature against the provider's keys, issuer, audience, expiry and the
-/// nonce of this sign-in. Anything else is refused.
-pub fn check_id_token(token: &str, keys: &JwkSet, issuer: &str, client_id: &str, nonce: &str) -> Result<Identity> {
-    #[derive(Deserialize)]
-    struct Claims {
-        oid: Option<String>,
-        email: Option<String>,
-        preferred_username: Option<String>,
-        nonce: Option<String>,
-        #[serde(default)]
-        roles: Vec<String>,
-    }
+#[derive(Deserialize)]
+struct Claims {
+    oid: Option<String>,
+    email: Option<String>,
+    preferred_username: Option<String>,
+    nonce: Option<String>,
+    #[serde(default)]
+    roles: Vec<String>,
+}
+
+fn decode_claims(token: &str, keys: &JwkSet, issuer: &str, client_id: &str) -> Result<Claims> {
     let header = jsonwebtoken::decode_header(token).map_err(|_| refused())?;
     let jwk = header.kid.as_deref().and_then(|kid| keys.find(kid)).ok_or_else(refused)?;
     let key = DecodingKey::from_jwk(jwk).map_err(|_| refused())?;
@@ -58,7 +57,13 @@ pub fn check_id_token(token: &str, keys: &JwkSet, issuer: &str, client_id: &str,
     rules.set_audience(&[client_id]);
     rules.set_issuer(&[issuer]);
     rules.set_required_spec_claims(&["exp", "aud", "iss"]);
-    let claims = jsonwebtoken::decode::<Claims>(token, &key, &rules).map_err(|_| refused())?.claims;
+    Ok(jsonwebtoken::decode::<Claims>(token, &key, &rules).map_err(|_| refused())?.claims)
+}
+
+/// Checks an ID token: signature against the provider's keys, issuer, audience, expiry and the
+/// nonce of this sign-in. Anything else is refused.
+pub fn check_id_token(token: &str, keys: &JwkSet, issuer: &str, client_id: &str, nonce: &str) -> Result<Identity> {
+    let claims = decode_claims(token, keys, issuer, client_id)?;
     if claims.nonce.as_deref() != Some(nonce) {
         return Err(refused());
     }
@@ -71,18 +76,18 @@ pub fn check_id_token(token: &str, keys: &JwkSet, issuer: &str, client_id: &str,
 
 impl Provider {
     /// `authority` is the issuer base, such as `https://<tenant>.ciamlogin.com/<tenant-id>/v2.0`.
-    #[expect(clippy::expect_used, reason = "building a client with a timeout only fails at startup")]
-    pub fn new(authority: &str, client_id: &str, client_secret: &str) -> Self {
-        Self {
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(crate::config::Limits::load().provider_call_seconds))
-                .build()
-                .expect("an HTTP client"),
+    pub fn new(authority: &str, client_id: &str, client_secret: &str, call_seconds: u64) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(call_seconds))
+            .build()
+            .map_err(|e| Error::internal(format!("an HTTP client: {e}")))?;
+        Ok(Self {
+            http,
             discovery_url: format!("{}/.well-known/openid-configuration", authority.trim_end_matches('/')),
             client_id: client_id.into(),
             client_secret: client_secret.into(),
             found: Default::default(),
-        }
+        })
     }
 
     pub async fn discovery(&self) -> Result<&Discovery> {
@@ -111,56 +116,58 @@ impl Provider {
 
     /// Exchanges the code and checks the ID token: signature, issuer, audience, expiry and nonce.
     pub async fn redeem(&self, code: &str, redirect: &str, nonce: &str, verifier: &str) -> Result<Identity> {
-        #[derive(Deserialize)]
-        struct Tokens {
-            id_token: String,
-        }
         let discovery = self.discovery().await?;
-        let response = self
-            .http
-            .post(&discovery.token_endpoint)
-            .form(&[
-                ("grant_type", "authorization_code"),
-                ("client_id", &self.client_id),
-                ("client_secret", &self.client_secret),
-                ("code", code),
-                ("redirect_uri", redirect),
-                ("code_verifier", verifier),
-            ])
-            .send()
-            .await
-            .map_err(|_| down())?;
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("client_id", &self.client_id),
+            ("client_secret", &self.client_secret),
+            ("code", code),
+            ("redirect_uri", redirect),
+            ("code_verifier", verifier),
+        ];
+        let response = self.token_call(&form).await?;
         if !response.status().is_success() {
             return Err(refused());
         }
         let tokens: Tokens = response.json().await.map_err(|_| refused())?;
-        let keys: JwkSet =
-            self.http.get(&discovery.jwks_uri).send().await.map_err(|_| down())?.json().await.map_err(|_| down())?;
+        let keys = self.http.get(&discovery.jwks_uri).send().await.map_err(|_| down())?;
+        let keys: JwkSet = keys.json().await.map_err(|_| down())?;
         check_id_token(&tokens.id_token, &keys, &discovery.issuer, &self.client_id, nonce)
     }
 
+    async fn token_call(&self, form: &[(&str, &str)]) -> Result<reqwest::Response> {
+        let endpoint = &self.discovery().await?.token_endpoint;
+        self.http.post(endpoint).form(form).send().await.map_err(|_| down())
+    }
+
     async fn app_token(&self, scope: &str) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Token {
-            access_token: String,
-        }
-        let response = self
-            .http
-            .post(&self.discovery().await?.token_endpoint)
-            .form(&[
-                ("grant_type", "client_credentials"),
-                ("client_id", &self.client_id),
-                ("client_secret", &self.client_secret),
-                ("scope", scope),
-            ])
-            .send()
-            .await
-            .map_err(|_| down())?;
+        let form = [
+            ("grant_type", "client_credentials"),
+            ("client_id", &self.client_id),
+            ("client_secret", &self.client_secret),
+            ("scope", scope),
+        ];
+        let response = self.token_call(&form).await?;
         if !response.status().is_success() {
             return Err(down());
         }
-        Ok(response.json::<Token>().await.map_err(|_| down())?.access_token)
+        Ok(response.json::<AppToken>().await.map_err(|_| down())?.access_token)
     }
+}
+
+#[derive(Deserialize)]
+struct Tokens {
+    id_token: String,
+}
+
+#[derive(Deserialize)]
+struct AppToken {
+    access_token: String,
+}
+
+#[derive(Deserialize)]
+struct Created {
+    id: String,
 }
 
 /// Account management in Entra. Only the admin service holds credentials that allow it.
@@ -197,20 +204,10 @@ impl Directory {
 
     /// Returns the new account's object id.
     pub async fn create(&self, email: &str, password: &str) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Created {
-            id: String,
-        }
-        let body = serde_json::json!({
-            "accountEnabled": true,
-            "displayName": email,
-            "mail": email,
-            "identities": [{"signInType": "emailAddress", "issuer": self.tenant_domain, "issuerAssignedId": email}],
-            "passwordProfile": {"password": password, "forceChangePasswordNextSignIn": true},
-            "passwordPolicies": "DisablePasswordExpiration",
-        });
+        let body = new_user(email, password, &self.tenant_domain);
         let response = self.call(reqwest::Method::POST, "/users", Some(body)).await?;
-        if response.status().as_u16() == 400 || response.status().as_u16() == 409 {
+        let status = response.status().as_u16();
+        if status == 400 || status == 409 {
             return Err(Error::conflict(
                 "The sign-in provider wouldn't create that account. Check the address isn't already in use.",
             ));
@@ -234,14 +231,25 @@ impl Directory {
     }
 }
 
+fn new_user(email: &str, password: &str, tenant_domain: &str) -> serde_json::Value {
+    serde_json::json!({
+        "accountEnabled": true,
+        "displayName": email,
+        "mail": email,
+        "identities": [{"signInType": "emailAddress", "issuer": tenant_domain, "issuerAssignedId": email}],
+        "passwordProfile": {"password": password, "forceChangePasswordNextSignIn": true},
+        "passwordPolicies": "DisablePasswordExpiration",
+    })
+}
+
 /// An object id goes into a path, so it must be nothing but an id.
 fn segment(oid: &str) -> Result<&str> {
     let ok = !oid.is_empty() && oid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     ok.then_some(oid).ok_or_else(|| Error::internal("bad object id"))
 }
 
-#[cfg(all(test, feature = "testkit"))]
-#[allow(clippy::unwrap_used, reason = "tests")]
+#[cfg(test)]
+#[cfg(feature = "testkit")]
 mod tests {
     use super::*;
     use jsonwebtoken::{EncodingKey, Header};
@@ -307,22 +315,27 @@ mod tests {
         assert!(check(&sign(&admin, &keys().0, "k")).unwrap().is_admin);
     }
 
+    fn with_claim(field: &str, value: Value) -> String {
+        let mut c = claims();
+        c[field] = value;
+        sign(&c, &keys().0, "k")
+    }
+
+    fn without_oid() -> String {
+        let mut c = claims();
+        c.as_object_mut().unwrap().remove("oid");
+        sign(&c, &keys().0, "k")
+    }
+
     #[test]
     fn a_forged_or_misdirected_token_is_refused() {
-        let change = |field: &str, value: Value| {
-            let mut c = claims();
-            c[field] = value;
-            sign(&c, &keys().0, "k")
-        };
-        let mut no_oid = claims();
-        no_oid.as_object_mut().unwrap().remove("oid");
         let tokens = [
-            ("wrong issuer", change("iss", json!("https://evil.example/v2.0"))),
-            ("wrong audience", change("aud", json!("someone-else"))),
-            ("expired", change("exp", json!(now() - 3600))),
-            ("wrong nonce", change("nonce", json!("another-sign-in"))),
-            ("no nonce", change("nonce", Value::Null)),
-            ("no object id", sign(&no_oid, &keys().0, "k")),
+            ("wrong issuer", with_claim("iss", json!("https://evil.example/v2.0"))),
+            ("wrong audience", with_claim("aud", json!("someone-else"))),
+            ("expired", with_claim("exp", json!(now() - 3600))),
+            ("wrong nonce", with_claim("nonce", json!("another-sign-in"))),
+            ("no nonce", with_claim("nonce", Value::Null)),
+            ("no object id", without_oid()),
             ("signed by another key", sign(&claims(), &keys().1, "k")),
             ("unknown key id", sign(&claims(), &keys().0, "other")),
             ("not a token", "abc.def.ghi".to_owned()),

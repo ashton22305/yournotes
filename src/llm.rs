@@ -84,60 +84,68 @@ impl Embedder {
         }
     }
 
-    pub fn from_env() -> Self {
-        Self::new(
-            &crate::config::env("EMBEDDING_URL"),
-            crate::config::env_opt("EMBEDDING_KEY"),
-            &crate::config::env("EMBEDDING_MODEL"),
-        )
+    pub fn from_env() -> Result<Self> {
+        let key = crate::config::env_opt("EMBEDDING_KEY")?;
+        Ok(Self::new(&crate::config::env("EMBEDDING_URL")?, key, &crate::config::env("EMBEDDING_MODEL")?))
     }
 
-    /// One vector per input, all the same size, whatever size the model uses.
-    pub async fn embed(&self, inputs: &[String], timeout: Duration) -> Result<Vec<Vec<f32>>> {
-        #[derive(Deserialize)]
-        struct Item {
-            index: usize,
-            embedding: Vec<f32>,
-        }
-        #[derive(Deserialize)]
-        struct Reply {
-            data: Vec<Item>,
-        }
-        let down = || Error::unavailable(Dependency::Embedder);
-        let unusable = || Error::upstream(Dependency::Embedder, "Search isn't set up correctly on this site.");
+    async fn send(&self, inputs: &[String], timeout: Duration) -> Result<reqwest::Response> {
         let started = std::time::Instant::now();
-        let mut request =
-            self.http.post(&self.url).timeout(timeout).json(&serde_json::json!({"model": self.model, "input": inputs}));
+        let body = serde_json::json!({"model": self.model, "input": inputs});
+        let mut request = self.http.post(&self.url).timeout(timeout).json(&body);
         if let Some(key) = &self.key {
             request = request.bearer_auth(key);
         }
         let response = request.send().await.map_err(|_| down())?;
         let status = response.status();
+        let took = started.elapsed().as_millis() as u64;
         crate::log::info(
             "embedding_call",
-            serde_json::json!({"status": status.as_u16(), "inputs": inputs.len(),
-                "duration_ms": started.elapsed().as_millis() as u64}),
+            serde_json::json!({"status": status.as_u16(), "inputs": inputs.len(), "duration_ms": took}),
         );
         if status.is_server_error() || status.as_u16() == 429 {
             return Err(down());
         }
-        if !status.is_success() {
-            return Err(unusable());
-        }
+        status.is_success().then_some(response).ok_or_else(unusable)
+    }
+
+    /// One vector per input, all the same size, whatever size the model uses.
+    pub async fn embed(&self, inputs: &[String], timeout: Duration) -> Result<Vec<Vec<f32>>> {
+        let response = self.send(inputs, timeout).await?;
         let mut reply: Reply = response.json().await.map_err(|_| unusable())?;
         reply.data.sort_by_key(|item| item.index);
-        let size = reply.data.first().map_or(0, |i| i.embedding.len());
-        let ok =
-            reply.data.len() == inputs.len()
-                && size > 0
-                && reply.data.iter().enumerate().all(|(n, i)| {
-                    i.index == n && i.embedding.len() == size && i.embedding.iter().all(|x| x.is_finite())
-                });
-        if !ok {
+        if !well_formed(&reply.data, inputs.len()) {
             return Err(unusable());
         }
         Ok(reply.data.into_iter().map(|i| i.embedding).collect())
     }
+}
+
+#[derive(Deserialize)]
+struct Item {
+    index: usize,
+    embedding: Vec<f32>,
+}
+
+#[derive(Deserialize)]
+struct Reply {
+    data: Vec<Item>,
+}
+
+fn down() -> Error {
+    Error::unavailable(Dependency::Embedder)
+}
+
+fn unusable() -> Error {
+    Error::upstream(Dependency::Embedder, "Search isn't set up correctly on this site.")
+}
+
+/// One vector per input, in order, all the same non-zero size and all finite numbers.
+fn well_formed(items: &[Item], inputs: usize) -> bool {
+    let size = items.first().map_or(0, |i| i.embedding.len());
+    let sound =
+        |(n, i): (usize, &Item)| i.index == n && i.embedding.len() == size && i.embedding.iter().all(|x| x.is_finite());
+    items.len() == inputs && size > 0 && items.iter().enumerate().all(sound)
 }
 
 /// pgvector's text form.

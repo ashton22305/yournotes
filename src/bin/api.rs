@@ -1,31 +1,29 @@
 use std::sync::Arc;
-use std::time::Duration;
+use yournotes::config::{Limits, env, env_or};
 use yournotes::services::api::{Api, router};
-use yournotes::{config, db, llm::Embedder, storage, web};
+use yournotes::{db, llm::Embedder, storage, web};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    yournotes::log::init("api");
-    let origin = config::env("PUBLIC_ORIGIN");
-    let limits = config::Limits::load();
+type Failure = Box<dyn std::error::Error>;
+
+fn state(limits: &Limits) -> Result<Arc<Api>, Failure> {
     let (blobs, queue) = storage::from_env()?;
-    let body_limit = limits.json_body_bytes();
-    let state = Arc::new(Api {
+    Ok(Arc::new(Api {
         limits: limits.clone(),
-        db: db::pool(&config::env("DATABASE_URL"), config::Limits::load().db_connections_api)?,
+        db: db::pool(&env("DATABASE_URL")?, limits.db_connections_api, limits.db_acquire_seconds)?,
         blobs,
         queue,
-        embedder: Embedder::from_env(),
-        gateway_url: config::env("GATEWAY_URL"),
+        embedder: Embedder::from_env()?,
+        gateway_url: env("GATEWAY_URL")?,
         http: reqwest::Client::new(),
-        max_file_bytes: limits.max_file_bytes(),
-        max_question_chars: limits.max_question_chars,
-        answer_timeout: Duration::from_secs(limits.answer_seconds),
-        embed_timeout: Duration::from_secs(limits.embed_query_seconds),
-        query_prefix: limits.embed_query_prefix,
-        min_similarity: limits.min_similarity,
-    });
-    web::serve(&config::env_or("LISTEN", "0.0.0.0:8080"), web::service(router(state), Some(&origin), body_limit))
-        .await?;
+    }))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Failure> {
+    yournotes::log::init("api");
+    let limits = Limits::load()?;
+    let origin = env("PUBLIC_ORIGIN")?;
+    let app = web::service(router(state(&limits)?), Some(&origin), limits.json_body_bytes(), &limits);
+    web::serve(&env_or("LISTEN", "0.0.0.0:8080")?, app).await?;
     Ok(())
 }

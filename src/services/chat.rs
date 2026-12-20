@@ -3,10 +3,10 @@
 
 use super::api::Api;
 use super::content::find_notebook;
-use crate::answer::{self, Question, Search, Stage, Tuning};
+use crate::answer::{self, Question, Search, Stage};
 use crate::db::{self, Tx};
 use crate::error::{Dependency, Error, Result};
-use crate::grounding::{Kind, Outcome, Refusal, VerifiedAnswer};
+use crate::grounding::{Claim, Kind, Outcome, Place, Refusal, VerifiedAnswer};
 use crate::llm::{Chat, ChatReply, ChatRequest};
 use crate::web::{Body, REQUEST_ID_HEADER, SESSION_COOKIE, Session, clean_line};
 use axum::extract::{Path, State};
@@ -169,41 +169,39 @@ struct Message {
 
 type MessageRow = (Uuid, String, Option<String>, sqlx::types::Json<Stored>, time::OffsetDateTime);
 
+const MESSAGES: &str =
+    "SELECT id, role, outcome, body, created_at FROM message WHERE conversation_id = $1 AND seq >= $2 ORDER BY seq";
+const CITATIONS: &str = "SELECT c.message_id, c.number, c.source_id AS file, c.source_title AS title, c.page
+    FROM citation c JOIN message m ON m.id = c.message_id
+    WHERE m.conversation_id = $1 AND m.seq >= $2 ORDER BY c.number";
+
+fn citations_of(id: Uuid, citations: &[Citation]) -> Vec<serde_json::Value> {
+    let shown =
+        |c: &Citation| json!({"number": c.number, "file": c.file, "title": c.title, "location": {"page": c.page}});
+    citations.iter().filter(|c| c.message_id == id).map(shown).collect()
+}
+
+fn to_message(row: MessageRow, citations: &[Citation]) -> Message {
+    let (id, role, outcome, sqlx::types::Json(body), created) = row;
+    let citations = citations_of(id, citations);
+    Message {
+        id,
+        role,
+        text: body.text,
+        outcome,
+        refusal: body.refusal,
+        claims: body.claims,
+        citations,
+        incomplete: body.incomplete,
+        created,
+    }
+}
+
 async fn read_messages(tx: &mut Tx, conversation: Uuid, from_seq: i32) -> Result<Vec<Message>> {
-    let rows: Vec<MessageRow> = sqlx::query_as(
-        "SELECT id, role, outcome, body, created_at FROM message WHERE conversation_id = $1 AND seq >= $2 ORDER BY seq",
-    )
-    .bind(conversation)
-    .bind(from_seq)
-    .fetch_all(&mut **tx)
-    .await?;
-    let citations: Vec<Citation> = sqlx::query_as(
-        "SELECT c.message_id, c.number, c.source_id AS file, c.source_title AS title, c.page
-         FROM citation c JOIN message m ON m.id = c.message_id
-         WHERE m.conversation_id = $1 AND m.seq >= $2 ORDER BY c.number",
-    )
-    .bind(conversation)
-    .bind(from_seq)
-    .fetch_all(&mut **tx)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, role, outcome, sqlx::types::Json(body), created)| Message {
-            id,
-            role,
-            text: body.text,
-            outcome,
-            refusal: body.refusal,
-            claims: body.claims,
-            citations: citations
-                .iter()
-                .filter(|c| c.message_id == id)
-                .map(|c| json!({"number": c.number, "file": c.file, "title": c.title, "location": {"page": c.page}}))
-                .collect(),
-            incomplete: body.incomplete,
-            created,
-        })
-        .collect())
+    let rows: Vec<MessageRow> = sqlx::query_as(MESSAGES).bind(conversation).bind(from_seq).fetch_all(&mut **tx).await?;
+    let found = sqlx::query_as(CITATIONS).bind(conversation).bind(from_seq).fetch_all(&mut **tx).await?;
+    let citations: Vec<Citation> = found;
+    Ok(rows.into_iter().map(|row| to_message(row, &citations)).collect())
 }
 
 async fn messages(
@@ -226,6 +224,11 @@ struct Model {
 }
 
 impl Model {
+    fn of(app: &Api, token: &str) -> Self {
+        let request_id = crate::log::request_id();
+        Self { http: app.http.clone(), url: app.gateway_url.clone(), session: token.to_owned(), request_id }
+    }
+
     async fn send<T: serde::de::DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> Result<T> {
         let down = || Error::unavailable(Dependency::Gateway);
         let response = request
@@ -272,124 +275,193 @@ fn history_start(next: i32, keep: i64) -> i32 {
     next - keep as i32
 }
 
+/// Only ready files are searched; the others are left out without a word.
+async fn any_ready(tx: &mut Tx, notebook: Uuid) -> Result<bool> {
+    let ready = "SELECT EXISTS (SELECT 1 FROM source WHERE notebook_id = $1 AND status = 'ready')";
+    let (any,): (bool,) = sqlx::query_as(ready).bind(notebook).fetch_one(&mut **tx).await?;
+    Ok(any)
+}
+
+/// An earlier message as the model is shown it, cut short.
+fn history_line(m: Message, chars: usize) -> Option<String> {
+    let text = m.text.unwrap_or_else(|| m.claims.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" "));
+    (!text.is_empty()).then(|| format!("{}: {}", m.role, text.chars().take(chars).collect::<String>()))
+}
+
 /// Everything that can refuse a question before any work is done.
 async fn prepare(app: &Api, token: &str, conversation: Uuid) -> Result<Ready> {
     let mut tx = db::as_session(&app.db, token).await?;
     app.signed_in(&mut tx).await?;
     let notebook = read(&mut tx, conversation).await?.notebook;
-    // Only ready files are searched; the others are left out without a word.
-    let (any_ready,): (bool,) =
-        sqlx::query_as("SELECT EXISTS (SELECT 1 FROM source WHERE notebook_id = $1 AND status = 'ready')")
-            .bind(notebook)
-            .fetch_one(&mut *tx)
-            .await?;
-    if !any_ready {
+    if !any_ready(&mut tx, notebook).await? {
         return Err(Error::conflict("Add a file, or wait for one to be ready, before asking."));
     }
-    let (next,): (i32,) = sqlx::query_as("SELECT next_seq FROM conversation WHERE id = $1")
-        .bind(conversation)
-        .fetch_one(&mut *tx)
-        .await?;
-    let recent = read_messages(&mut tx, conversation, history_start(next, app.limits.history_messages)).await?;
-    let history = recent
-        .into_iter()
-        .filter_map(|m| {
-            let text = m.text.unwrap_or_else(|| m.claims.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" "));
-            (!text.is_empty())
-                .then(|| format!("{}: {}", m.role, text.chars().take(app.limits.history_chars).collect::<String>()))
-        })
-        .collect();
+    let next = "SELECT next_seq FROM conversation WHERE id = $1";
+    let (next,): (i32,) = sqlx::query_as(next).bind(conversation).fetch_one(&mut *tx).await?;
+    let from = history_start(next, app.limits.history_messages);
+    let recent = read_messages(&mut tx, conversation, from).await?;
+    let history = recent.into_iter().filter_map(|m| history_line(m, app.limits.history_chars)).collect();
     Ok(Ready { notebook, history })
 }
 
-/// Saves both messages and the citations in one transaction, or nothing.
-async fn save(
-    app: &Api,
-    token: &str,
+/// The conversation a question is asked in, and the question.
+struct Exchange<'a> {
     conversation: Uuid,
     notebook: Uuid,
-    question: &str,
-    answer: &VerifiedAnswer,
-) -> Result<Vec<Message>> {
-    let mut tx = db::as_session(&app.db, token).await?;
-    let me = app.signed_in(&mut tx).await?;
-    // Taking the numbers locks the conversation, so exchanges never interleave.
-    let row: Option<(i32,)> = sqlx::query_as(
-        "UPDATE conversation SET next_seq = next_seq + 2, title = coalesce(title, $2) WHERE id = $1 RETURNING next_seq - 2",
-    )
-    .bind(conversation)
-    .bind(question.lines().next().unwrap_or(question).chars().take(app.limits.title_chars).collect::<String>())
-    .fetch_optional(&mut *tx)
-    .await?;
-    let (seq,) = row.ok_or_else(Error::not_found)?;
+    question: &'a str,
+}
 
-    let insert = "INSERT INTO message (account_id, notebook_id, conversation_id, seq, role, outcome, body)
-                  VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id";
-    let asked = Stored { text: Some(question.to_owned()), ..Stored::default() };
-    sqlx::query(insert)
-        .bind(me)
-        .bind(notebook)
-        .bind(conversation)
-        .bind(seq)
-        .bind("user")
-        .bind(None::<&str>)
-        .bind(sqlx::types::Json(asked))
-        .execute(&mut *tx)
-        .await?;
-    let body = Stored {
-        text: None,
-        claims: answer
-            .claims()
-            .iter()
-            .map(|c| StoredClaim {
-                id: c.id.clone(),
-                text: c.text.clone(),
-                kind: c.kind,
-                steps: c.steps.clone(),
-                citations: c.citations.clone(),
-            })
-            .collect(),
-        refusal: answer.refusal(),
-        incomplete: answer.incomplete(),
-    };
-    let outcome = match answer.outcome() {
+/// Where one message goes: whose it is and its place in the conversation.
+#[derive(Clone, Copy)]
+struct Slot {
+    account: Uuid,
+    notebook: Uuid,
+    conversation: Uuid,
+    seq: i32,
+}
+
+const TAKE_NUMBERS: &str =
+    "UPDATE conversation SET next_seq = next_seq + 2, title = coalesce(title, $2) WHERE id = $1 RETURNING next_seq - 2";
+const INSERT_MESSAGE: &str = "INSERT INTO message (account_id, notebook_id, conversation_id, seq, role, outcome, body)
+    VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id";
+const INSERT_CITATION: &str =
+    "INSERT INTO citation (account_id, notebook_id, message_id, number, source_id, source_title, page)
+    VALUES ($1, $2, $3, $4, $5, '', $6)";
+
+fn title_of(question: &str, chars: usize) -> String {
+    question.lines().next().unwrap_or(question).chars().take(chars).collect()
+}
+
+async fn take_numbers(tx: &mut Tx, conversation: Uuid, title: String) -> Result<i32> {
+    let row: Option<(i32,)> =
+        sqlx::query_as(TAKE_NUMBERS).bind(conversation).bind(title).fetch_optional(&mut **tx).await?;
+    Ok(row.ok_or_else(Error::not_found)?.0)
+}
+
+fn stored_claim(c: &Claim) -> StoredClaim {
+    StoredClaim {
+        id: c.id.clone(),
+        text: c.text.clone(),
+        kind: c.kind,
+        steps: c.steps.clone(),
+        citations: c.citations.clone(),
+    }
+}
+
+fn stored_answer(answer: &VerifiedAnswer) -> Stored {
+    let claims = answer.claims().iter().map(stored_claim).collect();
+    Stored { text: None, claims, refusal: answer.refusal(), incomplete: answer.incomplete() }
+}
+
+fn outcome_name(outcome: Outcome) -> &'static str {
+    match outcome {
         Outcome::Answered => "answered",
         Outcome::Partial => "partial",
         Outcome::NotInMaterial => "not_in_material",
-    };
-    let (message,): (Uuid,) = sqlx::query_as(insert)
-        .bind(me)
-        .bind(notebook)
-        .bind(conversation)
-        .bind(seq + 1)
-        .bind("assistant")
-        .bind(outcome)
-        .bind(sqlx::types::Json(body))
-        .fetch_one(&mut *tx)
-        .await?;
-    // The database checks each file is still ready and in this notebook, and takes its title.
-    for (n, place) in answer.citations().iter().enumerate() {
-        sqlx::query(
-            "INSERT INTO citation (account_id, notebook_id, message_id, number, source_id, source_title, page)
-             VALUES ($1, $2, $3, $4, $5, '', $6)",
-        )
-        .bind(me)
-        .bind(notebook)
-        .bind(message)
-        .bind(n as i32 + 1)
-        .bind(place.source_id)
-        .bind(place.page)
-        .execute(&mut *tx)
-        .await?;
     }
-    let saved = read_messages(&mut tx, conversation, seq).await?;
+}
+
+async fn insert_message(tx: &mut Tx, at: Slot, role: &str, outcome: Option<&str>, body: Stored) -> Result<Uuid> {
+    let query = sqlx::query_as(INSERT_MESSAGE).bind(at.account).bind(at.notebook).bind(at.conversation).bind(at.seq);
+    let (id,): (Uuid,) = query.bind(role).bind(outcome).bind(sqlx::types::Json(body)).fetch_one(&mut **tx).await?;
+    Ok(id)
+}
+
+/// The database checks each file is still ready and in this notebook, and takes its title.
+async fn insert_citations(tx: &mut Tx, at: Slot, message: Uuid, places: &[Place]) -> Result<()> {
+    for (n, place) in places.iter().enumerate() {
+        let query = sqlx::query(INSERT_CITATION).bind(at.account).bind(at.notebook).bind(message);
+        query.bind(n as i32 + 1).bind(place.source_id).bind(place.page).execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+/// Saves both messages and the citations in one transaction, or nothing.
+async fn save(app: &Api, token: &str, asked: &Exchange<'_>, answer: &VerifiedAnswer) -> Result<Vec<Message>> {
+    let mut tx = db::as_session(&app.db, token).await?;
+    let account = app.signed_in(&mut tx).await?;
+    // Taking the numbers locks the conversation, so exchanges never interleave.
+    let title = title_of(asked.question, app.limits.title_chars);
+    let seq = take_numbers(&mut tx, asked.conversation, title).await?;
+    let question = Slot { account, notebook: asked.notebook, conversation: asked.conversation, seq };
+    let text = Stored { text: Some(asked.question.to_owned()), ..Stored::default() };
+    insert_message(&mut tx, question, "user", None, text).await?;
+    let reply = Slot { seq: seq + 1, ..question };
+    let outcome = outcome_name(answer.outcome());
+    let message = insert_message(&mut tx, reply, "assistant", Some(outcome), stored_answer(answer)).await?;
+    insert_citations(&mut tx, reply, message, answer.citations()).await?;
+    let saved = read_messages(&mut tx, asked.conversation, seq).await?;
     tx.commit().await?;
     Ok(saved)
 }
 
-#[expect(clippy::expect_used, reason = "the shapes sent are our own structs and always serialize")]
+/// What a client is told when an event cannot be written.
+const UNWRITABLE: &str = r#"{"code":"internal","message":"Something went wrong."}"#;
+
 fn event(name: &str, data: &impl Serialize) -> Event {
-    Event::default().event(name).json_data(data).expect("our own shapes serialize")
+    let fallback = || Event::default().event("error").data(UNWRITABLE);
+    Event::default().event(name).json_data(data).unwrap_or_else(|_| fallback())
+}
+
+fn check_question(question: &str, max: usize) -> Result<()> {
+    if question.is_empty() || question.chars().count() > max || question.contains('\0') {
+        return Err(Error::invalid(format!("Ask a question of 1 to {max} characters.")));
+    }
+    Ok(())
+}
+
+/// One question being answered in the background, as the browser watches.
+struct Turn {
+    app: Arc<Api>,
+    token: String,
+    conversation: Uuid,
+    ready: Ready,
+    question: String,
+    model: Model,
+    context: usize,
+}
+
+impl Turn {
+    async fn run(&self, events: &tokio::sync::mpsc::UnboundedSender<Event>) -> Result<Vec<Message>> {
+        let progress = |stage: Stage, count: Option<usize>| {
+            events.send(event("progress", &json!({"stage": stage, "count": count}))).ok();
+        };
+        let search = Search { db: &self.app.db, embedder: &self.app.embedder, limits: &self.app.limits };
+        let (notebook, history) = (self.ready.notebook, self.ready.history.clone());
+        let asked = Question { session: &self.token, notebook, text: &self.question, history };
+        let found = answer::answer(&search, &self.model, self.context, asked, progress).await?;
+        let exchange = Exchange { conversation: self.conversation, notebook, question: &self.question };
+        save(&self.app, &self.token, &exchange, &found).await
+    }
+
+    /// Under the limit after which Azure closes the request. Past it, nothing is saved.
+    async fn finish(self, events: tokio::sync::mpsc::UnboundedSender<Event>) {
+        let limit = Duration::from_secs(self.app.limits.answer_seconds);
+        let result = tokio::select! {
+            r = tokio::time::timeout(limit, self.run(&events)) => r.unwrap_or_else(|_| Err(Error::too_slow())),
+            // The browser went away: stop, saving nothing.
+            () = events.closed() => return,
+        };
+        events.send(last_event(result)).ok();
+    }
+}
+
+fn last_event(result: Result<Vec<Message>>) -> Event {
+    match result {
+        Ok(messages) => event("result", &json!({"messages": messages})),
+        Err(e) => {
+            crate::log::error("answer_failed", json!({"error_code": e.code, "detail": e.detail}));
+            event("error", &e)
+        }
+    }
+}
+
+/// Runs in the background with the request's id and account in its logs.
+fn spawn_logged(work: impl std::future::Future<Output = ()> + Send + 'static) {
+    let (request_id, account) = (crate::log::request_id(), crate::log::account());
+    tokio::spawn(
+        crate::log::REQUEST_ID.scope(request_id, crate::log::ACCOUNT.scope(std::cell::Cell::new(account), work)),
+    );
 }
 
 async fn ask(
@@ -399,81 +471,16 @@ async fn ask(
     Body(body): Body<Ask>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     let question = body.question.trim().to_owned();
-    let max = app.max_question_chars;
-    let app_keepalive = app.limits.stream_keepalive_seconds;
-    if question.is_empty() || question.chars().count() > max || question.contains('\0') {
-        return Err(Error::invalid(format!("Ask a question of 1 to {max} characters.")));
-    }
+    check_question(&question, app.limits.max_question_chars)?;
     let ready = prepare(&app, &token, id).await?;
-    let model = Model {
-        http: app.http.clone(),
-        url: app.gateway_url.clone(),
-        session: token.clone(),
-        request_id: crate::log::request_id(),
-    };
+    let model = Model::of(&app, &token);
     // Also refuses now, with a proper status, when no model is chosen.
     let context = model.context_size().await?;
-
+    let keepalive = Duration::from_secs(app.limits.stream_keepalive_seconds);
     let (events, receiver) = tokio::sync::mpsc::unbounded_channel::<Event>();
-    let request_id = crate::log::request_id();
-    let work = async move {
-        let progress = |stage: Stage, count: Option<usize>| {
-            events.send(event("progress", &json!({"stage": stage, "count": count}))).ok();
-        };
-        let search = Search {
-            db: &app.db,
-            embedder: &app.embedder,
-            query_prefix: &app.query_prefix,
-            embed_timeout: app.embed_timeout,
-            min_similarity: app.min_similarity,
-            tuning: Tuning {
-                candidates: app.limits.search_candidates,
-                keep: app.limits.search_keep,
-                rrf_k: app.limits.rrf_k,
-                keyword_terms: app.limits.keyword_terms,
-                framing_tokens: app.limits.framing_tokens,
-                min_passage_tokens: app.limits.min_passage_tokens,
-            },
-            grounding: crate::grounding::Rules {
-                max_claims: app.limits.max_claims,
-                max_citations: app.limits.max_citations,
-                max_claim_chars: app.limits.max_claim_chars,
-                draft_max_tokens: app.limits.draft_max_tokens,
-                verify_max_tokens: app.limits.verify_max_tokens,
-                quote_short_chars: app.limits.quote_short_chars,
-                quote_word_letters: app.limits.quote_word_letters,
-                quote_max_chars: app.limits.quote_max_chars,
-                quote_min_alphanumeric: app.limits.quote_min_alphanumeric,
-            },
-        };
-        let run = async {
-            let asked = Question { session: &token, notebook: ready.notebook, text: &question, history: ready.history };
-            let found = answer::answer(&search, &model, context, asked, progress).await?;
-            save(&app, &token, id, ready.notebook, &question, &found).await
-        };
-        // Under the limit after which Azure closes the request. Past it, nothing is saved.
-        let result = tokio::select! {
-            r = tokio::time::timeout(app.answer_timeout, run) => r.unwrap_or_else(|_| {
-                Err(Error::too_slow())
-            }),
-            // The browser went away: stop, saving nothing.
-            () = events.closed() => return,
-        };
-        let last = match result {
-            Ok(messages) => event("result", &json!({"messages": messages})),
-            Err(e) => {
-                crate::log::error("answer_failed", json!({"error_code": e.code, "detail": e.detail}));
-                event("error", &e)
-            }
-        };
-        events.send(last).ok();
-    };
-    let account = crate::log::account();
-    tokio::spawn(
-        crate::log::REQUEST_ID.scope(request_id, crate::log::ACCOUNT.scope(std::cell::Cell::new(account), work)),
-    );
+    spawn_logged(Turn { app, token, conversation: id, ready, question, model, context }.finish(events));
     let stream = futures::stream::unfold(receiver, |mut r| async move { r.recv().await.map(|e| (Ok(e), r)) });
-    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(app_keepalive))))
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(keepalive)))
 }
 
 #[cfg(test)]

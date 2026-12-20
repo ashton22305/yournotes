@@ -4,52 +4,48 @@
 use crate::llm::estimate_tokens;
 
 /// `target` and `max` are in tokens: a passage is cut near the first and never goes past the second.
-#[expect(clippy::string_slice, reason = "every cut is the end of a line or piece, so on a character boundary")]
 pub fn chunk(page: &str, target: usize, max: usize) -> Vec<&str> {
-    let mut out = vec![];
-    let mut start = 0;
-    let mut tokens = 0;
-    let mut at = 0;
+    let (mut out, mut start, mut tokens, mut at) = (vec![], 0, 0, 0);
     for line in page.split_inclusive('\n').flat_map(|line| pieces(line, target, max)) {
         let size = estimate_tokens(line);
         if tokens > 0 && (tokens >= target || tokens + size > max) {
-            out.push(&page[start..at]);
-            start = at;
-            tokens = 0;
+            out.push(page.get(start..at).unwrap_or_default());
+            (start, tokens) = (at, 0);
         }
-        tokens += size;
-        at += line.len();
+        (tokens, at) = (tokens + size, at + line.len());
     }
-    out.push(&page[start..]);
+    out.push(page.get(start..).unwrap_or_default());
     out.into_iter().map(str::trim).filter(|c| !c.is_empty()).collect()
 }
 
+/// The longest start of `text`, in bytes, that stays within `target` tokens.
+fn fit(text: &str, target: usize) -> usize {
+    let (mut limit, mut ascii, mut other) = (0, 0, 0);
+    for c in text.chars() {
+        if c.is_ascii() {
+            ascii += 1;
+        } else {
+            other += c.len_utf8();
+        }
+        if usize::div_ceil(ascii, 3) + other > target {
+            break;
+        }
+        limit += c.len_utf8();
+    }
+    limit
+}
+
 /// A line too long for one passage is cut after sentences, else at spaces.
-#[expect(
-    clippy::string_slice,
-    reason = "every cut is counted in whole characters, or just after an ASCII space or full stop"
-)]
 fn pieces(line: &str, target: usize, max: usize) -> Vec<&str> {
     let mut out = vec![];
     let mut rest = line;
     while estimate_tokens(rest) > max {
-        // The longest start that stays within the target.
-        let (mut limit, mut ascii, mut other) = (0, 0, 0);
-        for c in rest.chars() {
-            if c.is_ascii() {
-                ascii += 1;
-            } else {
-                other += c.len_utf8();
-            }
-            if usize::div_ceil(ascii, 3) + other > target {
-                break;
-            }
-            limit += c.len_utf8();
-        }
-        let head = &rest[..limit];
+        let limit = fit(rest, target);
+        let Some((head, _)) = rest.split_at_checked(limit) else { break };
         let cut = head.rfind(". ").map(|i| i + 2).or_else(|| head.rfind(' ').map(|i| i + 1)).unwrap_or(limit);
-        out.push(&rest[..cut]);
-        rest = &rest[cut..];
+        let Some((piece, after)) = rest.split_at_checked(cut).filter(|_| cut > 0) else { break };
+        out.push(piece);
+        rest = after;
     }
     out.push(rest);
     out

@@ -1,6 +1,7 @@
 //! What every HTTP service shares: request ids, request logs, the Origin check, the session
 //! cookie and strict JSON bodies.
 
+use crate::config::Limits;
 use crate::error::{Code, Error, Result};
 use crate::log;
 use axum::extract::{FromRequest, FromRequestParts, Request};
@@ -15,11 +16,10 @@ pub const SESSION_COOKIE: &str = "__Host-session";
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
 
 /// 256 random bits as hex.
-#[expect(clippy::expect_used, reason = "without randomness no token is safe to issue")]
-pub fn new_token() -> String {
+pub fn new_token() -> Result<String> {
     let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).expect("the OS random source works");
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    getrandom::fill(&mut bytes).map_err(|e| Error::internal(format!("no random bytes: {e}")))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -67,51 +67,43 @@ pub fn clean_line(text: &str, max: usize) -> Result<String> {
     Ok(text.to_owned())
 }
 
-fn request_id_lengths() -> std::ops::RangeInclusive<usize> {
-    static LENGTHS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
-    let (min, max) = *LENGTHS.get_or_init(|| {
-        let limits = crate::config::Limits::load();
-        (limits.request_id_min_chars, limits.request_id_max_chars)
-    });
-    min..=max
+type IdLengths = std::ops::RangeInclusive<usize>;
+
+fn request_id(request: &Request, lengths: &IdLengths) -> String {
+    let sent = request.headers().get(REQUEST_ID_HEADER).and_then(|v| v.to_str().ok());
+    sent.filter(|v| lengths.contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        .map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), str::to_owned)
 }
 
-async fn request_log(request: Request, next: Next) -> Response {
-    let id = request
-        .headers()
-        .get(REQUEST_ID_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| {
-            request_id_lengths().contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-        .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+async fn request_log(lengths: IdLengths, request: Request, next: Next) -> Response {
+    let id = request_id(&request, &lengths);
     let method = request.method().clone();
     // The route pattern, not the path: paths carry ids and queries carry file names.
-    let route =
-        request.extensions().get::<axum::extract::MatchedPath>().map(|p| p.as_str().to_owned()).unwrap_or_default();
-    log::REQUEST_ID
-        .scope(
-            id,
-            log::ACCOUNT.scope(Default::default(), async move {
-                let started = Instant::now();
-                let response = next.run(request).await;
-                if route != "/health" {
-                    log::info(
-                        "request",
-                        serde_json::json!({
-                            "method": method.as_str(),
-                            "route": route,
-                            "status": response.status().as_u16(),
-                            "error_code": response.extensions().get::<Code>(),
-                            "duration_ms": started.elapsed().as_millis() as u64,
-                        }),
-                    );
-                }
-                response
-            }),
-        )
-        .await
+    let matched = request.extensions().get::<axum::extract::MatchedPath>();
+    let route = matched.map(|p| p.as_str().to_owned()).unwrap_or_default();
+    log::REQUEST_ID.scope(id, log::ACCOUNT.scope(Default::default(), timed(method, route, request, next))).await
+}
+
+async fn timed(method: Method, route: String, request: Request, next: Next) -> Response {
+    let started = Instant::now();
+    let response = next.run(request).await;
+    if route != "/health" {
+        log_request(&method, &route, &response, started);
+    }
+    response
+}
+
+fn log_request(method: &Method, route: &str, response: &Response, started: Instant) {
+    log::info(
+        "request",
+        serde_json::json!({
+            "method": method.as_str(),
+            "route": route,
+            "status": response.status().as_u16(),
+            "error_code": response.extensions().get::<Code>(),
+            "duration_ms": started.elapsed().as_millis() as u64,
+        }),
+    );
 }
 
 /// Every write must come from our own pages. There is no CORS.
@@ -126,7 +118,8 @@ async fn same_origin(origin: std::sync::Arc<str>, request: Request, next: Next) 
 
 /// Wraps a service's routes. `origin` is set for services a browser reaches. `body_limit` is the
 /// most a request body may hold, in bytes; a route that takes more says so itself.
-pub fn service(router: Router, origin: Option<&str>, body_limit: usize) -> Router {
+pub fn service(router: Router, origin: Option<&str>, body_limit: usize, limits: &Limits) -> Router {
+    let lengths = limits.request_id_min_chars..=limits.request_id_max_chars;
     let router = router.layer(axum::extract::DefaultBodyLimit::max(body_limit));
     let router = match origin {
         Some(origin) => {
@@ -135,13 +128,15 @@ pub fn service(router: Router, origin: Option<&str>, body_limit: usize) -> Route
         }
         None => router,
     };
-    router.route("/health", axum::routing::get(|| async { "ok" })).layer(axum::middleware::from_fn(request_log))
+    let health = axum::routing::get(|| async { "ok" });
+    router.route("/health", health).layer(axum::middleware::from_fn(move |r, n| request_log(lengths.clone(), r, n)))
 }
 
 pub async fn serve(address: &str, router: Router) -> std::io::Result<()> {
+    let stop = Shutdown::listen()?;
     let listener = tokio::net::TcpListener::bind(address).await?;
     log::info("listening", serde_json::json!({"address": address}));
-    axum::serve(listener, router).with_graceful_shutdown(shutdown_signal()).await
+    axum::serve(listener, router).with_graceful_shutdown(async move { stop.wait().await }).await
 }
 
 /// Whether the process has been told to stop. It listens from the moment it is made, so a signal
@@ -150,14 +145,20 @@ pub async fn serve(address: &str, router: Router) -> std::io::Result<()> {
 pub struct Shutdown(tokio::sync::watch::Receiver<bool>);
 
 impl Shutdown {
-    pub fn listen() -> Self {
+    /// Starts listening now. It fails if the process cannot watch for signals.
+    pub fn listen() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
         let (tx, rx) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
-            shutdown_signal().await;
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
             tx.send(true).ok();
             tx.closed().await;
         });
-        Self(rx)
+        Ok(Self(rx))
     }
 
     pub fn requested(&self) -> bool {
@@ -167,15 +168,5 @@ impl Shutdown {
     pub async fn wait(&self) {
         // An error means the listener is gone, which only happens as the process ends.
         self.0.clone().wait_for(|stop| *stop).await.ok();
-    }
-}
-
-#[expect(clippy::expect_used, reason = "only fails at startup")]
-pub async fn shutdown_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut term = signal(SignalKind::terminate()).expect("signals can be watched");
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
     }
 }

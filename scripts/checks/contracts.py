@@ -52,13 +52,28 @@ def doc_routes(text):
     return found
 
 
+# The names of the statuses the error codes map to, as axum spells them.
+HTTP = {
+    "UNAUTHORIZED": 401,
+    "FORBIDDEN": 403,
+    "NOT_FOUND": 404,
+    "CONFLICT": 409,
+    "PAYLOAD_TOO_LARGE": 413,
+    "UNPROCESSABLE_ENTITY": 422,
+    "TOO_MANY_REQUESTS": 429,
+    "INTERNAL_SERVER_ERROR": 500,
+    "BAD_GATEWAY": 502,
+    "SERVICE_UNAVAILABLE": 503,
+}
+
+
 def code_errors():
     text = open("src/error.rs").read()
     names = {}
-    status = re.search(r"pub fn status\(&self\) -> u16 \{(.*?)\n    \}", text, re.S).group(1)
-    for arm in re.finditer(r"((?:Code::\w+\s*\|?\s*)+)=>\s*(\d+)", status):
+    status = re.search(r"pub fn status_code\(&self\) -> [\w:]+ \{(.*?)\n    \}", text, re.S).group(1)
+    for arm in re.finditer(r"((?:Code::\w+\s*\|?\s*)+)=>\s*StatusCode::(\w+)", status):
         for variant in re.findall(r"Code::(\w+)", arm.group(1)):
-            names[variant] = {"status": int(arm.group(2))}
+            names[variant] = {"status": HTTP[arm.group(2)]}
     retry = re.search(r"retryable: matches!\(code, ([^)]*)\)", text).group(1)
     retryable = set(re.findall(r"Code::(\w+)", retry))
     snake = lambda s: re.sub(r"(?<!^)(?=[A-Z])", "_", s).lower()

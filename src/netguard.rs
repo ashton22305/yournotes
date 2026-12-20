@@ -42,61 +42,68 @@ pub enum Class {
     Never,
 }
 
-pub fn classify(ip: IpAddr, blocked: &[Range]) -> Class {
-    let ip = ip.to_canonical();
-    // Cloud metadata and platform addresses, and anything not a real destination.
+/// Cloud metadata and platform addresses, and anything not a real destination.
+fn never_a_destination(ip: IpAddr, blocked: &[Range]) -> bool {
     let metadata = [
         IpAddr::V4(Ipv4Addr::new(168, 63, 129, 16)),
         IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
         IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
     ];
-    if metadata.contains(&ip) || blocked.iter().any(|r| r.contains(ip)) || ip.is_unspecified() || ip.is_multicast() {
+    metadata.contains(&ip) || blocked.iter().any(|r| r.contains(ip)) || ip.is_unspecified() || ip.is_multicast()
+}
+
+fn classify_v4(v4: Ipv4Addr) -> Class {
+    let [a, b, c, _] = v4.octets();
+    let shared_or_reserved =
+        (a == 100 && (64..128).contains(&b)) || (a == 192 && b == 0 && c == 0) || (a == 198 && (b == 18 || b == 19));
+    if v4.is_link_local() || v4.is_broadcast() || a == 0 || a >= 240 {
+        Class::Never
+    } else if v4.is_loopback() || v4.is_private() || shared_or_reserved || v4.is_documentation() {
+        Class::Private
+    } else {
+        Class::Public
+    }
+}
+
+fn classify_v6(v6: Ipv6Addr) -> Class {
+    let first = v6.segments()[0];
+    if (first & 0xffc0) == 0xfe80 {
+        Class::Never
+    } else if v6.is_loopback() || (first & 0xfe00) == 0xfc00 {
+        Class::Private
+    } else if (first & 0xe000) != 0x2000 || first == 0x2002 {
+        // Translation and reserved blocks can embed private addresses.
+        Class::Never
+    } else {
+        Class::Public
+    }
+}
+
+pub fn classify(ip: IpAddr, blocked: &[Range]) -> Class {
+    let ip = ip.to_canonical();
+    if never_a_destination(ip, blocked) {
         return Class::Never;
     }
     match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, c, _] = v4.octets();
-            if v4.is_link_local() || v4.is_broadcast() || a == 0 || a >= 240 {
-                Class::Never
-            } else if v4.is_loopback()
-                || v4.is_private()
-                || (a == 100 && (64..128).contains(&b))
-                || (a == 192 && b == 0 && c == 0)
-                || (a == 198 && (b == 18 || b == 19))
-                || v4.is_documentation()
-            {
-                Class::Private
-            } else {
-                Class::Public
-            }
-        }
-        IpAddr::V6(v6) => {
-            let first = v6.segments()[0];
-            if (first & 0xffc0) == 0xfe80 {
-                Class::Never
-            } else if v6.is_loopback() || (first & 0xfe00) == 0xfc00 {
-                Class::Private
-            } else if (first & 0xe000) != 0x2000 || first == 0x2002 {
-                // Translation and reserved blocks can embed private addresses.
-                Class::Never
-            } else {
-                Class::Public
-            }
-        }
+        IpAddr::V4(v4) => classify_v4(v4),
+        IpAddr::V6(v6) => classify_v6(v6),
     }
+}
+
+fn is_plain(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
 }
 
 /// `scheme://host[:port]/path` with no trailing slash, user info, query or fragment.
 pub fn normalize(raw: &str) -> Result<(String, Url)> {
     let bad = |m: &str| Error::invalid(m);
     let url = Url::parse(raw.trim()).map_err(|_| bad("That isn't a valid URL."))?;
-    let plain = matches!(url.scheme(), "http" | "https")
-        && url.host_str().is_some()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.query().is_none()
-        && url.fragment().is_none();
-    if !plain {
+    if !is_plain(&url) {
         return Err(bad("Use an http or https URL with nothing after the path."));
     }
     let text = url.as_str().trim_end_matches('/').to_owned();
@@ -112,9 +119,8 @@ pub fn host_of(url: &Url) -> String {
         .to_ascii_lowercase()
 }
 
-/// An HTTP client that can only reach the checked address for this URL. `granted` says whether an
-/// operator allowed this host and port as a private destination.
-pub async fn client(url: &Url, granted: bool, blocked: &[Range]) -> Result<reqwest::Client> {
+/// Where the URL's host is, asked once.
+async fn resolve(url: &Url) -> Result<Vec<SocketAddr>> {
     let host = host_of(url);
     let port = url.port_or_known_default().unwrap_or(443);
     let addresses: Vec<SocketAddr> = match host.parse::<IpAddr>() {
@@ -127,17 +133,27 @@ pub async fn client(url: &Url, granted: bool, blocked: &[Range]) -> Result<reqwe
     if addresses.is_empty() {
         return Err(Error::unavailable(Dependency::ChatModel));
     }
+    Ok(addresses)
+}
+
+/// Refuses an address that may not be called: never, private without a grant, or plain http on the internet.
+fn allowed(address: SocketAddr, https: bool, granted: bool, blocked: &[Range]) -> Result<()> {
     let not_allowed =
         || Error::forbidden("That address isn't allowed. A private address needs your admin's permission.");
+    match classify(address.ip(), blocked) {
+        Class::Never => Err(not_allowed()),
+        Class::Private if !granted => Err(not_allowed()),
+        Class::Public if !https && !granted => Err(Error::forbidden("Use https for a model on the internet.")),
+        _ => Ok(()),
+    }
+}
+
+/// An HTTP client that can only reach the checked address for this URL. `granted` says whether an
+/// operator allowed this host and port as a private destination.
+pub async fn client(url: &Url, granted: bool, blocked: &[Range]) -> Result<reqwest::Client> {
+    let addresses = resolve(url).await?;
     for address in &addresses {
-        match classify(address.ip(), blocked) {
-            Class::Never => return Err(not_allowed()),
-            Class::Private if !granted => return Err(not_allowed()),
-            Class::Public if url.scheme() != "https" && !granted => {
-                return Err(Error::forbidden("Use https for a model on the internet."));
-            }
-            _ => {}
-        }
+        allowed(*address, url.scheme() == "https", granted, blocked)?;
     }
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -151,43 +167,48 @@ pub async fn client(url: &Url, granted: bool, blocked: &[Range]) -> Result<reqwe
 mod tests {
     use super::*;
 
+    fn class(ip: &str) -> Class {
+        classify(ip.parse().unwrap(), &[Range::parse("172.30.0.0/16").unwrap()])
+    }
+
     #[test]
-    fn classifies_addresses() {
-        let blocked = [Range::parse("172.30.0.0/16").unwrap()];
-        let class = |ip: &str| classify(ip.parse().unwrap(), &blocked);
+    fn public_addresses_are_public() {
         for ip in ["8.8.8.8", "2606:4700::1111"] {
             assert_eq!(class(ip), Class::Public, "{ip}");
         }
-        for ip in
-            ["127.0.0.1", "10.1.2.3", "172.17.0.1", "192.168.1.1", "100.64.0.1", "::1", "fd12::1", "::ffff:10.0.0.1"]
-        {
+    }
+
+    #[test]
+    fn private_addresses_need_a_grant() {
+        let private = ["127.0.0.1", "10.1.2.3", "172.17.0.1", "192.168.1.1", "100.64.0.1", "::1", "fd12::1"];
+        for ip in private.into_iter().chain(["::ffff:10.0.0.1"]) {
             assert_eq!(class(ip), Class::Private, "{ip}");
         }
-        for ip in [
-            "169.254.169.254",
-            "::ffff:169.254.169.254",
-            "168.63.129.16",
-            "172.30.0.5",
-            "0.0.0.0",
-            "fe80::1",
-            "64:ff9b::a9fe:a9fe",
-            "2002:a9fe:a9fe::1",
-            "fd00:ec2::254",
-            "224.0.0.1",
-        ] {
+    }
+
+    #[test]
+    fn metadata_blocked_and_reserved_addresses_are_never_reached() {
+        let never = ["169.254.169.254", "::ffff:169.254.169.254", "168.63.129.16", "172.30.0.5", "0.0.0.0", "fe80::1"];
+        for ip in never.into_iter().chain(["64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1", "fd00:ec2::254", "224.0.0.1"]) {
             assert_eq!(class(ip), Class::Never, "{ip}");
         }
     }
 
+    fn url(s: &str) -> Url {
+        normalize(s).unwrap().1
+    }
+
     #[tokio::test]
     async fn private_needs_a_grant_and_public_needs_https() {
-        let url = |s: &str| normalize(s).unwrap().1;
         assert!(client(&url("http://127.0.0.1:11434/v1"), false, &[]).await.is_err());
         assert!(client(&url("http://127.0.0.1:11434/v1"), true, &[]).await.is_ok());
         assert!(client(&url("http://8.8.8.8/v1"), false, &[]).await.is_err());
         assert!(client(&url("https://8.8.8.8/v1"), false, &[]).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_grant_never_opens_the_metadata_address_and_other_spellings_of_loopback_are_loopback() {
         assert!(client(&url("http://169.254.169.254/"), true, &[]).await.is_err());
-        // Other spellings of loopback are still loopback.
         assert!(client(&url("http://2130706433/"), false, &[]).await.is_err());
         assert!(normalize("https://user:pw@example.com").is_err());
         assert!(normalize("file:///etc/passwd").is_err());

@@ -15,13 +15,14 @@ web/src/components/Admin.svelte | 1024 | bytes to megabytes and gigabytes
 web/src/components/Notebook.svelte | * 1000 | seconds to milliseconds
 
 # HTTP status codes: what the protocol says, not how much we allow.
-src/error.rs | => 4 | each error code's HTTP status
-src/error.rs | => 5 | each error code's HTTP status
+src/config.rs | -> [(bool, &'static str); 4] | how many rules each group has
+src/services/content.rs | -> [(header::HeaderName, String); 4] | how many headers are sent
+src/services/parser.rs | -> [String; 6] | how many arguments the child gets
+src/services/gateway.rs | 200 => None | HTTP status of a model's reply
 src/llm.rs | == 429 | HTTP "too many requests" from a model
 src/oidc.rs | == 429 | HTTP status from the identity provider
 src/oidc.rs | == 400 | HTTP status from the identity provider
 src/oidc.rs | == 404 | HTTP status from the identity provider
-src/services/gateway.rs | 200 => {} | HTTP status of a model's reply
 src/services/gateway.rs | 401 | 403 | HTTP status of a model's reply
 src/services/gateway.rs | 404 => | HTTP status of a model's reply
 src/services/gateway.rs | 429 | 500 | HTTP status of a model's reply
@@ -35,9 +36,7 @@ src/netguard.rs | 32 - self.bits | bits in an IPv4 address
 src/netguard.rs | 128 - self.bits | bits in an IPv6 address
 src/netguard.rs | Ipv4Addr::new( | cloud metadata addresses
 src/netguard.rs | a >= 240 | reserved IPv4 range
-src/netguard.rs | a == 100 | carrier-grade NAT range
-src/netguard.rs | a == 192 | IETF protocol range
-src/netguard.rs | a == 198 | benchmarking range
+src/netguard.rs | a == 100 | carrier-grade NAT, IETF protocol and benchmarking ranges
 src/netguard.rs | unwrap_or(443) | the standard https port
 src/services/gateway.rs | unwrap_or(443) | the standard https port
 src/vault.rs | [0u8; 24] | XChaCha20 nonce size

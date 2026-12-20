@@ -2,7 +2,7 @@
 
 use crate::db;
 use crate::error::{Error, Result};
-use crate::oidc::Provider;
+use crate::oidc::{Identity, Provider};
 use crate::web::{SESSION_COOKIE, Session, cookie, new_token};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -50,7 +50,7 @@ fn hash(token: &str) -> Vec<u8> {
 }
 
 async fn login(State(app): State<Arc<Auth>>) -> Result<Response> {
-    let (state, nonce, verifier) = (new_token(), new_token(), new_token());
+    let (state, nonce, verifier) = (new_token()?, new_token()?, new_token()?);
     let url = app.provider.authorize_url(&app.redirect_uri(), &state, &nonce, &verifier).await?;
     let remember = set_cookie(LOGIN_COOKIE, &format!("{state}.{nonce}.{verifier}"), app.signin_seconds);
     Ok((AppendHeaders([(header::SET_COOKIE, remember)]), Redirect::to(&url)).into_response())
@@ -66,55 +66,61 @@ fn session_seconds(days: u32) -> u64 {
     u64::from(days) * 86_400
 }
 
-async fn callback(State(app): State<Arc<Auth>>, headers: HeaderMap, Query(q): Query<Returned>) -> Result<Response> {
-    let failed = || Error::forbidden("Sign-in failed. Go back and try again.");
-    let remembered = cookie(&headers, LOGIN_COOKIE).ok_or_else(failed)?;
-    let mut parts = remembered.split('.');
+fn failed() -> Error {
+    Error::forbidden("Sign-in failed. Go back and try again.")
+}
+
+/// The nonce and verifier remembered at login, once the state that came back is the one sent.
+fn remembered(headers: &HeaderMap, returned: Option<&str>) -> Result<(String, String)> {
+    let saved = cookie(headers, LOGIN_COOKIE).ok_or_else(failed)?;
+    let mut parts = saved.split('.');
     let (Some(state), Some(nonce), Some(verifier)) = (parts.next(), parts.next(), parts.next()) else {
         return Err(failed());
     };
-    if q.state.as_deref() != Some(state) {
+    if returned != Some(state) {
         return Err(failed());
     }
-    let code = q.code.ok_or_else(failed)?;
-    let who = app.provider.redeem(&code, &app.redirect_uri(), nonce, verifier).await?;
+    Ok((nonce.to_owned(), verifier.to_owned()))
+}
 
-    // The first sign-in creates the local record.
-    let (id, blocked): (uuid::Uuid, bool) = sqlx::query_as(
-        "INSERT INTO account (entra_oid, email) VALUES ($1, $2)
-         ON CONFLICT (entra_oid) DO UPDATE SET email = excluded.email
-         RETURNING id, blocked_at IS NOT NULL OR deleted_at IS NOT NULL",
-    )
-    .bind(&who.oid)
-    .bind(&who.email)
-    .fetch_one(&app.db)
-    .await?;
-    // A disabled or deleted account gets no session at all.
+/// The first sign-in creates the local record. A disabled or deleted account gets no session at all.
+const UPSERT_ACCOUNT: &str = "INSERT INTO account (entra_oid, email) VALUES ($1, $2)
+    ON CONFLICT (entra_oid) DO UPDATE SET email = excluded.email
+    RETURNING id, blocked_at IS NOT NULL OR deleted_at IS NOT NULL";
+
+async fn account_for(db: &PgPool, who: &Identity) -> Result<uuid::Uuid> {
+    let found = sqlx::query_as(UPSERT_ACCOUNT).bind(&who.oid).bind(&who.email).fetch_one(db).await?;
+    let (id, blocked): (uuid::Uuid, bool) = found;
     if blocked {
         return Err(Error::forbidden("This account is disabled."));
     }
+    Ok(id)
+}
+
+const INSERT_SESSION: &str = "INSERT INTO session (token_hash, account_id, is_admin, expires_at)
+    VALUES ($1, $2, $3, now() + make_interval(secs => $4))";
+
+async fn start_session(db: &PgPool, id: uuid::Uuid, is_admin: bool, token: &str, seconds: u64) -> Result<()> {
+    let query = sqlx::query(INSERT_SESSION).bind(hash(token)).bind(id).bind(is_admin).bind(seconds as f64);
+    query.execute(db).await?;
+    Ok(())
+}
+
+async fn callback(State(app): State<Arc<Auth>>, headers: HeaderMap, Query(q): Query<Returned>) -> Result<Response> {
+    let (nonce, verifier) = remembered(&headers, q.state.as_deref())?;
+    let code = q.code.ok_or_else(failed)?;
+    let who = app.provider.redeem(&code, &app.redirect_uri(), &nonce, &verifier).await?;
+    let id = account_for(&app.db, &who).await?;
     crate::log::set_account(id);
-    let token = new_token();
+    let token = new_token()?;
     let seconds = session_seconds(app.session_days);
-    sqlx::query(
-        "INSERT INTO session (token_hash, account_id, is_admin, expires_at)
-         VALUES ($1, $2, $3, now() + make_interval(secs => $4))",
-    )
-    .bind(hash(&token))
-    .bind(id)
-    .bind(who.is_admin)
-    .bind(seconds as f64)
-    .execute(&app.db)
-    .await?;
+    start_session(&app.db, id, who.is_admin, &token, seconds).await?;
     crate::log::info("signed_in", serde_json::json!({"account_id": id}));
-    Ok((
-        AppendHeaders([
-            (header::SET_COOKIE, set_cookie(SESSION_COOKIE, &token, seconds)),
-            (header::SET_COOKIE, set_cookie(LOGIN_COOKIE, "", 0)),
-        ]),
-        Redirect::to("/"),
-    )
-        .into_response())
+    let cookies = [
+        (header::SET_COOKIE, set_cookie(SESSION_COOKIE, &token, seconds)),
+        (header::SET_COOKIE, set_cookie(LOGIN_COOKIE, "", 0)),
+    ];
+    Ok((AppendHeaders(cookies), Redirect::to("/")).into_response())
 }
 
 async fn me(State(app): State<Arc<Auth>>, Session(token): Session) -> Result<Json<serde_json::Value>> {

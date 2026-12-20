@@ -61,6 +61,9 @@ print_stderr = "warn"
 dbg_macro = "warn"
 # Work that is thrown away.
 let_underscore_must_use = "warn"
+# Exceptions to these lints are not allowed outside tests (scripts/checks/exceptions.py).
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
 # Functions that grew too long or too tangled.
 too_many_lines = "warn"
 cognitive_complexity = "warn"

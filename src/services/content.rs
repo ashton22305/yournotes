@@ -283,6 +283,23 @@ struct Upload {
     filename: String,
 }
 
+async fn start_upload(app: &Api, token: &str, notebook: Uuid, title: &str) -> Result<Uuid> {
+    let mut tx = db::as_session(&app.db, token).await?;
+    app.signed_in(&mut tx).await?;
+    let start = "SELECT start_upload($1, $2, 'application/pdf')";
+    let (id,): (Uuid,) = sqlx::query_as(start).bind(notebook).bind(title).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// Best effort: maintenance sweeps what this misses.
+async fn abandon(app: &Api, token: &str, id: Uuid) -> Result<()> {
+    let mut tx = db::as_session(&app.db, token).await?;
+    sqlx::query("DELETE FROM source WHERE id = $1 AND status = 'uploading'").bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// The body is the PDF itself. It goes to the file store in blocks; then one transaction applies
 /// the duplicate rule and quota and records the job.
 async fn upload(
@@ -294,24 +311,13 @@ async fn upload(
 ) -> Result<(StatusCode, Json<FileView>)> {
     let title = clean_line(&q.filename, app.limits.name_chars)?;
     let declared = request.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
-    if declared.is_some_and(|n| n > app.max_file_bytes) {
+    if declared.is_some_and(|n| n > app.limits.max_file_bytes()) {
         return Err(Error::too_large());
     }
-    let mut tx = db::as_session(&app.db, &token).await?;
-    app.signed_in(&mut tx).await?;
-    let (id,): (Uuid,) = sqlx::query_as("SELECT start_upload($1, $2, 'application/pdf')")
-        .bind(notebook)
-        .bind(&title)
-        .fetch_one(&mut *tx)
-        .await?;
-    tx.commit().await?;
-
+    let id = start_upload(&app, &token, notebook, &title).await?;
     let result = receive(&app, &token, id, request).await;
     if result.is_err() {
-        // Best effort: maintenance sweeps what this misses.
-        let mut tx = db::as_session(&app.db, &token).await?;
-        sqlx::query("DELETE FROM source WHERE id = $1 AND status = 'uploading'").bind(id).execute(&mut *tx).await?;
-        tx.commit().await?;
+        abandon(&app, &token, id).await?;
     }
     let (job, view) = result?;
     // A lost message is sent again by maintenance, so a failure here is not the upload's.
@@ -333,69 +339,132 @@ async fn touch(pool: &sqlx::PgPool, token: &str, id: Uuid) -> Result<()> {
     Ok(())
 }
 
-async fn receive(app: &Api, token: &str, id: Uuid, request: Request) -> Result<(Uuid, FileView)> {
-    let mut body = request.into_body().into_data_stream();
-    let (mut buffer, mut hash, mut size, mut blocks) = (BytesMut::new(), Sha256::new(), 0u64, 0u32);
-    let mut checked = false;
-    let block_size = app.limits.upload_block_bytes();
-    let stall = std::time::Duration::from_secs(app.limits.upload_stall_seconds);
-    let mut last_touch = std::time::Instant::now();
-    loop {
-        let part = tokio::time::timeout(stall, body.next())
-            .await
-            .map_err(|_| Error::invalid("The upload stalled. Try again."))?;
-        let end = part.is_none();
-        // A slow trickle is still life: show it at least as often as the stall limit.
-        if last_touch.elapsed() >= stall {
-            touch(&app.db, token, id).await?;
-            last_touch = std::time::Instant::now();
-        }
-        if let Some(part) = part {
-            let part = part.map_err(|_| Error::invalid("The upload was interrupted."))?;
-            size += part.len() as u64;
-            if size > app.max_file_bytes {
-                return Err(Error::too_large());
+/// What has arrived of one upload so far.
+struct Incoming<'a> {
+    app: &'a Api,
+    token: &'a str,
+    id: Uuid,
+    buffer: BytesMut,
+    hash: Sha256,
+    size: u64,
+    blocks: u32,
+    checked: bool,
+    last_touch: std::time::Instant,
+}
+
+impl<'a> Incoming<'a> {
+    fn new(app: &'a Api, token: &'a str, id: Uuid) -> Self {
+        let (buffer, hash) = (BytesMut::new(), Sha256::new());
+        Self { app, token, id, buffer, hash, size: 0, blocks: 0, checked: false, last_touch: std::time::Instant::now() }
+    }
+
+    fn stall(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.app.limits.upload_stall_seconds)
+    }
+
+    async fn read(&mut self, mut body: axum::body::BodyDataStream) -> Result<()> {
+        loop {
+            let part = tokio::time::timeout(self.stall(), body.next())
+                .await
+                .map_err(|_| Error::invalid("The upload stalled. Try again."))?;
+            let end = part.is_none();
+            self.keep_alive().await?;
+            if let Some(part) = part {
+                self.take(&part.map_err(|_| Error::invalid("The upload was interrupted."))?)?;
             }
-            hash.update(&part);
-            buffer.extend_from_slice(&part);
-        }
-        if !checked && let Some(pdf) = is_pdf(&buffer, end) {
-            if !pdf {
-                return Err(Error::invalid("Only PDF files can be added."));
+            self.check_pdf(end)?;
+            self.flush(end).await?;
+            if end {
+                return Ok(());
             }
-            checked = true;
-        }
-        while buffer.len() >= block_size || (end && !buffer.is_empty()) {
-            let block = buffer.split_to(buffer.len().min(block_size)).freeze();
-            app.blobs.put_block(&id.to_string(), blocks, block).await?;
-            blocks += 1;
-            touch(&app.db, token, id).await?;
-            last_touch = std::time::Instant::now();
-        }
-        if end {
-            break;
         }
     }
-    app.blobs.commit(&id.to_string(), blocks).await?;
-    let mut tx = db::as_session(&app.db, token).await?;
-    let finished: Result<(Uuid,)> = sqlx::query_as("SELECT finish_upload($1, $2, $3, $4)")
-        .bind(id)
-        .bind(hash.finalize().to_vec())
-        .bind(size as i64)
-        .bind(crate::log::request_id())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(Error::from);
-    let (job,) = match finished {
-        Ok(job) => job,
-        Err(e) => {
-            app.blobs.delete(&id.to_string()).await.ok();
-            return Err(e);
+
+    async fn touch(&mut self) -> Result<()> {
+        touch(&self.app.db, self.token, self.id).await?;
+        self.last_touch = std::time::Instant::now();
+        Ok(())
+    }
+
+    /// A slow trickle is still life: show it at least as often as the stall limit.
+    async fn keep_alive(&mut self) -> Result<()> {
+        if self.last_touch.elapsed() >= self.stall() {
+            self.touch().await?;
         }
-    };
-    let view = read_file(&mut tx, id).await?;
-    tx.commit().await?;
-    Ok((job, view))
+        Ok(())
+    }
+
+    fn take(&mut self, part: &[u8]) -> Result<()> {
+        self.size += part.len() as u64;
+        if self.size > self.app.limits.max_file_bytes() {
+            return Err(Error::too_large());
+        }
+        self.hash.update(part);
+        self.buffer.extend_from_slice(part);
+        Ok(())
+    }
+
+    fn check_pdf(&mut self, end: bool) -> Result<()> {
+        if self.checked {
+            return Ok(());
+        }
+        match is_pdf(&self.buffer, end) {
+            Some(true) => self.checked = true,
+            Some(false) => return Err(Error::invalid("Only PDF files can be added.")),
+            None => {}
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self, end: bool) -> Result<()> {
+        let size = self.app.limits.upload_block_bytes();
+        while self.buffer.len() >= size || (end && !self.buffer.is_empty()) {
+            let block = self.buffer.split_to(self.buffer.len().min(size)).freeze();
+            self.app.blobs.put_block(&self.id.to_string(), self.blocks, block).await?;
+            self.blocks += 1;
+            self.touch().await?;
+        }
+        Ok(())
+    }
+
+    async fn record(&self, tx: &mut Tx) -> Result<Uuid> {
+        let finish = "SELECT finish_upload($1, $2, $3, $4)";
+        let query = sqlx::query_as(finish).bind(self.id).bind(self.hash.clone().finalize().to_vec());
+        let (job,): (Uuid,) = query.bind(self.size as i64).bind(crate::log::request_id()).fetch_one(&mut **tx).await?;
+        Ok(job)
+    }
+
+    async fn finish(self) -> Result<(Uuid, FileView)> {
+        self.app.blobs.commit(&self.id.to_string(), self.blocks).await?;
+        let mut tx = db::as_session(&self.app.db, self.token).await?;
+        let job = match self.record(&mut tx).await {
+            Ok(job) => job,
+            Err(e) => {
+                self.app.blobs.delete(&self.id.to_string()).await.ok();
+                return Err(e);
+            }
+        };
+        let view = read_file(&mut tx, self.id).await?;
+        tx.commit().await?;
+        Ok((job, view))
+    }
+}
+
+async fn receive(app: &Api, token: &str, id: Uuid, request: Request) -> Result<(Uuid, FileView)> {
+    let mut incoming = Incoming::new(app, token, id);
+    incoming.read(request.into_body().into_data_stream()).await?;
+    incoming.finish().await
+}
+
+/// The name is percent-encoded, so nothing in it can break out of the header.
+fn inline_headers(title: &str) -> [(header::HeaderName, String); 4] {
+    let name = url::form_urlencoded::byte_serialize(title.as_bytes()).collect::<String>().replace('+', "%20");
+    [
+        (header::CONTENT_TYPE, "application/pdf".to_owned()),
+        (header::CONTENT_DISPOSITION, format!("inline; filename*=UTF-8''{name}")),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        (header::CACHE_CONTROL, "private, no-store".to_owned()),
+    ]
 }
 
 async fn original(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<Response> {
@@ -409,19 +478,8 @@ async fn original(State(app): State<Arc<Api>>, Session(token): Session, Path(id)
     let stored = app.blobs.get(&id.to_string()).await.map_err(|e| {
         if e.code == crate::error::Code::NotFound { Error::unavailable(Dependency::FileStore) } else { e }
     })?;
-    // The name is percent-encoded, so nothing in it can break out of the header.
-    let name: String =
-        url::form_urlencoded::byte_serialize(view.title.as_bytes()).collect::<String>().replace('+', "%20");
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/pdf".to_owned()),
-            (header::CONTENT_DISPOSITION, format!("inline; filename*=UTF-8''{name}")),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
-            (header::CACHE_CONTROL, "private, no-store".to_owned()),
-        ],
-        axum::body::Body::from_stream(stored.bytes_stream()),
-    )
-        .into_response())
+    let body = axum::body::Body::from_stream(stored.bytes_stream());
+    Ok((inline_headers(&view.title), body).into_response())
 }
 
 #[cfg(test)]

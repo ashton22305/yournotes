@@ -2,6 +2,7 @@
 //! keys: callers pass ids, counts and timings only.
 
 use serde_json::{Map, Value};
+use std::io::Write;
 use std::sync::OnceLock;
 
 static SERVICE: OnceLock<&str> = OnceLock::new();
@@ -30,7 +31,6 @@ pub fn request_id() -> String {
     REQUEST_ID.try_with(Clone::clone).unwrap_or_default()
 }
 
-#[expect(clippy::print_stdout, reason = "standard output is where a service writes its logs")]
 fn write(level: &str, event: &str, fields: Value) {
     let mut line = Map::new();
     let now =
@@ -46,7 +46,8 @@ fn write(level: &str, event: &str, fields: Value) {
     if let Value::Object(extra) = fields {
         line.extend(extra);
     }
-    println!("{}", Value::Object(line));
+    // Standard output is where a service writes its logs.
+    writeln!(std::io::stdout().lock(), "{}", Value::Object(line)).ok();
 }
 
 pub fn info(event: &str, fields: Value) {

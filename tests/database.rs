@@ -1,6 +1,11 @@
 //! The database is the last line between users, so it is tested directly, as each service's role.
 //! Needs TEST_DATABASE_URL (scripts/dev provides one).
 
+#![expect(
+    clippy::too_many_lines,
+    reason = "a scenario reads top to bottom, as a person would do it; its helpers are short"
+)]
+
 mod common;
 
 use common::{World, world};
@@ -21,7 +26,7 @@ async fn exec(pool: &PgPool, sql: &str) {
 }
 
 async fn session(w: &World, account: Uuid, admin: bool) -> String {
-    let token = yournotes::web::new_token();
+    let token = yournotes::web::new_token().unwrap();
     sqlx::query(
         "INSERT INTO session (token_hash, account_id, is_admin, expires_at)
          VALUES (sha256(convert_to($1, 'UTF8')), $2, $3, now() + interval '1 day')",
@@ -564,69 +569,59 @@ async fn a_lease_writes_progress_on_its_own_job_only() {
     assert_eq!(id, mine);
 }
 
-/// Everything each role may touch, as text, so any change to access shows up in a diff.
-async fn access_report(w: &World) -> String {
-    let roles: Vec<String> = setup::ROLES.iter().map(|r| (*r).to_owned()).collect();
-    let mut out = String::new();
-    let rows: Vec<(String, bool, bool)> = sqlx::query_as(
-        "SELECT c.relname::text, c.relrowsecurity, c.relforcerowsecurity FROM pg_class c
+fn roles() -> Vec<String> {
+    setup::ROLES.iter().map(|r| (*r).to_owned()).collect()
+}
+
+async fn tables_report(w: &World) -> String {
+    let find = "SELECT c.relname::text, c.relrowsecurity, c.relforcerowsecurity FROM pg_class c
          JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') ORDER BY 1",
-    )
-    .fetch_all(&w.owner)
-    .await
-    .unwrap();
-    out.push_str("# tables: row security on, forced for the owner\n");
-    for (table, on, forced) in rows {
-        out.push_str(&format!("{table} rls={on} forced={forced}\n"));
-    }
-    let rows: Vec<(String, String, String, Vec<String>)> = sqlx::query_as(
-        "SELECT grantee::text, table_name::text, privilege_type::text, array_agg(column_name::text ORDER BY column_name)
+         WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') ORDER BY 1";
+    let rows: Vec<(String, bool, bool)> = sqlx::query_as(find).fetch_all(&w.owner).await.unwrap();
+    let lines: String = rows.iter().map(|(table, on, forced)| format!("{table} rls={on} forced={forced}\n")).collect();
+    format!("# tables: row security on, forced for the owner\n{lines}")
+}
+
+async fn column_grants_report(w: &World) -> String {
+    let find = "SELECT grantee::text, table_name::text, privilege_type::text, array_agg(column_name::text ORDER BY column_name)
          FROM information_schema.column_privileges
          WHERE table_schema = 'public' AND grantee = ANY($1)
-         GROUP BY 1, 2, 3 ORDER BY 1, 2, 3",
-    )
-    .bind(&roles)
-    .fetch_all(&w.owner)
-    .await
-    .unwrap();
-    out.push_str("\n# column grants: role, table, privilege, columns\n");
-    for (role, table, privilege, columns) in rows {
-        out.push_str(&format!("{role} {table} {privilege} ({})\n", columns.join(", ")));
-    }
-    type Policy = (String, String, String, Vec<String>, String, Option<String>, Option<String>);
-    let rows: Vec<Policy> = sqlx::query_as(
-        "SELECT tablename::text, policyname::text, permissive::text, roles::text[], cmd::text, qual, with_check
-         FROM pg_policies WHERE schemaname = 'public' ORDER BY 1, 2",
-    )
-    .fetch_all(&w.owner)
-    .await
-    .unwrap();
-    out.push_str("\n# policies: table, name, kind, roles, command, using, with check\n");
-    for (table, name, kind, roles, command, using, check) in rows {
-        out.push_str(&format!(
-            "{table} {name} {kind} [{}] {command} using({}) check({})\n",
-            roles.join(", "),
-            using.unwrap_or_default(),
-            check.unwrap_or_default()
-        ));
-    }
-    let rows: Vec<(String, bool, Vec<String>)> = sqlx::query_as(
-        "SELECT p.oid::regprocedure::text, p.prosecdef,
+         GROUP BY 1, 2, 3 ORDER BY 1, 2, 3";
+    let rows: Vec<(String, String, String, Vec<String>)> =
+        sqlx::query_as(find).bind(roles()).fetch_all(&w.owner).await.unwrap();
+    let lines: String = rows.iter().map(|(r, t, p, c)| format!("{r} {t} {p} ({})\n", c.join(", "))).collect();
+    format!("\n# column grants: role, table, privilege, columns\n{lines}")
+}
+
+type Policy = (String, String, String, Vec<String>, String, Option<String>, Option<String>);
+
+async fn policies_report(w: &World) -> String {
+    let find = "SELECT tablename::text, policyname::text, permissive::text, roles::text[], cmd::text, qual, with_check
+         FROM pg_policies WHERE schemaname = 'public' ORDER BY 1, 2";
+    let rows: Vec<Policy> = sqlx::query_as(find).fetch_all(&w.owner).await.unwrap();
+    let line = |(table, name, kind, roles, command, using, check): &Policy| {
+        let (using, check) = (using.clone().unwrap_or_default(), check.clone().unwrap_or_default());
+        format!("{table} {name} {kind} [{}] {command} using({using}) check({check})\n", roles.join(", "))
+    };
+    let lines: String = rows.iter().map(line).collect();
+    format!("\n# policies: table, name, kind, roles, command, using, with check\n{lines}")
+}
+
+async fn functions_report(w: &World) -> String {
+    let find = "SELECT p.oid::regprocedure::text, p.prosecdef,
                 COALESCE((SELECT array_agg(r ORDER BY r) FROM unnest($1::text[]) r
                           WHERE has_function_privilege(r, p.oid, 'EXECUTE')), '{}')
          FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-         WHERE n.nspname = 'public' ORDER BY 1",
-    )
-    .bind(&roles)
-    .fetch_all(&w.owner)
-    .await
-    .unwrap();
-    out.push_str("\n# functions: signature, runs as its owner, roles that may call it\n");
-    for (function, definer, callers) in rows {
-        out.push_str(&format!("{function} definer={definer} [{}]\n", callers.join(", ")));
-    }
-    out
+         WHERE n.nspname = 'public' ORDER BY 1";
+    let rows: Vec<(String, bool, Vec<String>)> = sqlx::query_as(find).bind(roles()).fetch_all(&w.owner).await.unwrap();
+    let lines: String = rows.iter().map(|(f, d, c)| format!("{f} definer={d} [{}]\n", c.join(", "))).collect();
+    format!("\n# functions: signature, runs as its owner, roles that may call it\n{lines}")
+}
+
+/// Everything each role may touch, as text, so any change to access shows up in a diff.
+async fn access_report(w: &World) -> String {
+    [tables_report(w).await, column_grants_report(w).await, policies_report(w).await, functions_report(w).await]
+        .concat()
 }
 
 /// The access report is checked in. A change to it is a change to who can read what, so it must show
@@ -652,6 +647,6 @@ async fn migrate_can_run_twice() {
     let w = world().await;
     let before = access_report(&w).await;
     let passwords: Vec<_> = setup::ROLES.iter().map(|r| (*r, "pw".to_owned())).collect();
-    setup::migrate(&w.owner, &Limits::defaults(), &passwords).await.unwrap();
+    setup::migrate(&w.owner, &Limits::defaults().unwrap(), &passwords).await.unwrap();
     assert!(before == access_report(&w).await, "a second migrate changed access");
 }

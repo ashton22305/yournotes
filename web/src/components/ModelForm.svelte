@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { message, type Model, type ModelInput } from '../lib/api';
 
   let {
@@ -14,8 +15,7 @@
   } = $props();
 
   // A form edits a copy taken when it opens.
-  // svelte-ignore state_referenced_locally
-  const start = model;
+  const start = untrack(() => model);
   let name = $state(start?.name ?? '');
   let baseUrl = $state(start?.base_url ?? '');
   let modelName = $state(start?.model ?? '');

@@ -5,6 +5,6 @@ allow-panic-in-tests = true
 allow-print-in-tests = true
 allow-indexing-slicing-in-tests = true
 # A function past either is cut up before it is merged.
-cognitive-complexity-threshold = 20
-too-many-lines-threshold = 80
-too-many-arguments-threshold = 7
+cognitive-complexity-threshold = 15
+too-many-lines-threshold = 20
+too-many-arguments-threshold = 5

@@ -12,9 +12,8 @@ struct Unit {
     optional: bool,
 }
 
-/// NFC, then only folds that cannot change meaning, whitespace collapsed to one space, and words
-/// broken across lines rejoined. Superscripts, fractions and the like are never folded.
-fn units(text: &str) -> Vec<Unit> {
+/// NFC, then only folds that cannot change meaning.
+fn fold(text: &str) -> Vec<char> {
     let mut chars: Vec<char> = Vec::with_capacity(text.len());
     for c in text.nfc() {
         match c {
@@ -29,41 +28,49 @@ fn units(text: &str) -> Vec<Unit> {
             c => chars.push(c),
         }
     }
+    chars
+}
 
+/// The index of the first character after the whitespace that starts at `from`.
+fn skip_space(chars: &[char], from: usize) -> usize {
+    from + chars.iter().skip(from).take_while(|c| c.is_whitespace()).count()
+}
+
+/// A hyphen that broke a word across lines. Two letters on each side, so that `x-` / `y` stays a
+/// subtraction.
+fn breaks_word(chars: &[char], i: usize, next: usize, space: bool) -> bool {
+    let letter = |k: usize| chars.get(k).is_some_and(|c| c.is_alphabetic());
+    let c = chars[i];
+    let hyphen = c == '-' || c == '\u{ad}';
+    let around = i >= 2 && letter(i - 1) && letter(i - 2) && letter(next) && letter(next + 1);
+    hyphen && !space && around && (next > i + 1 || c == '\u{ad}')
+}
+
+fn push_unit(out: &mut Vec<Unit>, c: char, line_start: bool, space: bool, optional: bool) {
+    if space && !out.is_empty() {
+        out.push(Unit { c: ' ', line_start, optional: false });
+    }
+    out.push(Unit { c: if c == '\u{ad}' { '-' } else { c }, line_start, optional });
+}
+
+/// Whitespace collapsed to one space, and words broken across lines rejoined. Superscripts,
+/// fractions and the like are never folded.
+fn units(text: &str) -> Vec<Unit> {
+    let chars = fold(text);
     let mut out: Vec<Unit> = Vec::with_capacity(chars.len());
-    let mut line_start = true;
-    let mut space = false;
-    let letter = |i: usize| chars.get(i).is_some_and(|c| c.is_alphabetic());
-    let mut i = 0;
+    let (mut line_start, mut space, mut i) = (true, false, 0);
     while i < chars.len() {
         let c = chars[i];
         if c.is_whitespace() {
-            space = true;
+            (space, i) = (true, i + 1);
             line_start |= matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}');
-            i += 1;
             continue;
         }
-        // Two letters on each side, so that `x-` / `y` stays a subtraction.
-        let hyphen = c == '-' || c == '\u{ad}';
-        let mut next = i + 1;
-        while chars.get(next).is_some_and(|c| c.is_whitespace()) {
-            next += 1;
-        }
-        let breaks_word = hyphen
-            && !space
-            && i >= 2
-            && letter(i - 1)
-            && letter(i - 2)
-            && letter(next)
-            && letter(next + 1)
-            && (next > i + 1 || c == '\u{ad}');
-        if space && !out.is_empty() {
-            out.push(Unit { c: ' ', line_start, optional: false });
-        }
-        space = false;
-        out.push(Unit { c: if c == '\u{ad}' { '-' } else { c }, line_start, optional: breaks_word });
-        line_start = false;
-        i = if breaks_word { next } else { i + 1 };
+        let next = skip_space(&chars, i + 1);
+        let breaks = breaks_word(&chars, i, next, space);
+        push_unit(&mut out, c, line_start, space, breaks);
+        (space, line_start) = (false, false);
+        i = if breaks { next } else { i + 1 };
     }
     out
 }
@@ -99,43 +106,59 @@ fn digits_from(text: &[Unit], from: usize) -> usize {
     text.iter().skip(from).take_while(|u| u.c.is_ascii_digit()).count()
 }
 
-fn starts_cleanly(text: &[Unit], from: usize) -> bool {
+/// Steps back over opening marks. None when one is a minus sign.
+fn before_openers(text: &[Unit], from: usize) -> Option<usize> {
     let mut i = from;
     while i > 0 && OPENING.contains(text[i - 1].c) {
         // A dash before a number may be a minus sign.
         if text[i - 1].c == '\u{2014}' && text[from].c.is_numeric() {
-            return false;
+            return None;
         }
         i -= 1;
     }
+    Some(i)
+}
+
+/// "x = 5" may be quoted from "5" only if the operator is kept: "= 5" is refused too.
+fn operator_before(text: &[Unit], i: usize, before: char) -> bool {
+    let detached = i < 3 || text[i - 3].c == ' ';
+    PREFIX.contains(before) && (detached || "\u{ac}~\u{2260}<>\u{2264}\u{2265}\u{221a}".contains(before))
+}
+
+fn starts_cleanly(text: &[Unit], from: usize) -> bool {
+    let Some(i) = before_openers(text, from) else { return false };
     if i == 0 || text[i].line_start {
         return true;
     }
     if text[i - 1].c != ' ' {
         return i < from && text[i].c == '\u{2014}';
     }
-    let Some(before) = i.checked_sub(2).map(|k| text[k].c) else {
-        return true;
-    };
-    let detached = i < 3 || text[i - 3].c == ' ';
-    let numeric = text[from].c.is_numeric();
-    // "x = 5" may be quoted from "5" only if the operator is kept: "= 5" is refused too.
-    if PREFIX.contains(before) && (detached || "\u{ac}~\u{2260}<>\u{2264}\u{2265}\u{221a}".contains(before)) {
-        return false;
-    }
+    let Some(before) = i.checked_sub(2).map(|k| text[k].c) else { return true };
     // "2 500" is one number.
-    !(numeric && before.is_ascii_digit() && digits_from(text, from) == 3)
+    let split_number = text[from].c.is_numeric() && before.is_ascii_digit() && digits_from(text, from) == 3;
+    !operator_before(text, i, before) && !split_number
 }
 
-fn ends_cleanly(text: &[Unit], end: usize) -> bool {
+/// Steps forward over closing marks. None when one is a dash after a number.
+fn after_closers(text: &[Unit], end: usize) -> Option<usize> {
     let last_numeric = text[end - 1].c.is_numeric();
     let mut i = end;
     while text.get(i).is_some_and(|u| CLOSING.contains(u.c)) {
         if text[i].c == '\u{2014}' && last_numeric {
-            return false;
+            return None;
         }
         i += 1;
     }
+    Some(i)
+}
+
+fn operator_after(text: &[Unit], i: usize, after: char) -> bool {
+    let detached = text.get(i + 2).is_none_or(|u| u.c == ' ');
+    SUFFIX.contains(after) && (detached || "%\u{b0}^\u{b2}\u{b3}\u{b9}".contains(after))
+}
+
+fn ends_cleanly(text: &[Unit], end: usize) -> bool {
+    let Some(i) = after_closers(text, end) else { return false };
     let Some(next) = text.get(i) else { return true };
     if next.line_start {
         return true;
@@ -144,14 +167,8 @@ fn ends_cleanly(text: &[Unit], end: usize) -> bool {
         return i > end && text[i - 1].c == '\u{2014}';
     }
     let Some(after) = text.get(i + 1) else { return true };
-    if after.line_start {
-        return true;
-    }
-    let detached = text.get(i + 2).is_none_or(|u| u.c == ' ');
-    if SUFFIX.contains(after.c) && (detached || "%\u{b0}^\u{b2}\u{b3}\u{b9}".contains(after.c)) {
-        return false;
-    }
-    !(last_numeric && i == end && digits_from(text, i + 1) == 3)
+    let split_number = text[end - 1].c.is_numeric() && i == end && digits_from(text, i + 1) == 3;
+    after.line_start || (!operator_after(text, i, after.c) && !split_number)
 }
 
 /// An equation, or a word of `letters` letters or more.
@@ -180,6 +197,21 @@ pub struct Quote {
     pub min_alphanumeric: usize,
 }
 
+fn whole_line(text: &[Unit], from: usize, end: usize) -> bool {
+    text[from].line_start
+        && text.get(end).is_none_or(|u| u.line_start)
+        && !text[from + 1..end].iter().any(|u| u.line_start)
+}
+
+/// Whether the quote, matched from `from`, starts and ends cleanly (and is a whole line if short).
+fn matches_at(text: &[Unit], from: usize, wanted: &[char], short: bool) -> bool {
+    if text[from].c != wanted[0] || !starts_cleanly(text, from) {
+        return false;
+    }
+    let Some(end) = match_at(text, from, wanted) else { return false };
+    ends_cleanly(text, end) && (!short || whole_line(text, from, end))
+}
+
 /// `short` is the length under which a quote must be a whole line with real content: an equation,
 /// or a word of `word_letters` letters or more.
 pub fn found_in(passage: &str, quote: &str, limits: Quote) -> bool {
@@ -189,26 +221,12 @@ pub fn found_in(passage: &str, quote: &str, limits: Quote) -> bool {
     }
     let wanted = quote_chars(quote);
     let short = wanted.len() < short;
-    if wanted.iter().filter(|c| c.is_alphanumeric()).count() < min_alphanumeric
-        || (short && !substantial(&wanted, word_letters))
-    {
+    let real = wanted.iter().filter(|c| c.is_alphanumeric()).count() >= min_alphanumeric;
+    if !real || (short && !substantial(&wanted, word_letters)) {
         return false;
     }
     let text = units(passage);
-    (0..text.len()).any(|from| {
-        if text[from].c != wanted[0] || !starts_cleanly(&text, from) {
-            return false;
-        }
-        let Some(end) = match_at(&text, from, &wanted) else {
-            return false;
-        };
-        let whole_line = || {
-            text[from].line_start
-                && text.get(end).is_none_or(|u| u.line_start)
-                && !text[from + 1..end].iter().any(|u| u.line_start)
-        };
-        ends_cleanly(&text, end) && (!short || whole_line())
-    })
+    (0..text.len()).any(|from| matches_at(&text, from, &wanted, short))
 }
 
 #[cfg(test)]

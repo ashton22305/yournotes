@@ -98,54 +98,89 @@ pub struct Limits {
     pub blocked_ranges: Vec<String>,
 }
 
+/// A setting that is missing or cannot be used. A service that meets one does not start.
+#[derive(Debug)]
+pub struct ConfigError(String);
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl From<ConfigError> for crate::error::Error {
+    fn from(e: ConfigError) -> Self {
+        Self::internal(e.0)
+    }
+}
+
+impl ConfigError {
+    fn new(message: String) -> Self {
+        Self(message)
+    }
+}
+
 impl Limits {
     /// The built-in defaults are the file in the repository.
-    #[expect(clippy::expect_used, reason = "the file ships with the binary, and a test parses it")]
-    pub fn defaults() -> Self {
-        toml::from_str::<Self>(include_str!("../config/yournotes.toml")).expect("the shipped config parses").checked()
+    pub fn defaults() -> Result<Self, ConfigError> {
+        let shipped: Self = toml::from_str(include_str!("../config/yournotes.toml"))
+            .map_err(|e| ConfigError::new(format!("the shipped config: {e}")))?;
+        shipped.checked()
     }
 
-    #[expect(clippy::panic, reason = "a service that cannot read its configuration must not start")]
-    pub fn load() -> Self {
+    pub fn load() -> Result<Self, ConfigError> {
         match std::env::var("YN_CONFIG") {
-            Ok(path) => {
-                let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
-                toml::from_str(&text).unwrap_or_else(|e| panic!("bad config {path}: {e}"))
-            }
+            Ok(path) => Self::from_file(&path),
             Err(_) => Self::defaults(),
         }
-        .checked()
+    }
+
+    fn from_file(path: &str) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|e| ConfigError::new(format!("cannot read {path}: {e}")))?;
+        let file: Self = toml::from_str(&text).map_err(|e| ConfigError::new(format!("bad config {path}: {e}")))?;
+        file.checked()
     }
 
     /// Refuses combinations that cannot work, at startup, saying which.
-    fn checked(self) -> Self {
-        let rules = [
-            (
-                self.job_renew_seconds < self.job_lease_seconds as u64,
-                "job_renew_seconds must be less than job_lease_seconds",
-            ),
+    fn checked(self) -> Result<Self, ConfigError> {
+        let rules = self.size_rules().into_iter().chain(self.time_rules());
+        match rules.into_iter().find(|(ok, _)| !ok) {
+            Some((_, message)) => Err(ConfigError::new(format!("bad configuration: {message}"))),
+            None => Ok(self),
+        }
+    }
+
+    fn size_rules(&self) -> [(bool, &'static str); 4] {
+        [
             (self.chunk_target_tokens <= self.chunk_max_tokens, "chunk_target_tokens must not pass chunk_max_tokens"),
             (self.min_model_context <= self.max_model_context, "min_model_context must not pass max_model_context"),
             (
                 self.request_id_min_chars <= self.request_id_max_chars,
                 "request_id_min_chars must not pass request_id_max_chars",
             ),
+            // A new token is 64 hex characters.
+            ((1..=64).contains(&self.temporary_password_chars), "temporary_password_chars must be 1 to 64"),
+        ]
+    }
+
+    fn time_rules(&self) -> [(bool, &'static str); 4] {
+        [
+            (
+                self.job_renew_seconds < self.job_lease_seconds as u64,
+                "job_renew_seconds must be less than job_lease_seconds",
+            ),
             (
                 self.backoff_base_seconds <= self.backoff_max_seconds,
                 "backoff_base_seconds must not pass backoff_max_seconds",
             ),
-            // A new token is 64 hex characters.
-            ((1..=64).contains(&self.temporary_password_chars), "temporary_password_chars must be 1 to 64"),
             (self.model_call_seconds <= self.answer_seconds, "model_call_seconds must fit within answer_seconds"),
             (
                 self.upload_stall_seconds < self.upload_abandon_seconds as u64,
                 "upload_stall_seconds must be less than upload_abandon_seconds",
             ),
-        ];
-        for (ok, message) in rules {
-            assert!(ok, "bad configuration: {message}");
-        }
-        self
+        ]
     }
 
     pub fn json_body_bytes(&self) -> usize {
@@ -166,20 +201,19 @@ impl Limits {
 }
 
 /// An environment variable, or the contents of the file named by `<NAME>_FILE`.
-#[expect(clippy::panic, reason = "a secret that is named but unreadable is a deployment mistake; stop at startup")]
-pub fn env_opt(name: &str) -> Option<String> {
-    if let Ok(path) = std::env::var(format!("{name}_FILE")) {
-        let value = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {path} for {name}: {e}"));
-        return Some(value.trim().to_owned()).filter(|v| !v.is_empty());
-    }
-    std::env::var(name).ok().filter(|v| !v.is_empty())
+pub fn env_opt(name: &str) -> Result<Option<String>, ConfigError> {
+    let Ok(path) = std::env::var(format!("{name}_FILE")) else {
+        return Ok(std::env::var(name).ok().filter(|v| !v.is_empty()));
+    };
+    let value =
+        std::fs::read_to_string(&path).map_err(|e| ConfigError::new(format!("cannot read {path} for {name}: {e}")))?;
+    Ok(Some(value.trim().to_owned()).filter(|v| !v.is_empty()))
 }
 
-#[expect(clippy::panic, reason = "a missing setting is a deployment mistake; stop at startup")]
-pub fn env(name: &str) -> String {
-    env_opt(name).unwrap_or_else(|| panic!("{name} is not set"))
+pub fn env(name: &str) -> Result<String, ConfigError> {
+    env_opt(name)?.ok_or_else(|| ConfigError::new(format!("{name} is not set")))
 }
 
-pub fn env_or(name: &str, default: &str) -> String {
-    env_opt(name).unwrap_or_else(|| default.to_owned())
+pub fn env_or(name: &str, default: &str) -> Result<String, ConfigError> {
+    Ok(env_opt(name)?.unwrap_or_else(|| default.to_owned()))
 }

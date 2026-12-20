@@ -22,6 +22,7 @@ jobs:
           fetch-depth: 0
       - run: python3 scripts/checks/limits.py
       - run: python3 scripts/checks/contracts.py
+      - run: python3 scripts/checks/exceptions.py
       - name: migrations that have shipped are unchanged
         run: |
           base="origin/${{ github.base_ref || 'main' }}"

@@ -1,27 +1,32 @@
 use std::sync::Arc;
+use yournotes::config::{Limits, env, env_or};
 use yournotes::services::auth::{Auth, router};
-use yournotes::{config, db, oidc::Provider, web};
+use yournotes::{db, oidc::Provider, web};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    yournotes::log::init("auth");
-    let origin = config::env("PUBLIC_ORIGIN");
-    let limits = config::Limits::load();
-    let state = Arc::new(Auth {
-        db: db::pool(&config::env("DATABASE_URL"), config::Limits::load().db_connections_auth)?,
-        provider: Provider::new(
-            &config::env("OIDC_AUTHORITY"),
-            &config::env("OIDC_CLIENT_ID"),
-            &config::env("OIDC_CLIENT_SECRET"),
-        ),
-        origin: origin.clone(),
+type Failure = Box<dyn std::error::Error>;
+
+fn state(limits: &Limits, origin: &str) -> Result<Arc<Auth>, Failure> {
+    let provider = Provider::new(
+        &env("OIDC_AUTHORITY")?,
+        &env("OIDC_CLIENT_ID")?,
+        &env("OIDC_CLIENT_SECRET")?,
+        limits.provider_call_seconds,
+    )?;
+    Ok(Arc::new(Auth {
+        db: db::pool(&env("DATABASE_URL")?, limits.db_connections_auth, limits.db_acquire_seconds)?,
+        provider,
+        origin: origin.to_owned(),
         session_days: limits.session_days,
         signin_seconds: limits.signin_seconds,
-    });
-    web::serve(
-        &config::env_or("LISTEN", "0.0.0.0:8080"),
-        web::service(router(state), Some(&origin), limits.json_body_bytes()),
-    )
-    .await?;
+    }))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Failure> {
+    yournotes::log::init("auth");
+    let limits = Limits::load()?;
+    let origin = env("PUBLIC_ORIGIN")?;
+    let app = web::service(router(state(&limits, &origin)?), Some(&origin), limits.json_body_bytes(), &limits);
+    web::serve(&env_or("LISTEN", "0.0.0.0:8080")?, app).await?;
     Ok(())
 }
