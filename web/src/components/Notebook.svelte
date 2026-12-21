@@ -178,6 +178,7 @@
 </script>
 
 {#if pageError}
+  <h1>Notebook</h1>
   <p class="error" role="alert">{pageError}</p>
 {:else if notebook}
   <h1>{notebook.name}</h1>

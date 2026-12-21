@@ -11,10 +11,10 @@ export const refusal =
 
 type Route = unknown;
 
-function reply(route: Route, body: unknown): Response | Promise<unknown> {
-  const out: unknown = typeof route === 'function' ? (route as (b: unknown) => unknown)(body) : route;
-  // A promise is a reply the test holds back until it chooses.
-  if (out instanceof Response || out instanceof Promise) return out;
+/** A route that answers with a promise is waited for, so a test can hold a reply back. */
+async function reply(route: Route, body: unknown): Promise<Response> {
+  const out: unknown = await (typeof route === 'function' ? (route as (b: unknown) => unknown)(body) : route);
+  if (out instanceof Response) return out;
   return out === undefined ? new Response(null, { status: 204 }) : json(out);
 }
 
@@ -25,7 +25,7 @@ export function server(routes: Record<string, Route>) {
     const body: unknown = typeof init.body === 'string' ? JSON.parse(init.body) : init.body;
     calls.push({ key, body });
     const route = key in routes ? routes[key] : refusal(`no route ${key}`, 404, 'not_found');
-    return Promise.resolve(reply(route, body));
+    return reply(route, body);
   });
   const sent = (key: string) => calls.filter((c) => c.key === key).map((c) => c.body);
   return { routes, sent };
