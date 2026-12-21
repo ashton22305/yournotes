@@ -47,21 +47,25 @@ DO $$
 DECLARE t text;
 BEGIN
   FOREACH t IN ARRAY ARRAY['notebook', 'source', 'segment', 'chunk', 'conversation', 'message',
-                           'citation', 'job', 'shared_usage', 'private_grant', 'endpoint']
+                           'citation', 'job', 'shared_usage', 'private_grant', 'endpoint',
+                           'note', 'note_version']
   LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
   END LOOP;
   FOREACH t IN ARRAY ARRAY['notebook', 'source', 'segment', 'chunk', 'conversation', 'message',
-                           'citation', 'job', 'shared_usage']
+                           'citation', 'job', 'shared_usage', 'note', 'note_version']
   LOOP
     EXECUTE format('CREATE POLICY own ON %I USING (account_id = (SELECT current_account()))', t);
   END LOOP;
-  -- A lease reaches its own job's file and nothing else.
-  FOREACH t IN ARRAY ARRAY['segment', 'chunk'] LOOP
-    EXECUTE format($p$CREATE POLICY one_file ON %I AS RESTRICTIVE TO worker
-      USING (source_id = (SELECT source_id FROM live_lease()))$p$, t);
-  END LOOP;
 END $$;
+-- A lease reaches its own job's file or note version and nothing else.
+CREATE POLICY one_file ON segment AS RESTRICTIVE TO worker
+  USING (source_id = (SELECT source_id FROM live_lease()));
+CREATE POLICY one_file ON chunk AS RESTRICTIVE TO worker
+  USING (source_id = (SELECT source_id FROM live_lease())
+         OR note_version_id = (SELECT note_version_id FROM live_lease()));
+CREATE POLICY one_version ON note_version AS RESTRICTIVE TO worker
+  USING (id = (SELECT note_version_id FROM live_lease()));
 CREATE POLICY one_file ON source AS RESTRICTIVE TO worker
   USING (id = (SELECT source_id FROM live_lease()));
 -- ...and its progress is written on its own job only, not on the account's others.
@@ -100,19 +104,23 @@ GRANT SELECT (source_id, parsed, chunks_total, chunks_embedded, error) ON job TO
 GRANT DELETE ON source TO api;
 CREATE POLICY only_uploads ON source AS RESTRICTIVE FOR DELETE TO api USING (status = 'uploading');
 GRANT SELECT ON segment, chunk TO api;
+-- Notes are written through functions below.
+GRANT SELECT ON note, note_version TO api;
+GRANT SELECT ON note_version TO worker;
 GRANT SELECT, INSERT (account_id, notebook_id, title), UPDATE (title, next_seq), DELETE
   ON conversation TO api;
 GRANT SELECT, INSERT (account_id, notebook_id, conversation_id, seq, role, outcome, body)
   ON message TO api;
-GRANT SELECT, INSERT (account_id, notebook_id, message_id, number, source_id, source_title, page)
+GRANT SELECT, INSERT (account_id, notebook_id, message_id, number, source_id, note_version_id,
+                      source_title, location)
   ON citation TO api;
 GRANT SELECT (id, account_id, context_tokens) ON endpoint TO api;
 
-GRANT SELECT, UPDATE (pages) ON source TO worker;
+GRANT SELECT, UPDATE (pages, media_type) ON source TO worker;
 GRANT SELECT, INSERT, DELETE ON segment TO worker;
-GRANT SELECT, DELETE, INSERT (account_id, notebook_id, source_id, seq, page, body),
+GRANT SELECT, DELETE, INSERT (account_id, notebook_id, source_id, note_version_id, seq, location, body),
   UPDATE (embedding, embedding_model) ON chunk TO worker;
-GRANT SELECT (id, account_id, notebook_id, source_id, failures, request_id, lease_hash, state,
+GRANT SELECT (id, account_id, notebook_id, source_id, note_version_id, failures, request_id, lease_hash, state,
               parsed, chunks_total, chunks_embedded)
   ON job TO worker;
 GRANT UPDATE (parsed, chunks_total, chunks_embedded) ON job TO worker;
@@ -137,5 +145,7 @@ CREATE POLICY own ON account TO api, gateway USING (id = (SELECT current_account
 GRANT EXECUTE ON FUNCTION token_hash(text), live_session(), current_account(), is_recent_admin()
   TO auth, admin, api, worker, gateway;
 GRANT EXECUTE ON FUNCTION live_lease() TO worker;
+-- Check constraints run as whoever writes the row.
+GRANT EXECUTE ON FUNCTION is_count(jsonb), is_location(jsonb) TO api, worker;
 
 RESET ROLE;

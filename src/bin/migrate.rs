@@ -1,5 +1,5 @@
 //! `migrate` prepares the database and file store. `migrate grant <email|shared> <host> <port>`
-//! allows a private model address.
+//! allows a private model address. `migrate reembed` embeds again what another embedding model did.
 
 use yournotes::config::{Limits, env};
 use yournotes::{db, setup, storage};
@@ -29,7 +29,10 @@ async fn main() -> Result<(), Failure> {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => prepare(&pool, &limits).await?,
         ["grant", who, host, port] => setup::grant(&pool, who, host, port.parse()?).await?,
-        _ => return Err("usage: migrate [grant <email|shared> <host> <port>]".into()),
+        ["reembed"] => {
+            setup::reembed(&pool, &env("EMBEDDING_MODEL")?).await?;
+        }
+        _ => return Err("usage: migrate [grant <email|shared> <host> <port> | reembed]".into()),
     }
     Ok(())
 }

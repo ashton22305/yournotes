@@ -22,6 +22,7 @@ futures = "0.3"
 getrandom = "0.4"
 hmac = "0.13"
 jsonwebtoken = { version = "12", features = ["rust_crypto", "use_pem"] }
+office_oxide = "=0.1.17"
 pdfium-render = "0.9"
 rsa = { version = "0.9", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "form", "query"] }
@@ -36,6 +37,8 @@ toml = "1"
 unicode-normalization = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
+# Read only for its directory: the size of an Office file is checked before it is opened.
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

@@ -428,7 +428,7 @@ async fn a_file_is_read_and_a_question_answered_from_it() {
     let c = cast(&s).await;
     let student = &c.student;
     let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
-    assert_eq!(student.upload(&notebook, "notes.txt", b"plain text").await.status, 422);
+    assert_eq!(student.upload(&notebook, "notes.bin", b"plain text").await.status, 422, "not a kind that is read");
     let file = student.upload(&notebook, "lecture.pdf", &lecture()).await;
     assert_eq!(file.status, 202, "{}", String::from_utf8_lossy(&file.body));
     let file = id(&file.json());
@@ -477,6 +477,96 @@ async fn a_file_is_read_and_a_question_answered_from_it() {
     student.ok("DELETE", &format!("/api/conversations/{conversation}"), None, 204).await;
     yournotes::services::maintenance::run(&s.w.worker, &s.blobs, &s.queue).await.unwrap();
     student.ok("DELETE", &format!("/api/notebooks/{notebook}"), None, 204).await;
+}
+
+async fn ask_for_citation(student: &Person, conversation: &str, question: &str) -> Value {
+    let (kind, result) = student.ask(conversation, question).await;
+    assert_eq!((kind.as_str(), &result["messages"][1]["outcome"]), ("result", &json!("answered")), "{result}");
+    result["messages"][1]["citations"][0].clone()
+}
+
+#[tokio::test]
+async fn a_note_is_cited_edited_and_its_old_version_still_opens() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    let notes = format!("/api/notebooks/{notebook}/notes");
+    let first = "# Cells\n\nThe mitochondrion is the main site of aerobic respiration.\n";
+    let note = student.ok("POST", &notes, Some(json!({"title": "Week 1", "body": first})), 201).await;
+    assert_eq!((&note["status"], &note["body"]), (&json!("processing"), &json!(first)), "{note}");
+    let (path, old) = (format!("/api/notes/{}", id(&note)), note["version"].as_str().unwrap().to_owned());
+    process(&s).await;
+    assert_eq!(student.ok("GET", &path, None, 200).await["status"], "ready");
+    let listed = student.ok("GET", &notes, None, 200).await;
+    assert_eq!((&listed[0]["title"], listed[0].get("body")), (&json!("Week 1"), None), "{listed}");
+
+    let conversation = id(&student.ok("POST", &format!("/api/notebooks/{notebook}/conversations"), None, 201).await);
+    let cited = ask_for_citation(student, &conversation, "Where does aerobic respiration happen?").await;
+    assert_eq!(cited["note"], json!({"id": note["id"], "version": old}), "{cited}");
+    assert_eq!((&cited["title"], &cited["file"]), (&json!("Week 1"), &Value::Null));
+    assert_eq!(cited["location"], json!({"heading": "Cells", "paragraph": 1}));
+    let shown = format!("{path}/versions/{old}");
+    assert_eq!(student.ok("GET", &shown, None, 200).await["newer"], false);
+
+    // The same text makes no version; new text does, and only it is searched.
+    let same = student.ok("PATCH", &path, Some(json!({"title": "Cells", "body": first})), 200).await;
+    assert_eq!((&same["version"], &same["status"]), (&json!(old), &json!("ready")));
+    let second = "# Cells\n\nThe chloroplast is where photosynthesis takes place.\n";
+    let edited = student.ok("PATCH", &path, Some(json!({"title": "Cells", "body": second})), 200).await;
+    assert_ne!(edited["version"], json!(old));
+    assert_eq!(edited["status"], "processing");
+    process(&s).await;
+    let again = ask_for_citation(student, &conversation, "Where does photosynthesis take place?").await;
+    assert_eq!(again["note"]["version"], edited["version"]);
+
+    let version = student.ok("GET", &shown, None, 200).await;
+    assert_eq!((&version["newer"], &version["title"]), (&json!(true), &json!("Cells")));
+    let unit = json!({"location": {"heading": "Cells", "paragraph": 1}, "text": first});
+    assert_eq!(version["units"], json!([unit]));
+    assert!(version["created"].as_str().unwrap().contains('T'));
+    student.ok("GET", &format!("{path}/versions/{}", uuid::Uuid::new_v4()), None, 404).await;
+
+    student.ok("DELETE", &path, None, 204).await;
+    student.ok("GET", &path, None, 404).await;
+    student.ok("GET", &shown, None, 404).await;
+    let history = student.ok("GET", &format!("/api/conversations/{conversation}/messages"), None, 200).await;
+    let gone = &history[1]["citations"][0];
+    assert_eq!((&gone["note"], &gone["title"]), (&Value::Null, &json!("Week 1")));
+}
+
+#[tokio::test]
+async fn a_note_has_limits_of_its_own_and_is_its_owners_alone() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let notebook = id(&c.student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    let notes = format!("/api/notebooks/{notebook}/notes");
+    let written = |body: String| Some(json!({"title": "n", "body": body}));
+    // More than other requests may hold.
+    let long = "x".repeat(s.limits.max_note_chars);
+    assert!(long.len() > s.limits.json_body_bytes());
+    let note = c.student.ok("POST", &notes, written(long), 201).await;
+    let path = format!("/api/notes/{}", id(&note));
+    c.student.ok("PATCH", &path, written("x".repeat(s.limits.max_note_chars + 1)), 422).await;
+    c.student.ok("PATCH", &path, written("x\0".into()), 422).await;
+    c.student.ok("POST", &notes, written("x".repeat(s.limits.note_body_bytes())), 413).await;
+    c.student.ok("PATCH", &path, Some(json!({"title": "n"})), 422).await;
+    c.student.ok("POST", &notes, Some(json!({"title": " ", "body": ""})), 422).await;
+
+    let other = Person::new(&s);
+    c.admin.ok("POST", "/api/admin/accounts", Some(json!({"email": "other@example.com"})), 201).await;
+    assert_eq!(other.sign_in("other@example.com").await, 303);
+    let version = format!("{path}/versions/{}", note["version"].as_str().unwrap());
+    for (method, path, body) in [
+        ("GET", &notes, None),
+        ("POST", &notes, written("mine".into())),
+        ("GET", &path, None),
+        ("PATCH", &path, written("mine".into())),
+        ("DELETE", &path, None),
+        ("GET", &version, None),
+    ] {
+        other.ok(method, path, body, 404).await;
+    }
 }
 
 #[tokio::test]
@@ -610,4 +700,87 @@ async fn a_queued_message_is_hidden_while_it_is_handled_and_gone_once_deleted() 
     assert!(queue.receive(30).await.unwrap().is_none(), "hidden from everyone else for now");
     queue.delete(&message).await.unwrap();
     queue.delete(&message).await.unwrap();
+}
+
+/// The download's media type and disposition.
+async fn downloaded(student: &Person, file: &str) -> (String, String, Vec<u8>) {
+    let reply = student.call("GET", &format!("/api/sources/{file}/original"), None).await;
+    assert_eq!(reply.status, 200);
+    let header = |name: &str| reply.headers[name].to_str().unwrap().to_owned();
+    (header("content-type"), header("content-disposition"), reply.body.clone())
+}
+
+#[tokio::test]
+async fn text_and_office_files_are_read_and_their_text_shown() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    let markdown = b"# Cells\n\nMitosis makes two cells.\n".as_slice();
+    let word = include_bytes!("fixtures/cells.docx").as_slice();
+    let mut files = vec![];
+    for (name, data) in [("week1.md", markdown), ("cells.docx", word)] {
+        let reply = student.upload(&notebook, name, data).await;
+        assert_eq!(reply.status, 202, "{}", String::from_utf8_lossy(&reply.body));
+        files.push(id(&reply.json()));
+    }
+    let too_long = vec![b'a'; s.limits.max_text_file_bytes() as usize + 1];
+    assert_eq!(student.upload(&notebook, "long.txt", &too_long).await.status, 413);
+    process(&s).await;
+    let text = student.ok("GET", &format!("/api/sources/{}/text", files[0]), None, 200).await;
+    let unit =
+        json!({"location": {"heading": "Cells", "paragraph": 1}, "text": std::str::from_utf8(markdown).unwrap()});
+    assert_eq!(text, json!({"title": "week1.md", "units": [unit]}));
+    let text = student.ok("GET", &format!("/api/sources/{}/text", files[1]), None, 200).await;
+    assert_eq!(text["units"].as_array().unwrap().len(), 3, "{text}");
+    assert_eq!(text["units"][2]["location"], json!({"heading": "Respiration", "paragraph": 1}));
+    let (kind, disposition, body) = downloaded(student, &files[0]).await;
+    assert_eq!((kind.as_str(), body.as_slice()), ("text/markdown; charset=utf-8", markdown));
+    assert!(disposition.starts_with("attachment;"), "{disposition}");
+    let (kind, disposition, _) = downloaded(student, &files[1]).await;
+    assert_eq!(kind, yournotes::media::DOCX);
+    assert!(disposition.starts_with("attachment;"), "{disposition}");
+    let other = Person::new(&s);
+    c.admin.ok("POST", "/api/admin/accounts", Some(json!({"email": "other@example.com"})), 201).await;
+    assert_eq!(other.sign_in("other@example.com").await, 303);
+    other.ok("GET", &format!("/api/sources/{}/text", files[0]), None, 404).await;
+}
+
+#[tokio::test]
+async fn an_answer_from_a_word_or_powerpoint_file_cites_the_heading_or_slide() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let word = include_bytes!("fixtures/cells.docx").as_slice();
+    let slides = include_bytes!("fixtures/cells.pptx").as_slice();
+    for (name, data, location) in [
+        ("cells.docx", word, json!({"heading": "Respiration", "paragraph": 1})),
+        ("cells.pptx", slides, json!({"slide": 2})),
+    ] {
+        let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": name})), 201).await);
+        let file = id(&student.upload(&notebook, name, data).await.json());
+        process(&s).await;
+        let path = format!("/api/notebooks/{notebook}/conversations");
+        let conversation = id(&student.ok("POST", &path, None, 201).await);
+        let cited = ask_for_citation(student, &conversation, "Where does aerobic respiration happen?").await;
+        assert_eq!((&cited["file"], &cited["location"]), (&json!(file), &location), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn after_the_embedding_model_changes_a_file_is_embedded_again_and_answers() {
+    let mut s = stack().await;
+    let c = cast(&s).await;
+    let notebook = id(&c.student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    let file = id(&c.student.upload(&notebook, "lecture.pdf", &lecture()).await.json());
+    process(&s).await;
+    s.worker.embedder.model = "another-model".into();
+    assert_eq!(yournotes::setup::reembed(&s.w.owner, "another-model").await.unwrap(), 1);
+    let path = format!("/api/sources/{file}");
+    assert_eq!(c.student.ok("GET", &path, None, 200).await["status"], "processing");
+    process(&s).await;
+    assert_eq!(c.student.ok("GET", &path, None, 200).await["status"], "ready");
+    let models: Vec<(String,)> =
+        sqlx::query_as("SELECT DISTINCT embedding_model FROM chunk").fetch_all(&s.w.owner).await.unwrap();
+    assert_eq!(models, [("another-model".to_owned(),)]);
 }

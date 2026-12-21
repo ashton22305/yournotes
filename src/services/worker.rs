@@ -1,9 +1,11 @@
-//! Turns uploaded files into searchable text. It reaches only the file named by the job it holds.
+//! Turns uploaded files and saved notes into searchable text. It reaches only the file or note
+//! version named by the job it holds.
 
 use crate::config::Limits;
 use crate::db;
 use crate::error::{Code, Error, Result};
 use crate::llm::{Embedder, vector_text};
+use crate::location::{Location, Unit};
 use crate::parsing;
 use crate::storage::{Blobs, Queue};
 use crate::web::Shutdown;
@@ -30,24 +32,47 @@ pub fn renew_every(limits: &Limits) -> Duration {
     Duration::from_secs(limits.job_renew_seconds)
 }
 
-/// The account and notebook a file belongs to, and the file.
+/// What a job reads: an uploaded file, or a version of a note.
+#[derive(Clone, Copy)]
+struct Subject {
+    id: Uuid,
+    note: bool,
+}
+
+/// The account and notebook it belongs to.
 struct Owner {
     account: Uuid,
     notebook: Uuid,
-    source: Uuid,
+    subject: Subject,
 }
 
-fn log_job(event: &str, source: Uuid, job: Uuid, code: Option<Code>) {
-    crate::log::info(event, serde_json::json!({"file_id": source, "job_id": job, "error_code": code}));
+fn log_job(event: &str, subject: Subject, job: Uuid, code: Option<Code>) {
+    let id_as = |note: bool| (subject.note == note).then_some(subject.id);
+    let fields =
+        serde_json::json!({"file_id": id_as(false), "note_version_id": id_as(true), "job_id": job, "error_code": code});
+    crate::log::info(event, fields);
 }
 
-const INSERT_SEGMENT: &str = "INSERT INTO segment (account_id, notebook_id, source_id, page, method, producer, body)
+fn log_error(subject: Subject, detail: &str) {
+    let id_as = |note: bool| (subject.note == note).then_some(subject.id);
+    let fields = serde_json::json!({"file_id": id_as(false), "note_version_id": id_as(true), "detail": detail});
+    crate::log::error("job_error", fields);
+}
+
+const FIND_JOB: &str =
+    "SELECT coalesce(source_id, note_version_id), note_version_id IS NOT NULL, request_id FROM job WHERE id = $1";
+const INSERT_SEGMENT: &str =
+    "INSERT INTO segment (account_id, notebook_id, source_id, unit, location, method, producer, body)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
+const INSERT_CHUNK: &str =
+    "INSERT INTO chunk (account_id, notebook_id, source_id, note_version_id, seq, location, body)
     VALUES ($1, $2, $3, $4, $5, $6, $7)";
-const INSERT_CHUNK: &str = "INSERT INTO chunk (account_id, notebook_id, source_id, seq, page, body)
-    VALUES ($1, $2, $3, $4, $5, $6)";
-const NEXT_BATCH: &str = "SELECT id, body FROM chunk WHERE source_id = $1 AND embedding IS NULL ORDER BY seq LIMIT $2";
-const COUNT_EMBEDDED: &str = "UPDATE job SET chunks_embedded =
-    (SELECT count(*) FROM chunk WHERE source_id = $1 AND embedding IS NOT NULL) WHERE source_id = $1";
+/// The lease only reaches its own file's or version's passages.
+const NEXT_BATCH: &str = "SELECT id, body FROM chunk
+    WHERE coalesce(source_id, note_version_id) = $1 AND embedding IS NULL ORDER BY seq LIMIT $2";
+const COUNT_EMBEDDED: &str = "UPDATE job SET chunks_embedded = (SELECT count(*) FROM chunk
+    WHERE coalesce(source_id, note_version_id) = $1 AND embedding IS NOT NULL)
+    WHERE coalesce(source_id, note_version_id) = $1";
 
 impl Worker {
     /// Claims and runs one job. False when there is nothing to do.
@@ -58,34 +83,34 @@ impl Worker {
             return Ok(false);
         };
         let mut tx = db::as_lease(&self.db, &lease).await?;
-        let find = "SELECT source_id, request_id FROM job WHERE id = $1";
-        let (source, request_id): (Uuid, String) = sqlx::query_as(find).bind(job).fetch_one(&mut *tx).await?;
+        let found: (Uuid, bool, String) = sqlx::query_as(FIND_JOB).bind(job).fetch_one(&mut *tx).await?;
         drop(tx);
-        crate::log::REQUEST_ID.scope(request_id, self.run(&lease, job, source, stop)).await;
+        let (subject, request_id) = (Subject { id: found.0, note: found.1 }, found.2);
+        crate::log::REQUEST_ID.scope(request_id, self.run(&lease, job, subject, stop)).await;
         Ok(true)
     }
 
-    async fn run(&self, lease: &str, job: Uuid, source: Uuid, stop: &Shutdown) {
-        log_job("job_started", source, job, None);
-        let Some(result) = self.supervised(lease, source, stop).await else {
-            return log_job("job_released", source, job, None);
+    async fn run(&self, lease: &str, job: Uuid, subject: Subject, stop: &Shutdown) {
+        log_job("job_started", subject, job, None);
+        let Some(result) = self.supervised(lease, subject, stop).await else {
+            return log_job("job_released", subject, job, None);
         };
         match result {
-            Ok(()) => log_job("job_done", source, job, None),
+            Ok(()) => log_job("job_done", subject, job, None),
             Err(outcome) => {
                 if !outcome.detail.is_empty() {
-                    crate::log::error("job_error", serde_json::json!({"file_id": source, "detail": outcome.detail}));
+                    log_error(subject, &outcome.detail);
                 }
                 let code = self.settle(lease, &outcome).await;
-                log_job("job_stopped", source, job, Some(code));
+                log_job("job_stopped", subject, job, Some(code));
             }
         }
     }
 
     /// Runs the job while its lease is kept. None when told to stop, with the job released.
-    async fn supervised(&self, lease: &str, source: Uuid, stop: &Shutdown) -> Option<Result<()>> {
+    async fn supervised(&self, lease: &str, subject: Subject, stop: &Shutdown) -> Option<Result<()>> {
         let result = tokio::select! {
-            r = self.ingest(lease, source) => r,
+            r = self.ingest(lease, subject) => r,
             () = self.keep_lease(lease) => Err(Error::lease_lost()),
             () = stop.wait() => {
                 self.call(lease, "SELECT release_job('shutdown')").await.ok();
@@ -132,58 +157,88 @@ impl Worker {
         Ok(())
     }
 
-    async fn ingest(&self, lease: &str, source: Uuid) -> Result<()> {
+    async fn ingest(&self, lease: &str, subject: Subject) -> Result<()> {
         self.call(lease, "SELECT ingest_start()").await?;
         let mut tx = db::as_lease(&self.db, lease).await?;
-        let find = "SELECT parsed FROM job WHERE source_id = $1";
-        let (parsed,): (bool,) = sqlx::query_as(find).bind(source).fetch_one(&mut *tx).await?;
+        let find = "SELECT parsed FROM job WHERE coalesce(source_id, note_version_id) = $1";
+        let (parsed,): (bool,) = sqlx::query_as(find).bind(subject.id).fetch_one(&mut *tx).await?;
         drop(tx);
         // Parsing is redone only if its result was not saved.
         if !parsed {
-            self.parse_and_save(lease, source).await?;
+            let units = self.read(lease, subject).await?;
+            self.save(lease, subject, &units).await?;
         }
-        self.embed_remaining(lease, source).await?;
+        self.embed_remaining(lease, subject.id).await?;
         self.call(lease, "SELECT ingest_publish()").await
     }
 
-    async fn read_pdf(&self, source: Uuid) -> Result<parsing::Parsed> {
+    async fn read(&self, lease: &str, subject: Subject) -> Result<parsing::Parsed> {
+        if subject.note {
+            return self.read_note(lease, subject.id).await;
+        }
+        self.read_file(lease, subject.id).await
+    }
+
+    async fn read_note(&self, lease: &str, version: Uuid) -> Result<parsing::Parsed> {
+        let mut tx = db::as_lease(&self.db, lease).await?;
+        let find = "SELECT body FROM note_version WHERE id = $1";
+        let (body,): (String,) = sqlx::query_as(find).bind(version).fetch_one(&mut *tx).await?;
+        Ok(parsing::Parsed { producer: "note".into(), units: crate::units::markdown(&body), media_type: None })
+    }
+
+    async fn read_file(&self, lease: &str, source: Uuid) -> Result<parsing::Parsed> {
+        let mut tx = db::as_lease(&self.db, lease).await?;
+        let find = "SELECT media_type FROM source WHERE id = $1";
+        let (media_type,): (String,) = sqlx::query_as(find).bind(source).fetch_one(&mut *tx).await?;
+        drop(tx);
         let stored = self.blobs.get(&source.to_string()).await?;
         let file = stored.bytes().await.map_err(|_| Error::unavailable(crate::error::Dependency::FileStore))?;
-        let parsed = parsing::parse(&self.http, &self.parser_url, file.to_vec(), parse_timeout(&self.limits)).await?;
-        if parsed.pages.iter().all(|p| p.text.trim().is_empty()) {
-            return Err(Error::invalid("No text was found in this PDF. Scans and images aren't supported yet."));
+        let timeout = parse_timeout(&self.limits);
+        let parsed = parsing::parse(&self.http, &self.parser_url, &media_type, file.to_vec(), timeout).await?;
+        if parsed.units.iter().all(|u| u.text.trim().is_empty()) {
+            return Err(Error::invalid("No text was found in this file. Scans and images aren't supported yet."));
         }
         Ok(parsed)
     }
 
-    async fn parse_and_save(&self, lease: &str, source: Uuid) -> Result<()> {
-        let parsed = self.read_pdf(source).await?;
+    async fn save(&self, lease: &str, subject: Subject, parsed: &parsing::Parsed) -> Result<()> {
         let mut tx = db::as_lease(&self.db, lease).await?;
         sqlx::query("SELECT hold_lease()").execute(&mut *tx).await?;
-        let owner = find_owner(&mut tx, source).await?;
-        for clear in ["DELETE FROM segment WHERE source_id = $1", "DELETE FROM chunk WHERE source_id = $1"] {
-            sqlx::query(clear).bind(source).execute(&mut *tx).await?;
+        let owner = find_owner(&mut tx, subject).await?;
+        clear(&mut tx, subject.id).await?;
+        let chunks = self.save_units(&mut tx, &owner, parsed).await?;
+        if !subject.note {
+            let count = "UPDATE source SET pages = $2, media_type = coalesce($3, media_type) WHERE id = $1";
+            let query = sqlx::query(count).bind(subject.id).bind(parsed.units.len() as i32);
+            query.bind(&parsed.media_type).execute(&mut *tx).await?;
         }
-        let chunks = self.save_pages(&mut tx, &owner, &parsed).await?;
-        let pages = parsed.pages.len() as i32;
-        sqlx::query("UPDATE source SET pages = $2 WHERE id = $1").bind(source).bind(pages).execute(&mut *tx).await?;
-        let done = "UPDATE job SET parsed = true, chunks_total = $2, chunks_embedded = 0 WHERE source_id = $1";
-        sqlx::query(done).bind(source).bind(chunks).execute(&mut *tx).await?;
+        let done = "UPDATE job SET parsed = true, chunks_total = $2, chunks_embedded = 0
+            WHERE coalesce(source_id, note_version_id) = $1";
+        sqlx::query(done).bind(subject.id).bind(chunks).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
 
-    /// Saves each page and its passages. Returns how many passages there are.
-    async fn save_pages(&self, tx: &mut db::Tx, owner: &Owner, parsed: &parsing::Parsed) -> Result<i32> {
-        let (target, max) = (self.limits.chunk_target_tokens, self.limits.chunk_max_tokens);
+    /// Saves a file's units, and the passages of each. Returns how many passages there are.
+    async fn save_units(&self, tx: &mut db::Tx, owner: &Owner, parsed: &parsing::Parsed) -> Result<i32> {
         let mut seq = 0i32;
-        for (index, page) in parsed.pages.iter().enumerate() {
-            let number = index as i32 + 1;
-            insert_segment(tx, owner, number, page, &parsed.producer).await?;
-            for body in crate::chunking::chunk(&page.text, target, max) {
-                insert_chunk(tx, owner, seq, number, body).await?;
-                seq += 1;
+        for (number, unit) in (1..).zip(&parsed.units) {
+            if !owner.subject.note {
+                insert_segment(tx, owner, number, unit, &parsed.producer).await?;
             }
+            seq = self.save_passages(tx, owner, seq, unit).await?;
+        }
+        Ok(seq)
+    }
+
+    async fn save_passages(&self, tx: &mut db::Tx, owner: &Owner, mut seq: i32, unit: &Unit) -> Result<i32> {
+        let (target, max) = (self.limits.chunk_target_tokens, self.limits.chunk_max_tokens);
+        for body in crate::chunking::chunk(&unit.text, target, max) {
+            // A passage is an exact slice of its unit.
+            let start = body.as_ptr() as usize - unit.text.as_ptr() as usize;
+            let location = unit.location.narrowed(&unit.text, start, body.len());
+            insert_chunk(tx, owner, seq, &location, body).await?;
+            seq += 1;
         }
         Ok(seq)
     }
@@ -283,22 +338,35 @@ impl Worker {
     }
 }
 
-async fn find_owner(tx: &mut db::Tx, source: Uuid) -> Result<Owner> {
-    let find = "SELECT account_id, notebook_id FROM job WHERE source_id = $1";
-    let (account, notebook): (Uuid, Uuid) = sqlx::query_as(find).bind(source).fetch_one(&mut **tx).await?;
-    Ok(Owner { account, notebook, source })
-}
-
-async fn insert_segment(tx: &mut db::Tx, o: &Owner, page: i32, text: &parsing::Page, producer: &str) -> Result<()> {
-    let method = if text.flagged { "flagged" } else { "text" };
-    let query = sqlx::query(INSERT_SEGMENT).bind(o.account).bind(o.notebook).bind(o.source).bind(page);
-    query.bind(method).bind(producer).bind(&text.text).execute(&mut **tx).await?;
+/// What an earlier attempt saved.
+async fn clear(tx: &mut db::Tx, subject: Uuid) -> Result<()> {
+    for sql in [
+        "DELETE FROM segment WHERE source_id = $1",
+        "DELETE FROM chunk WHERE coalesce(source_id, note_version_id) = $1",
+    ] {
+        sqlx::query(sql).bind(subject).execute(&mut **tx).await?;
+    }
     Ok(())
 }
 
-async fn insert_chunk(tx: &mut db::Tx, o: &Owner, seq: i32, page: i32, body: &str) -> Result<()> {
-    let query = sqlx::query(INSERT_CHUNK).bind(o.account).bind(o.notebook).bind(o.source);
-    query.bind(seq).bind(page).bind(body).execute(&mut **tx).await?;
+async fn find_owner(tx: &mut db::Tx, subject: Subject) -> Result<Owner> {
+    let find = "SELECT account_id, notebook_id FROM job WHERE coalesce(source_id, note_version_id) = $1";
+    let (account, notebook): (Uuid, Uuid) = sqlx::query_as(find).bind(subject.id).fetch_one(&mut **tx).await?;
+    Ok(Owner { account, notebook, subject })
+}
+
+async fn insert_segment(tx: &mut db::Tx, o: &Owner, number: i32, unit: &Unit, producer: &str) -> Result<()> {
+    let method = if unit.flagged { "flagged" } else { "text" };
+    let query = sqlx::query(INSERT_SEGMENT).bind(o.account).bind(o.notebook).bind(o.subject.id).bind(number);
+    let query = query.bind(sqlx::types::Json(&unit.location)).bind(method).bind(producer);
+    query.bind(&unit.text).execute(&mut **tx).await?;
+    Ok(())
+}
+
+async fn insert_chunk(tx: &mut db::Tx, o: &Owner, seq: i32, location: &Location, body: &str) -> Result<()> {
+    let (file, version) = if o.subject.note { (None, Some(o.subject.id)) } else { (Some(o.subject.id), None) };
+    let query = sqlx::query(INSERT_CHUNK).bind(o.account).bind(o.notebook).bind(file).bind(version);
+    query.bind(seq).bind(sqlx::types::Json(location)).bind(body).execute(&mut **tx).await?;
     Ok(())
 }
 
