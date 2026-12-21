@@ -225,7 +225,7 @@ describe('replies that come late', () => {
 
   it('closes only what was deleted, or is about to be shown', async () => {
     const late = held();
-    server({
+    const s = server({
       [LIST]: [],
       'GET /api/quizzes/a': detail,
       'GET /api/quizzes/b': late.route,
@@ -243,7 +243,14 @@ describe('replies that come late', () => {
     await quizzes.remove(card('b'));
     late.send(detail);
     await opening;
-    expect(quizzes.view).toBeNull();
+    expect([quizzes.view, quizzes.busy], 'the deleted one does not arrive').toMatchObject([{ id: 'a' }, false]);
+    // A held reply is answered once.
+    s.routes['GET /api/quizzes/b'] = detail;
+    await quizzes.open('a');
+    const next = quizzes.open('b');
+    await quizzes.remove(card('a'));
+    await next;
+    expect(quizzes.view, 'another on its way is left to arrive').toMatchObject({ id: 'b' });
     await quizzes.start('q');
     await quizzes.remove(card('a'));
     expect(quizzes.view).toMatchObject({ name: 'attempt' });
