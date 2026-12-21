@@ -21,25 +21,46 @@ pub struct World {
     pub gateway: PgPool,
 }
 
-/// A pool for one role on the test's own database.
-fn pool_as(base: &str, name: &str, user: &str, password: &str) -> PgPool {
-    let mut u = url::Url::parse(base).unwrap();
+/// Roles are shared by the whole server, so migrations run one at a time.
+pub static MIGRATING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The connection string for one user of one database on the test server.
+pub fn database_url(name: &str, user: &str, password: &str) -> String {
+    let mut u = url::Url::parse(&std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL")).unwrap();
     u.set_username(user).unwrap();
     u.set_password(Some(password)).unwrap();
     u.set_path(name);
-    db::pool(u.as_str(), 4, ACQUIRE_SECONDS).unwrap()
+    u.into()
+}
+
+/// A new database with nothing in it, and its name.
+pub async fn empty_database() -> String {
+    let base = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
+    let server = db::pool(&base, 1, ACQUIRE_SECONDS).unwrap();
+    let name = format!("t{}", Uuid::new_v4().simple());
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&server).await.unwrap();
+    name
+}
+
+/// A pool for one role on the test's own database.
+pub fn pool_as(name: &str, user: &str, password: &str) -> PgPool {
+    db::pool(&database_url(name, user, password), 4, ACQUIRE_SECONDS).unwrap()
+}
+
+/// Asks a program to stop, as Compose does, and waits for it. A program that is killed instead
+/// writes no coverage.
+pub async fn terminate(mut child: tokio::process::Child) -> std::process::ExitStatus {
+    let pid = child.id().expect("the program is still running");
+    let kill = tokio::process::Command::new("sh").arg("-c").arg(format!("kill -TERM {pid}")).status();
+    assert!(kill.await.unwrap().success());
+    tokio::time::timeout(Duration::from_secs(30), child.wait()).await.expect("the program did not stop").unwrap()
 }
 
 /// A fresh database per test.
 pub async fn world() -> World {
-    let base = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
-    let server = db::pool(&base, 1, ACQUIRE_SECONDS).unwrap();
-    let name = format!("t{}", Uuid::new_v4().simple());
-    // Roles are shared by the whole server, so migrations run one at a time.
-    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one = LOCK.lock().await;
-    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&server).await.unwrap();
-    let url = |user: &str, password: &str| pool_as(&base, &name, user, password);
+    let _one = MIGRATING.lock().await;
+    let name = empty_database().await;
+    let url = |user: &str, password: &str| pool_as(&name, user, password);
     let owner = url("postgres", "test");
     let passwords: Vec<_> = setup::ROLES.iter().map(|r| (*r, "pw".to_owned())).collect();
     setup::migrate(&owner, &Limits::defaults().unwrap(), &passwords).await.unwrap();
@@ -107,7 +128,7 @@ pub fn pdf_of(streams: &[String]) -> Vec<u8> {
 }
 
 /// The shipped configuration, with some lines changed.
-fn config_with(settings: &[(&str, &str)]) -> String {
+pub fn config_with(settings: &[(&str, &str)]) -> String {
     let mut config = String::new();
     for line in include_str!("../../config/yournotes.toml").lines() {
         let changed = settings.iter().find(|(key, _)| line.starts_with(&format!("{key} = ")));

@@ -1002,7 +1002,7 @@ CI also runs checks that need no judgement, and each fails the build (`.github/w
 | `jscpd` | Copied code, in Rust, TypeScript, Svelte and Python |
 | `cargo deny`, `npm audit` | Advisories, licences, banned crates (a second TLS stack), where crates come from |
 | `hadolint`, `trivy config`, `docker compose config`, `gitleaks` | Dockerfiles, container settings, Compose files, secrets in the history |
-| `cargo llvm-cov --fail-under-lines 85 --fail-under-functions 90` | At least 85% of the Rust lines and 90% of the functions are run by the cargo tests (unit, database and service tests). Left out: the start-up code in `src/bin`, which only runs as a process |
+| `cargo llvm-cov --fail-under-lines 85 --fail-under-functions 90` | At least 85% of the Rust lines and 90% of the functions are run by the cargo tests (unit, database and service tests). Nothing is left out, the start-up code in `src/bin` included |
 | `npm test` (in the test workflow) | At least 85% of the lines and 90% of the functions of `web/src` are run by the unit and component tests (Vitest) |
 | `cargo mutants --in-diff` (pull requests, except those of the first pass, whose whole codebase was new, and of the second) | Each changed line of Rust is altered a little, and the tests must fail. A test that passes either way proves nothing |
 
@@ -1015,6 +1015,10 @@ process, against a real Postgres, Azurite, the test provider and the real parser
 own, with the PDFium library from `scripts/fetch-pdfium`), and walk through what a person does: sign
 in, add a model, add a PDF, ask, and try to reach someone else's data. The end-to-end
 tests still run the real containers.
+
+`tests/programs` runs every program in `src/bin` as a process, told everything through its
+environment as Compose does, and stops it with SIGTERM. A process that is killed writes no coverage,
+so these are the tests that count the start-up code.
 
 ### Frontend
 
@@ -1037,7 +1041,7 @@ note of a request that a test failed on purpose.
 
 Screenshots are kept when a test fails; they are not compared.
 
-The Rust floor also loses its exception: the start-up code in `src/bin` will count towards it.
+The Rust floor has no exception either: the start-up code in `src/bin` counts towards it.
 
 ## 18. Build order
 
