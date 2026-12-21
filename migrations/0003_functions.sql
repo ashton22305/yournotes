@@ -276,7 +276,9 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $
   UPDATE public.source SET status = 'failed', error = p_reason
   WHERE id = (SELECT source_id FROM public.job WHERE id = p_job)
     AND status IN ('queued', 'processing');
-  UPDATE public.note_version SET error = p_reason
+  UPDATE public.note_version SET error = CASE p_reason
+    WHEN public.failed_wording() THEN 'This note couldn''t be processed. Change its text and save it again.'
+    ELSE p_reason END
   WHERE id = (SELECT note_version_id FROM public.job WHERE id = p_job);
   UPDATE public.job SET state = 'failed', error = p_reason, lease_hash = NULL, lease_until = NULL
   WHERE id = p_job;
@@ -386,8 +388,8 @@ BEGIN
   UPDATE public.source SET status = 'ready' WHERE id = p_source AND status = 'processing';
 END $$;
 
--- A note version may be empty. Once it can be searched, the passages of older ones are not needed;
--- their text is kept.
+-- A note version may be empty. Only the current version is searched, so no other keeps passages,
+-- including one that was replaced while it was being read. Every version's text is kept.
 CREATE FUNCTION publish_version(p_version uuid) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
@@ -395,9 +397,10 @@ BEGIN
     RAISE EXCEPTION 'not fully ingested' USING ERRCODE = 'YN006';
   END IF;
   UPDATE public.note_version SET ready = true, error = NULL WHERE id = p_version;
-  DELETE FROM public.chunk c USING public.note_version old, public.note_version new
-  WHERE new.id = p_version AND old.note_id = new.note_id AND old.number < new.number
-    AND c.note_version_id = old.id;
+  DELETE FROM public.chunk c
+  USING public.note_version done, public.note n, public.note_version other
+  WHERE done.id = p_version AND n.id = done.note_id AND other.note_id = n.id
+    AND other.id <> n.current_version AND c.note_version_id = other.id;
 END $$;
 
 CREATE FUNCTION ingest_publish() RETURNS void
@@ -421,11 +424,13 @@ END $$;
 
 -- ---- maintenance (the worker role, without a lease)
 
--- Replaced note versions that no saved answer cites, after some days.
+-- Note versions that no saved answer cites, some days after a later one replaced them. The current
+-- version has no later one.
 CREATE FUNCTION sweep_versions(p_days integer) RETURNS void
 LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
-  DELETE FROM public.note_version v WHERE v.created_at < now() - make_interval(days => p_days)
-    AND NOT EXISTS (SELECT 1 FROM public.note n WHERE n.current_version = v.id)
+  DELETE FROM public.note_version v
+  WHERE EXISTS (SELECT 1 FROM public.note_version later WHERE later.note_id = v.note_id
+                AND later.number > v.number AND later.created_at < now() - make_interval(days => p_days))
     AND NOT EXISTS (SELECT 1 FROM public.citation c WHERE c.note_version_id = v.id)
 $$;
 

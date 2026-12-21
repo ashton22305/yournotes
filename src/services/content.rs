@@ -138,7 +138,7 @@ async fn rename_notebook(
 
 /// Runs one of the delete functions. The stored files are queued in file_cleanup; maintenance
 /// removes them.
-async fn delete(app: &Api, token: &str, sql: &'static str, id: Uuid) -> Result<StatusCode> {
+pub(super) async fn delete(app: &Api, token: &str, sql: &'static str, id: Uuid) -> Result<StatusCode> {
     let mut tx = db::as_session(&app.db, token).await?;
     app.signed_in(&mut tx).await?;
     sqlx::query(sql).bind(id).execute(&mut *tx).await?;

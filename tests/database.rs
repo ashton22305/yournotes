@@ -119,6 +119,287 @@ async fn exec_tx(tx: &mut db::Tx, sql: &str) {
     sqlx::query(AssertSqlSafe(sql.to_owned())).execute(&mut **tx).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
 
+/// A saved answer in a conversation of its own, to hang citations on.
+async fn an_answer(w: &World, u: &User) -> Uuid {
+    let mut tx = db::as_session(&w.api, &u.token).await.unwrap();
+    let (conversation,): (Uuid,) =
+        sqlx::query_as("INSERT INTO conversation (account_id, notebook_id) VALUES ($1, $2) RETURNING id")
+            .bind(u.id)
+            .bind(u.notebook)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    let (message,): (Uuid,) = sqlx::query_as(
+        "INSERT INTO message (account_id, notebook_id, conversation_id, seq, role, outcome, body)
+         VALUES ($1, $2, $3, 1, 'assistant', 'answered', '{}') RETURNING id",
+    )
+    .bind(u.id)
+    .bind(u.notebook)
+    .bind(conversation)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    message
+}
+
+async fn create_note(w: &World, u: &User, body: &str) -> yournotes::error::Result<(Uuid, Uuid)> {
+    let mut tx = db::as_session(&w.api, &u.token).await?;
+    let made = sqlx::query_as("SELECT note_id, job_id FROM create_note($1, 't', $2, 'req')")
+        .bind(u.notebook)
+        .bind(body)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(made)
+}
+
+/// The new job, if the text changed.
+async fn save_note(w: &World, u: &User, note: Uuid, body: &str) -> yournotes::error::Result<Option<Uuid>> {
+    let mut tx = db::as_session(&w.api, &u.token).await?;
+    let (job,): (Option<Uuid>,) =
+        sqlx::query_as("SELECT save_note($1, 't2', $2, 'req')").bind(note).bind(body).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(job)
+}
+
+/// Runs one of the functions that takes an id, as this user.
+async fn call(w: &World, u: &User, sql: &'static str, id: Uuid) -> yournotes::error::Result<()> {
+    let mut tx = db::as_session(&w.api, &u.token).await?;
+    sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn current(w: &World, note: Uuid) -> Uuid {
+    let find = "SELECT current_version FROM note WHERE id = $1";
+    sqlx::query_as::<_, (Uuid,)>(find).bind(note).fetch_one(&w.owner).await.unwrap().0
+}
+
+async fn count(w: &World, sql: &str) -> i64 {
+    sqlx::query_as::<_, (i64,)>(AssertSqlSafe(sql.to_owned())).fetch_one(&w.owner).await.unwrap().0
+}
+
+/// One embedded passage of the leased version.
+async fn add_passage(w: &World, u: &User, version: Uuid, lease: &str) {
+    let mut tx = db::as_lease(&w.worker, lease).await.unwrap();
+    sqlx::query(
+        "INSERT INTO chunk (account_id, notebook_id, note_version_id, seq, location, body)
+         VALUES ($1, $2, $3, 0, '{\"heading\":null,\"paragraph\":1}', 'text')",
+    )
+    .bind(u.id)
+    .bind(u.notebook)
+    .bind(version)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    exec_tx(&mut tx, "UPDATE chunk SET embedding = '[1,0]', embedding_model = 'm'").await;
+    tx.commit().await.unwrap();
+}
+
+async fn publish(w: &World, lease: &str) {
+    let mut tx = db::as_lease(&w.worker, lease).await.unwrap();
+    exec_tx(&mut tx, "SELECT ingest_publish()").await;
+    tx.commit().await.unwrap();
+}
+
+/// Claims the next job, which is this version's, and gets it ready the way the worker does.
+async fn ready_note(w: &World, u: &User, version: Uuid) {
+    let (lease, _) = claim(w).await.unwrap();
+    add_passage(w, u, version, &lease).await;
+    publish(w, &lease).await;
+}
+
+async fn cite_note(w: &World, u: &User, message: Uuid, number: i32, version: Uuid) -> yournotes::error::Result<()> {
+    let mut tx = db::as_session(&w.api, &u.token).await?;
+    sqlx::query(
+        "INSERT INTO citation (account_id, notebook_id, message_id, number, note_version_id, source_title, location)
+         VALUES ($1, $2, $3, $4, $5, '', '{\"heading\":null,\"paragraph\":1}')",
+    )
+    .bind(u.id)
+    .bind(u.notebook)
+    .bind(message)
+    .bind(number)
+    .bind(version)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_user_never_reaches_anothers_notes() {
+    let w = world().await;
+    let (a, b) = (user(&w, "a").await, user(&w, "b").await);
+    let (note, _) = create_note(&w, &b, "b's").await.unwrap();
+    let version = current(&w, note).await;
+    for table in ["note", "note_version"] {
+        assert_eq!(seen(&w.api, &a.token, table).await, 0, "{table}");
+        assert_eq!(seen(&w.api, &b.token, table).await, 1, "{table}");
+    }
+    assert_eq!(save_note(&w, &a, note, "mine now").await.unwrap_err().code, Code::NotFound);
+    assert_eq!(call(&w, &a, "SELECT delete_note($1)", note).await.unwrap_err().code, Code::NotFound);
+    let into_b = User { id: a.id, token: a.token.clone(), notebook: b.notebook };
+    assert_eq!(create_note(&w, &into_b, "x").await.unwrap_err().code, Code::NotFound);
+    ready_note(&w, &b, version).await;
+    let message = an_answer(&w, &a).await;
+    assert_eq!(cite_note(&w, &a, message, 1, version).await.unwrap_err().code, Code::Conflict);
+    // Notes are written only through the functions.
+    let mut tx = db::as_session(&w.api, &b.token).await.unwrap();
+    assert!(sqlx::query("UPDATE note_version SET body = 'x'").execute(&mut *tx).await.is_err());
+}
+
+#[tokio::test]
+async fn saving_makes_a_version_only_when_the_text_changes() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    let (note, first) = create_note(&w, &a, "one").await.unwrap();
+    assert_eq!(save_note(&w, &a, note, "one").await.unwrap(), None);
+    assert_eq!(count(&w, "SELECT count(*) FROM note WHERE title = 't2'").await, 1, "the title still changes");
+    let second = save_note(&w, &a, note, "two").await.unwrap().unwrap();
+    // The job for the replaced version had not started, so it is dropped.
+    assert_eq!(count(&w, "SELECT count(*) FROM job").await, 1);
+    assert_ne!(first, second);
+    assert_eq!(count(&w, "SELECT max(number)::bigint FROM note_version").await, 2);
+    // Every version counts toward the storage limit, and an empty one costs nothing.
+    exec(&w.admin, "UPDATE account SET quota_bytes = 8").await;
+    assert_eq!(save_note(&w, &a, note, "three").await.unwrap_err().code, Code::Conflict);
+    assert_eq!(create_note(&w, &a, "too long").await.unwrap_err().code, Code::Conflict);
+    assert!(save_note(&w, &a, note, "").await.unwrap().is_some());
+    assert_eq!(count(&w, "SELECT count(*) FROM note").await, 1, "a refused note leaves nothing");
+}
+
+#[tokio::test]
+async fn a_lease_reaches_only_its_own_version() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    let (one, _) = create_note(&w, &a, "one").await.unwrap();
+    let (two, _) = create_note(&w, &a, "two").await.unwrap();
+    let (lease, job) = claim(&w).await.unwrap();
+    let mine = count(&w, &format!("SELECT count(*) FROM job WHERE id = '{job}'")).await;
+    assert_eq!(mine, 1);
+    let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
+    let seen: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM note_version").fetch_all(&mut *tx).await.unwrap();
+    let (first, other) = (current(&w, one).await, current(&w, two).await);
+    assert_eq!(seen, [(first,)]);
+    drop(tx);
+    let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
+    let r = sqlx::query(
+        "INSERT INTO chunk (account_id, notebook_id, note_version_id, seq, location, body)
+         VALUES ($1, $2, $3, 0, '{\"page\":1}', 'x')",
+    )
+    .bind(a.id)
+    .bind(a.notebook)
+    .bind(other)
+    .execute(&mut *tx)
+    .await;
+    assert!(r.is_err(), "another version");
+}
+
+#[tokio::test]
+async fn a_version_replaced_while_being_read_keeps_no_passages() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    let (note, _) = create_note(&w, &a, "one").await.unwrap();
+    let old = current(&w, note).await;
+    let (slow, _) = claim(&w).await.unwrap();
+    save_note(&w, &a, note, "two").await.unwrap();
+    let new = current(&w, note).await;
+    ready_note(&w, &a, new).await;
+    // The first worker finishes last.
+    add_passage(&w, &a, old, &slow).await;
+    publish(&w, &slow).await;
+    let left: Vec<(Uuid,)> = sqlx::query_as("SELECT note_version_id FROM chunk").fetch_all(&w.owner).await.unwrap();
+    assert_eq!(left, [(new,)]);
+}
+
+#[tokio::test]
+async fn a_note_that_cannot_be_read_is_said_to_be_a_note() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    create_note(&w, &a, "one").await.unwrap();
+    exec(&w.owner, "UPDATE job SET failures = 4").await;
+    let (lease, _) = claim(&w).await.unwrap();
+    let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
+    exec_tx(&mut tx, "SELECT release_job('failed')").await;
+    tx.commit().await.unwrap();
+    let (error,): (String,) = sqlx::query_as("SELECT error FROM note_version").fetch_one(&w.owner).await.unwrap();
+    assert!(error.starts_with("This note couldn't be processed"), "{error}");
+}
+
+#[tokio::test]
+async fn cited_and_current_versions_are_kept() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    let (note, _) = create_note(&w, &a, "one").await.unwrap();
+    let cited = current(&w, note).await;
+    let message = an_answer(&w, &a).await;
+    assert_eq!(cite_note(&w, &a, message, 1, cited).await.unwrap_err().code, Code::Conflict, "not ready yet");
+    ready_note(&w, &a, cited).await;
+    cite_note(&w, &a, message, 1, cited).await.unwrap();
+    save_note(&w, &a, note, "two").await.unwrap();
+    let uncited = current(&w, note).await;
+    save_note(&w, &a, note, "three").await.unwrap();
+    let latest = current(&w, note).await;
+    let kept = async |days: i32| {
+        sqlx::query("SELECT sweep()").execute(&w.worker).await.unwrap();
+        let find = "SELECT id FROM note_version ORDER BY number";
+        let rows: Vec<(Uuid,)> = sqlx::query_as(find).fetch_all(&w.owner).await.unwrap();
+        assert!(!rows.is_empty(), "after {days} days");
+        rows.into_iter().map(|r| r.0).collect::<Vec<_>>()
+    };
+    // Old text that was replaced a moment ago is still kept.
+    exec(&w.owner, "UPDATE note_version SET created_at = now() - interval '90 days' WHERE number < 3").await;
+    assert_eq!(kept(0).await, [cited, uncited, latest]);
+    exec(&w.owner, "UPDATE note_version SET created_at = now() - interval '31 days' WHERE number = 3").await;
+    assert_eq!(kept(31).await, [cited, latest]);
+    // Deleting the note keeps the citation's name and place.
+    call(&w, &a, "SELECT delete_note($1)", note).await.unwrap();
+    let left = "SELECT note_version_id, source_title FROM citation";
+    let (version, title): (Option<Uuid>, String) = sqlx::query_as(left).fetch_one(&w.owner).await.unwrap();
+    assert_eq!((version, title.as_str()), (None, "t"));
+    assert_eq!(count(&w, "SELECT count(*) FROM note_version").await, 0);
+    assert_eq!(count(&w, "SELECT count(*) FROM job").await, 0);
+}
+
+#[tokio::test]
+async fn a_notebook_or_account_with_cited_notes_can_be_deleted() {
+    let w = world().await;
+    for (name, whole_account) in [("a", false), ("b", true)] {
+        let u = user(&w, name).await;
+        let (note, _) = create_note(&w, &u, "one").await.unwrap();
+        let version = current(&w, note).await;
+        ready_note(&w, &u, version).await;
+        cite_note(&w, &u, an_answer(&w, &u).await, 1, version).await.unwrap();
+        save_note(&w, &u, note, "two").await.unwrap();
+        if whole_account {
+            exec(&w.owner, "UPDATE account SET deleted_at = now() - interval '31 days' WHERE email = 'b'").await;
+            sqlx::query("SELECT sweep()").execute(&w.worker).await.unwrap();
+        } else {
+            call(&w, &u, "SELECT delete_notebook($1)", u.notebook).await.unwrap();
+        }
+        for table in ["note", "note_version", "chunk", "job", "citation"] {
+            assert_eq!(count(&w, &format!("SELECT count(*) FROM {table}")).await, 0, "{table}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn saving_deleting_and_claiming_together_cannot_deadlock() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    for _ in 0..8 {
+        let (note, _) = create_note(&w, &a, "one").await.unwrap();
+        let both = async {
+            tokio::join!(save_note(&w, &a, note, "two"), call(&w, &a, "SELECT delete_note($1)", note), claim(&w))
+        };
+        let (saved, deleted, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(20), both).await.expect("no deadlock");
+        deleted.unwrap();
+        assert!(saved.is_ok() || saved.is_err_and(|e| e.code == Code::NotFound));
+    }
+}
+
 #[tokio::test]
 async fn one_user_never_reaches_anothers_rows() {
     let w = world().await;
@@ -321,25 +602,7 @@ async fn citations_must_point_at_a_ready_file_of_the_notebook() {
     let w = world().await;
     let a = user(&w, "a").await;
     let (source, _) = upload(&w, &a, 1).await.unwrap();
-    let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
-    let (conversation,): (Uuid,) =
-        sqlx::query_as("INSERT INTO conversation (account_id, notebook_id) VALUES ($1, $2) RETURNING id")
-            .bind(a.id)
-            .bind(a.notebook)
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap();
-    let (message,): (Uuid,) = sqlx::query_as(
-        "INSERT INTO message (account_id, notebook_id, conversation_id, seq, role, outcome, body)
-         VALUES ($1, $2, $3, 1, 'assistant', 'answered', '{}') RETURNING id",
-    )
-    .bind(a.id)
-    .bind(a.notebook)
-    .bind(conversation)
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
+    let message = an_answer(&w, &a).await;
     let cite = async |location: &str| {
         let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
         let r = sqlx::query(
@@ -499,6 +762,7 @@ async fn no_table_shows_one_user_another_users_rows() {
     let (source, _) = upload(&w, &b, 1).await.unwrap();
     let (lease, _) = claim(&w).await.unwrap();
     make_ready(&w, &b, source, &lease).await;
+    create_note(&w, &b, "b's").await.unwrap();
     let mut tx = w.owner.begin().await.unwrap();
     exec_tx(&mut tx, "SET LOCAL session_replication_role = replica").await;
     for sql in [
@@ -533,7 +797,10 @@ async fn no_table_shows_one_user_another_users_rows() {
     .fetch_all(&w.owner)
     .await
     .unwrap();
-    assert!(tables.len() >= 10, "found only {tables:?}");
+    assert!(tables.len() >= 12, "found only {tables:?}");
+    for table in ["note", "note_version"] {
+        assert_eq!(seen(&w.api, &b.token, table).await, 1, "B has a row in {table}");
+    }
     // `session` is for the auth service alone and `user_lock` for no one: they have no policy,
     // only grants, which roles_are_held_to_their_grants checks.
     for (table,) in &tables {
