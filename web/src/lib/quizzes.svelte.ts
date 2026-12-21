@@ -1,5 +1,6 @@
 // The quizzes of one notebook, and the one on screen.
 import { api, message, type Citation } from './api';
+import { latest } from './latest';
 
 export type Quiz = {
   id: string;
@@ -34,7 +35,6 @@ export class Quizzes {
 
   // What is on screen is settled by the last thing asked for: a reply to an earlier one is dropped.
   #turn = 0;
-  #loads = 0;
   /** The quiz being opened, until it is. */
   #target: string | null = null;
 
@@ -56,17 +56,21 @@ export class Quizzes {
     this.busy = false;
   }
 
-  load = async () => {
-    const load = ++this.#loads;
-    const list = await api<Quiz[]>('GET', `/api/notebooks/${this.notebook}/quizzes`);
-    if (load === this.#loads) this.list = list;
-  };
+  load = latest(
+    () => api<Quiz[]>('GET', `/api/notebooks/${this.notebook}/quizzes`),
+    (found) => (this.list = found),
+  );
 
-  #leave(view: View | null) {
+  /** Whatever is on its way is no longer wanted. */
+  #drop() {
     this.#turn += 1;
     this.#target = null;
-    this.error = '';
     this.busy = false;
+  }
+
+  #leave(view: View | null) {
+    this.#drop();
+    this.error = '';
     this.view = view;
   }
 
@@ -100,7 +104,10 @@ export class Quizzes {
   start = (quiz: string) =>
     this.#run((current) => this.#sit(current, api('POST', `/api/quizzes/${quiz}/attempts`)), quiz);
 
-  review = (attempt: string) => this.#run((current) => this.#sit(current, api('GET', `/api/attempts/${attempt}`)));
+  review = (attempt: string) => {
+    const quiz = this.view?.name === 'quiz' ? this.view.id : null;
+    return this.#run((current) => this.#sit(current, api('GET', `/api/attempts/${attempt}`)), quiz);
+  };
 
   answer = (attempt: Attempt, question: string, choice: number) =>
     this.#run(async () => {
@@ -108,9 +115,8 @@ export class Quizzes {
       attempt.questions = attempt.questions.map((q) => (q.id === question ? answered : q));
     });
 
-  #concerns(quiz: string) {
+  #shows(quiz: string) {
     const view = this.view;
-    if (this.#target === quiz) return true;
     if (view?.name === 'quiz') return view.id === quiz;
     return view?.name === 'attempt' && view.attempt.quiz === quiz;
   }
@@ -119,7 +125,9 @@ export class Quizzes {
     if (!confirm(`Delete the quiz on "${quiz.title}" and its attempts?`)) return;
     try {
       await api('DELETE', `/api/quizzes/${quiz.id}`);
-      if (this.#concerns(quiz.id)) this.close();
+      // Only the deleted quiz is put away: another asked for since is left on its way.
+      if (this.#target === quiz.id) this.#drop();
+      if (this.#shows(quiz.id)) this.view = null;
       await this.load();
     } catch (e) {
       this.error = message(e);
