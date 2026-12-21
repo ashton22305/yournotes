@@ -98,6 +98,7 @@ pub struct Limits {
     pub session_days: u32,
     pub answer_seconds: u64,
     pub model_call_seconds: u64,
+    pub job_model_call_seconds: u64,
     pub model_wait_seconds: u64,
     pub model_retry_seconds: u64,
     pub embed_query_seconds: u64,

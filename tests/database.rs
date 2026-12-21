@@ -1016,3 +1016,49 @@ async fn development_starts_with_a_shared_model_and_keeps_an_admins_choice() {
         assert_eq!(saved().await.1, "https://models.example/v1");
     }
 }
+
+/// The endpoints the gateway's role sees with this lease.
+async fn models_for_lease(w: &World, lease: &str) -> Vec<Uuid> {
+    let mut tx = db::as_lease(&w.gateway, lease).await.unwrap();
+    let found: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM endpoint").fetch_all(&mut *tx).await.unwrap();
+    found.into_iter().map(|(id,)| id).collect()
+}
+
+async fn add_model(w: &World, owner: Option<Uuid>) -> Uuid {
+    let insert = "INSERT INTO endpoint (id, account_id, name, base_url, model, context_tokens, vision, reasoning)
+        VALUES (gen_random_uuid(), $1, 'n', 'https://x', 'm', 8000, false, false) RETURNING id";
+    sqlx::query_as::<_, (Uuid,)>(insert).bind(owner).fetch_one(&w.owner).await.unwrap().0
+}
+
+#[tokio::test]
+async fn a_lease_reaches_only_the_model_its_job_was_queued_with() {
+    let w = world().await;
+    let (a, b) = (user(&w, "a").await, user(&w, "b").await);
+    let shared = add_model(&w, None).await;
+    let (own, spare, theirs) =
+        (add_model(&w, Some(a.id)).await, add_model(&w, Some(a.id)).await, add_model(&w, Some(b.id)).await);
+    exec(&w.owner, &format!("UPDATE account SET model_choice = 'own', chosen_endpoint = '{own}' WHERE email = 'a'"))
+        .await;
+    upload(&w, &a, 1).await.unwrap();
+    upload(&w, &b, 2).await.unwrap();
+    let (first, second) = (claim(&w).await.unwrap(), claim(&w).await.unwrap());
+    let pinned = |job: Uuid| {
+        let find = format!("SELECT endpoint_id FROM job WHERE id = '{job}'");
+        let owner = w.owner.clone();
+        async move { sqlx::query_as::<_, (Uuid,)>(AssertSqlSafe(find)).fetch_one(&owner).await.unwrap().0 }
+    };
+    for (lease, job) in [first, second] {
+        let model = pinned(job).await;
+        assert!(model == own || model == shared, "the choice at the time");
+        assert_eq!(models_for_lease(&w, &lease).await, [model]);
+    }
+    assert_eq!(models_for_lease(&w, "forged").await, Vec::<Uuid>::new());
+    // A session still sees the account's own models and the shared one, and never another's.
+    let mut tx = db::as_session(&w.gateway, &a.token).await.unwrap();
+    let mut seen: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM endpoint").fetch_all(&mut *tx).await.unwrap();
+    seen.sort();
+    let mut mine = vec![(own,), (spare,), (shared,)];
+    mine.sort();
+    assert_eq!(seen, mine);
+    assert!(!seen.contains(&(theirs,)));
+}

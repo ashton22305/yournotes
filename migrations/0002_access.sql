@@ -20,7 +20,7 @@ $$;
 CREATE FUNCTION live_lease() RETURNS job
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
   SELECT j.* FROM public.job j JOIN public.account a ON a.id = j.account_id
-  WHERE session_user = 'worker' AND j.lease_hash = public.token_hash('app.lease')
+  WHERE session_user IN ('worker', 'gateway') AND j.lease_hash = public.token_hash('app.lease')
     AND j.state = 'running' AND j.lease_until > now()
     AND a.blocked_at IS NULL AND a.deleted_at IS NULL
 $$;
@@ -29,6 +29,8 @@ CREATE FUNCTION current_account() RETURNS uuid
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
   SELECT CASE session_user
     WHEN 'worker' THEN (SELECT account_id FROM public.live_lease())
+    WHEN 'gateway' THEN coalesce((SELECT account_id FROM public.live_session()),
+                                 (SELECT account_id FROM public.live_lease()))
     ELSE (SELECT account_id FROM public.live_session())
   END
 $$;
@@ -83,6 +85,10 @@ CREATE POLICY shared_read ON endpoint FOR SELECT TO gateway, api
 CREATE POLICY shared_write ON endpoint TO gateway
   USING (account_id IS NULL AND (SELECT is_recent_admin()))
   WITH CHECK (account_id IS NULL AND (SELECT is_recent_admin()));
+-- A job's lease, which the worker sends in place of a session, reaches the one model the job was
+-- queued with.
+CREATE POLICY one_model ON endpoint AS RESTRICTIVE TO gateway
+  USING ((SELECT (live_session()).account_id) IS NOT NULL OR id = (SELECT (live_lease()).endpoint_id));
 
 -- ---- grants: what is not here goes through a function below
 
@@ -144,7 +150,7 @@ CREATE POLICY own ON account TO api, gateway USING (id = (SELECT current_account
 
 GRANT EXECUTE ON FUNCTION token_hash(text), live_session(), current_account(), is_recent_admin()
   TO auth, admin, api, worker, gateway;
-GRANT EXECUTE ON FUNCTION live_lease() TO worker;
+GRANT EXECUTE ON FUNCTION live_lease() TO worker, gateway;
 -- Check constraints run as whoever writes the row.
 GRANT EXECUTE ON FUNCTION is_count(jsonb), is_location(jsonb) TO api, worker;
 

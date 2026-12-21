@@ -280,6 +280,19 @@ CREATE TRIGGER citation_check BEFORE INSERT ON citation
 
 -- ---- queue
 
+-- A job is pinned to the model its owner has chosen when it is queued: what the gateway lets the
+-- job's lease call. NULL when no model is chosen.
+CREATE FUNCTION pin_model() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  SELECT e.id INTO NEW.endpoint_id FROM public.account a JOIN public.endpoint e
+    ON (a.model_choice = 'shared' AND e.account_id IS NULL)
+    OR (a.model_choice = 'own' AND e.id = a.chosen_endpoint AND e.account_id = a.id)
+  WHERE a.id = NEW.account_id;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER pin_model BEFORE INSERT ON job FOR EACH ROW EXECUTE FUNCTION pin_model();
+
 CREATE FUNCTION failed_wording() RETURNS text LANGUAGE sql IMMUTABLE AS
   $$ SELECT 'This file couldn''t be processed. Try uploading it again.' $$;
 
