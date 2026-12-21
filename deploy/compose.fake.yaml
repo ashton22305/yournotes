@@ -1,5 +1,9 @@
 # Tests only: a fake sign-in provider, chat model and embedding API. Anyone can sign in as anyone.
 services:
+  # Every image is built with the test feature, so that the code is compiled once and not once with
+  # it and once without.
+  migrate: {build: {args: {FEATURES: testkit}}}
+  parser: {build: {args: {FEATURES: testkit}}}
   fake:
     image: yournotes-fake
     build: {context: ., target: service, args: {FEATURES: testkit}}

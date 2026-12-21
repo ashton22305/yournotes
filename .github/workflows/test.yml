@@ -66,7 +66,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: scripts/setup --fake
-      - run: docker compose up -d --build
+      - run: sed -i '/^COMPOSE_FILE=/s|$|:deploy/compose.ci.yaml|' .env
+      - uses: docker/setup-buildx-action@v3
+      # Built apart from `up`, to keep the layers between runs; the compiled dependencies most of all.
+      # The test provider's image is the services' image again, so it shares their cache.
+      - uses: docker/bake-action@v6
+        with:
+          source: .
+          files: |
+            compose.yaml
+            deploy/compose.fake.yaml
+            deploy/compose.ci.yaml
+          targets: migrate,parser,fake,web
+          load: true
+          set: |
+            migrate.cache-from=type=gha,scope=service
+            migrate.cache-to=type=gha,scope=service,mode=max
+            fake.cache-from=type=gha,scope=service
+            parser.cache-from=type=gha,scope=parser
+            parser.cache-to=type=gha,scope=parser,mode=max
+            web.cache-from=type=gha,scope=web
+            web.cache-to=type=gha,scope=web,mode=max
+      - run: docker compose up -d
       - name: wait for the proxy
         run: |
           # The port answers before the proxy has its certificate, so a TLS error is not final either.

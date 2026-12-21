@@ -1,12 +1,25 @@
 # One build for every Rust service; each image holds only what it runs.
+# Empty stand-ins for our own code, one for each program, so that the dependencies can be compiled
+# in a layer that a change to the code does not undo.
+FROM rust:1-slim-trixie AS stubs
+COPY src/bin /bins
+RUN mkdir -p /stubs/bin && touch /stubs/lib.rs \
+ && for f in /bins/*.rs; do echo 'fn main() {}' > "/stubs/bin/${f##*/}"; done
+
 FROM rust:1-slim-trixie AS build
 ARG FEATURES=""
+ENV CARGO_TARGET_DIR=/target
 WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
+COPY --from=stubs /stubs src
+RUN cargo build --release --locked --bins --features "$FEATURES"
 COPY src src
 COPY config config
 COPY migrations migrations
-RUN CARGO_TARGET_DIR=/target cargo build --release --locked --bins --features "$FEATURES" \
+# COPY keeps each file's own time, which can be older than the stand-ins' build: touch them, or
+# cargo would keep the stand-ins.
+RUN find src -name '*.rs' -exec touch {} + \
+ && cargo build --release --locked --bins --features "$FEATURES" \
  && mkdir /out && find /target/release -maxdepth 1 -type f -executable -exec cp {} /out/ \; \
  && rm -rf /target
 
