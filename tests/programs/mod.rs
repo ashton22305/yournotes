@@ -28,7 +28,10 @@ type Env = Vec<(&'static str, String)>;
 
 fn program(path: &str, env: &Env) -> Command {
     let mut command = Command::new(path);
-    command.envs(env.iter().map(|(name, value)| (name, value))).kill_on_drop(true);
+    // Nothing from the developer's shell reaches the program; the profile setting keeps its coverage.
+    let kept = ["PATH", "PDFIUM_DIR", "LLVM_PROFILE_FILE"];
+    let kept = kept.into_iter().filter_map(|name| Some((name, std::env::var_os(name)?)));
+    command.env_clear().envs(kept).envs(env.iter().map(|(name, value)| (name, value))).kill_on_drop(true);
     command
 }
 
@@ -56,15 +59,19 @@ fn start(path: &str, env: &Env) -> Child {
     program(path, env).stdout(Stdio::null()).spawn().unwrap()
 }
 
-/// A server, once it answers on `port`.
-async fn server(path: &str, env: &Env, port: u16) -> Child {
+/// A server, once it answers on `port`; nothing if it ended, as it does when the port was taken.
+async fn server(path: &str, env: &Env, port: u16) -> Option<Child> {
     let mut child = start(path, env);
     for _ in 0..200 {
-        assert!(child.try_wait().unwrap().is_none(), "{path} ended at once");
-        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            return child;
-        }
+        let answers = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok();
+        // The answer may be another test's server, on a port this program then fails to get.
         tokio::time::sleep(Duration::from_millis(100)).await;
+        if child.try_wait().unwrap().is_some() {
+            return None;
+        }
+        if answers {
+            return Some(child);
+        }
     }
     panic!("{path} did not listen");
 }
@@ -74,10 +81,15 @@ fn listen(port: u16) -> (&'static str, String) {
 }
 
 async fn fake() -> (Child, String) {
-    let port = free_port();
-    let url = format!("http://127.0.0.1:{port}");
-    let env = vec![listen(port), ("FAKE_URL", url.clone()), ("FAKE_PUBLIC_URL", url.clone())];
-    (server(FAKE, &env, port).await, url)
+    for _ in 0..10 {
+        let port = free_port();
+        let url = format!("http://127.0.0.1:{port}");
+        let env = vec![listen(port), ("FAKE_URL", url.clone()), ("FAKE_PUBLIC_URL", url.clone())];
+        if let Some(provider) = server(FAKE, &env, port).await {
+            return (provider, url);
+        }
+    }
+    panic!("the test provider would not start");
 }
 
 fn storage() -> Env {
@@ -176,16 +188,23 @@ impl Install {
 
     /// The auth, admin, api and gateway programs, and the ports they listen on.
     async fn web_services(&self) -> (Vec<Child>, [u16; 4]) {
-        let ports = [free_port(), free_port(), free_port(), free_port()];
+        for _ in 0..10 {
+            let ports = [free_port(), free_port(), free_port(), free_port()];
+            if let Some(services) = self.web_services_on(ports, free_port()).await {
+                return (services, ports);
+            }
+        }
+        panic!("the services would not start");
+    }
+
+    async fn web_services_on(&self, ports: [u16; 4], internal: u16) -> Option<Vec<Child>> {
         let [auth, admin, api, gateway] = ports;
-        let internal = free_port();
-        let services = vec![
-            server(AUTH, &self.auth(auth), auth).await,
-            server(ADMIN, &self.admin(admin), admin).await,
-            server(GATEWAY, &self.gateway(gateway, internal), gateway).await,
-            server(API, &self.api(api, internal), api).await,
-        ];
-        (services, ports)
+        Some(vec![
+            server(AUTH, &self.auth(auth), auth).await?,
+            server(ADMIN, &self.admin(admin), admin).await?,
+            server(GATEWAY, &self.gateway(gateway, internal), gateway).await?,
+            server(API, &self.api(api, internal), api).await?,
+        ])
     }
 }
 
@@ -386,7 +405,8 @@ async fn the_parsers_child_reads_a_file_from_its_input() {
     command.args(["child", "text/plain", &rules]).stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = command.spawn().unwrap();
     child.stdin.take().unwrap().write_all(b"one\ntwo\nthree\n").await.unwrap();
-    let out = child.wait_with_output().await.unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await;
+    let out = done.expect("the child did not end").unwrap();
     assert!(out.status.success());
     let read: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(read["Ok"]["units"].as_array().unwrap().len(), 2, "{read}");
