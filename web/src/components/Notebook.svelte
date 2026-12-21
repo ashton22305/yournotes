@@ -18,9 +18,13 @@
   import { isOffice, OFFICE_FACT } from '../lib/office';
   import NoteEditor from './NoteEditor.svelte';
   import NoteList from './NoteList.svelte';
+  import { Quizzes } from '../lib/quizzes.svelte';
+  import QuizList from './QuizList.svelte';
+  import QuizPanel from './QuizPanel.svelte';
 
   const id = new URLSearchParams(location.search).get('id') ?? '';
   const notes = new Notes(id);
+  const quizzes = new Quizzes(id);
   const FILE_TYPES = '.pdf,.docx,.doc,.pptx,.ppt,.txt,.md,.markdown';
 
   let notebook = $state<Notebook | null>(null);
@@ -36,7 +40,11 @@
   let askError = $state<ApiError | null>(null);
   let pageError = $state('');
   let uploading = $state<string[]>([]);
-  let pollSeconds = $state<number | null>(null);
+  /** The few numbers that come from the configuration. */
+  type Settings = { file_poll_seconds: number; quiz_questions: { default: number; max: number } };
+  let settings = $state<Settings | null>(null);
+  const readyFiles = $derived(files.filter((f) => f.status === 'ready'));
+  const readyNotes = $derived(notes.list.filter((n) => n.status === 'ready'));
   /** A question asked before the conversations are in would be put in one of its own, then lost. */
   let loaded = $state(false);
   /** The chosen conversation's messages are on their way. */
@@ -44,7 +52,8 @@
   let opened = 0;
 
   const states = { uploading: 'Uploading', queued: 'Waiting', processing: 'Reading', ready: 'Ready', failed: '' };
-  const busy = $derived(notes.processing || files.some((f) => f.status === 'queued' || f.status === 'processing'));
+  const reading = $derived(files.some((f) => f.status === 'queued' || f.status === 'processing'));
+  const busy = $derived(reading || notes.processing || quizzes.processing);
   const ready = $derived(notes.ready || files.some((f) => f.status === 'ready'));
 
   const loadFiles = latest(
@@ -53,9 +62,9 @@
   );
   async function load() {
     try {
-      pollSeconds = (await api<{ file_poll_seconds: number }>('GET', '/api/settings')).file_poll_seconds;
+      settings = await api('GET', '/api/settings');
       notebook = await api('GET', `/api/notebooks/${id}`);
-      await Promise.all([loadFiles(), notes.load()]);
+      await Promise.all([loadFiles(), notes.load(), quizzes.load()]);
       conversations = await api('GET', `/api/notebooks/${id}/conversations`);
       const models = await api<Models>('GET', '/api/endpoints');
       usable = models.choice === 'shared' ? models.shared !== null : models.choice !== null;
@@ -81,12 +90,12 @@
     if (mine === opened) opening = false;
   }
 
-  // While any file or note is being processed, look again every few seconds.
+  // While any file, note or quiz is being processed, look again every few seconds.
   $effect(() => {
-    if (!busy || pollSeconds === null) return;
+    if (!busy || !settings) return;
     const timer = setInterval(() => {
-      void Promise.all([loadFiles(), notes.load()]).catch(() => {});
-    }, pollSeconds * 1000);
+      void Promise.all([loadFiles(), notes.load(), quizzes.load()]).catch(() => {});
+    }, settings.file_poll_seconds * 1000);
     return () => clearInterval(timer);
   });
 
@@ -174,6 +183,18 @@
     }
     working = '';
   }
+  /** One thing at a time on the right: a note, a quiz or the conversation. */
+  function leaveNote(): boolean {
+    notes.close();
+    if (notes.draft) return false;
+    tab = 'conversation';
+    return true;
+  }
+  function noteOpened() {
+    quizzes.close();
+    tab = 'conversation';
+  }
+  const shown = $derived(notes.draft ? 'Note' : quizzes.view ? 'Quiz' : 'Conversation');
   void load();
 </script>
 
@@ -185,7 +206,7 @@
   <div class="tabs row">
     <button aria-pressed={tab === 'files'} onclick={() => (tab = 'files')}>Files and notes</button>
     <button aria-pressed={tab === 'conversation'} onclick={() => (tab = 'conversation')}>
-      {notes.draft ? 'Note' : 'Conversation'}
+      {shown}
     </button>
   </div>
   <div class="columns">
@@ -221,15 +242,20 @@
           <li class="secondary">No files yet.</li>
         {/each}
       </ul>
-      <NoteList {notes} opened={() => (tab = 'conversation')} />
+      <NoteList {notes} opened={noteOpened} />
+      <QuizList {quizzes} leave={leaveNote} />
     </section>
     {#if notes.draft}
       <section class:hidden={tab !== 'conversation'} aria-label="Note">
         <NoteEditor {notes} />
       </section>
+    {:else if quizzes.view && settings}
+      <section class:hidden={tab !== 'conversation'} aria-label="Quiz">
+        <QuizPanel {quizzes} files={readyFiles} notes={readyNotes} questions={settings.quiz_questions} />
+      </section>
     {/if}
-    <!-- Only hidden while a note is open, so a half-typed question is still there afterwards. -->
-    <section class:hidden={tab !== 'conversation'} hidden={!!notes.draft} aria-label="Conversation">
+    <!-- Only hidden while a note or quiz is open, so a half-typed question is still there afterwards. -->
+    <section class:hidden={tab !== 'conversation'} hidden={shown !== 'Conversation'} aria-label="Conversation">
       <div class="row">
         <label class="grow">
           Conversation

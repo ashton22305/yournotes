@@ -33,5 +33,6 @@ impl Api {
 
 pub fn router(state: Arc<Api>) -> Router {
     let notes = super::notes::routes(&state.limits);
-    super::content::routes().merge(super::chat::routes()).merge(notes).with_state(state)
+    let router = super::content::routes().merge(super::chat::routes()).merge(super::quizzes::routes());
+    router.merge(notes).with_state(state)
 }

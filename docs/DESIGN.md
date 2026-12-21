@@ -508,6 +508,8 @@ account
         |     +-- segment             text of one unit: page, slide, section or lines
         |     +-- chunk               a searchable passage, with its vector
         |     +-- job                 processing of this file
+        +-- quiz                      its material, questions and citations; has a job
+        |     +-- attempt             the choice made for each question
         +-- note                      a title and its current version
         |     +-- note_version        the text as saved; has chunks and a job like a file
         +-- conversation
@@ -582,18 +584,26 @@ removed after 30 days.
 
 | Table | Holds |
 |---|---|
-| `job` | file or note version, state, progress (parsed, chunks total, chunks embedded), failure and wait counts, next run time, lease, error |
+| `job` | file, note version or quiz, the model it was queued with, state, progress (parsed, chunks total, chunks embedded), failure and wait counts, next run time, lease, error |
 
 Section 10 describes the queue.
 
-Study tools have no tables yet. They are designed with build step 7.
+| Table | Holds |
+|---|---|
+| `quiz` | notebook, title, how many questions were asked for, status, error |
+| `quiz_material` | the files and notes it is made from |
+| `quiz_question` | number, text, options, which is right |
+| `quiz_citation` | as `citation`, for a question |
+| `quiz_attempt`, `quiz_response` | a sitting, and the option chosen for each question |
+
+Flashcards and study guides have no tables yet.
 
 ### Deletion
 
 | Deleted | Goes with it | Stays |
 |---|---|---|
-| File | stored file, pages, chunks, job | past answers; their citations lose the link |
-| Note | every version, chunks, jobs | past answers; their citations lose the link |
+| File | stored file, pages, chunks, job | past answers and quizzes; their citations lose the link |
+| Note | every version, chunks, jobs | past answers and quizzes; their citations lose the link |
 | Notebook | everything in it | nothing |
 | Conversation | its questions, answers and citations | files |
 | Model | its key | answers; a job using it fails |
@@ -633,6 +643,8 @@ changes go through database functions, each callable only by the role shown.
 | `renew_lease()` | worker | Extends by 2 minutes; called every 30 seconds |
 | `release_job(why)` | worker | `waiting`, `failed` or `shutdown`, below |
 | `ingest_start`, `ingest_publish`, `ingest_fail` | worker | File or note version and job states, together |
+| `create_quiz`, `delete_quiz` | api | Write a quiz, its material and its job together; delete it |
+| `quiz_passages`, `quiz_publish` | worker | Read the leased quiz's material; save its questions and finish the job |
 | `sweep()` | maintenance | Removes uploads with no activity for a while (a setting, default an hour), accounts deleted long enough ago, expired sessions, old usage records, replaced note versions no answer cites |
 | `waiting_jobs()` | maintenance | Jobs whose queue message may have been lost |
 
@@ -780,16 +792,14 @@ save, then show: answered | partial | not in your material
 
 ## 13. Study tools
 
-Not in the first pass. Their data model is not designed yet.
-
-Quizzes are built first, with multiple choice questions only. A question whose file or note is later
-deleted or changed is kept and marked, as an answer's citation is.
+Quizzes are built, with multiple choice questions only. Flashcards and study guides are not, and
+their data model is not designed yet.
 
 These are fixed sequences run by the worker, not model-driven tool loops.
 
 | Job | Sequence |
 |---|---|
-| Quiz | Divide the count across sections, draft, check quotes, verify answer and that only one option is correct, deduplicate, top up once, save |
+| Quiz | Divide the count across the material, draft, check quotes, verify the answer and that only one option is correct, deduplicate, top up once, save |
 | Flashcards | Same, for front and back |
 | Study guide | Process every passage in scope into cited bullets, verify, order and merge by bullet id without new prose, report coverage, save |
 
@@ -798,6 +808,33 @@ Study items follow the same rules for derived content, including the label.
 Return fewer items rather than invent them. A request such as "quiz me on lectures 3-5" may use one
 model call to fill a validated `{kind, source_ids, count, focus}` form, which the UI shows before
 code enqueues the job. The model has no tools.
+
+### Quizzes
+
+The student ticks ready files and notes (all are ticked to begin with) and says how many questions.
+
+1. The passages of the material are cut into consecutive parts, one per model call: enough parts for
+   5 questions each, and at least one for every file or note while there are questions enough. A part
+   too long for the model is thinned evenly across its length, not cut off at the end.
+2. Each call drafts questions with 4 options, the right one, and quoted citations.
+3. Code drops a question with the wrong number of options, two options alike, or a quote that is not
+   in the passage it names.
+4. A second call answers each question from the same passages **without being told the key**. A
+   question is kept only if it finds the marked option correct, no other, and shown by the cited
+   passages.
+5. A question sharing 0.8 of its words with one already kept is dropped.
+6. If there are too few, steps 1 to 5 run once more for the rest.
+7. The options are shuffled, and the database saves the questions, leaving out any citation whose file
+   or note has gone meanwhile, and any question left with none. A quiz with no question fails and says
+   why; one with fewer than asked for says so.
+
+Each attempt is kept, one choice per question, never changed. The right option and the sources are
+sent to the browser only for a question the attempt has answered. A question stays when its file or
+note is deleted or its note is edited, and is marked. A note version a question cites is kept like one
+an answer cites. Deleting a quiz deletes its attempts.
+
+A job reads only the material of its own quiz, through a database function; it cannot read or write
+the quiz tables. If the shared model's limit runs out the job waits.
 
 ## 14. HTTP routes
 
@@ -814,9 +851,10 @@ code enqueues the job. The model has no tools.
 | `GET /api/sources/{id}/text` | api | Second pass |
 | `GET POST /api/notebooks/{id}/notes` | api | Second pass |
 | `GET PATCH DELETE /api/notes/{id}`, `GET .../versions/{version}` | api | Second pass |
-| `POST /api/notebooks/{id}/study-items` (returns 202) | api | MVP |
-| `POST /api/study-items/{id}/attempts` | api | MVP |
-| `GET /api/study-items/{id}/export.md` | api | MVP |
+| `GET POST /api/notebooks/{id}/quizzes` (returns 202) | api | Third pass |
+| `GET DELETE /api/quizzes/{id}`, `POST .../attempts` | api | Third pass |
+| `GET /api/attempts/{id}`, `POST .../answers` | api | Third pass |
+| `GET /api/quizzes/{id}/export.md` | api | MVP |
 
 Errors are `{code, message, retryable}`. An id belonging to another user returns 404, like an id
 that does not exist.

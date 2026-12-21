@@ -790,6 +790,7 @@ async fn no_table_shows_one_user_another_users_rows() {
         exec_tx(&mut tx, &sql).await;
     }
     tx.commit().await.unwrap();
+    quiz_of(&w, &b, source).await;
 
     let tables: Vec<(String,)> = sqlx::query_as(
         "SELECT t.table_name FROM information_schema.tables t
@@ -1061,4 +1062,180 @@ async fn a_lease_reaches_only_the_model_its_job_was_queued_with() {
     mine.sort();
     assert_eq!(seen, mine);
     assert!(!seen.contains(&(theirs,)));
+}
+
+/// A published quiz of one question about a ready file, answered once. Returns the quiz.
+async fn quiz_of(w: &World, u: &User, source: Uuid) -> Uuid {
+    add_model(w, Some(u.id)).await;
+    exec(
+        &w.owner,
+        "UPDATE account a SET model_choice = 'own', chosen_endpoint = e.id FROM endpoint e
+        WHERE e.account_id = a.id",
+    )
+    .await;
+    let (quiz, _) = create_quiz(w, u, &[source], &[]).await.unwrap();
+    // The quiz's job is the one to claim.
+    exec(&w.owner, "DELETE FROM job WHERE quiz_id IS NULL").await;
+    let (lease, _) = claim(w).await.unwrap();
+    publish_quiz(w, &lease, &[question("page", source)]).await;
+    let mut tx = db::as_session(&w.api, &u.token).await.unwrap();
+    let (attempt,): (Uuid,) =
+        sqlx::query_as("INSERT INTO quiz_attempt (account_id, notebook_id, quiz_id) VALUES ($1, $2, $3) RETURNING id")
+            .bind(u.id)
+            .bind(u.notebook)
+            .bind(quiz)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO quiz_response (account_id, notebook_id, quiz_id, attempt_id, question_id, choice)
+         SELECT account_id, notebook_id, quiz_id, $1, id, 0 FROM quiz_question WHERE quiz_id = $2",
+    )
+    .bind(attempt)
+    .bind(quiz)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    quiz
+}
+
+async fn create_quiz(w: &World, u: &User, files: &[Uuid], notes: &[Uuid]) -> yournotes::error::Result<(Uuid, Uuid)> {
+    let mut tx = db::as_session(&w.api, &u.token).await?;
+    let made = sqlx::query_as("SELECT quiz_id, job_id FROM create_quiz($1, $2, $3, 3, 80, 'req')")
+        .bind(u.notebook)
+        .bind(files)
+        .bind(notes)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(made)
+}
+
+/// A question as the worker publishes it, citing page 1 of a file or the start of a note version.
+fn question(kind: &str, id: Uuid) -> serde_json::Value {
+    let cited = match kind {
+        "page" => serde_json::json!({"file": id, "version": null, "location": {"page": 1}}),
+        _ => serde_json::json!({"file": null, "version": id, "location": {"heading": null, "paragraph": 1}}),
+    };
+    serde_json::json!({"text": "Q?", "options": ["a", "b"], "correct": 1, "citations": [cited]})
+}
+
+async fn publish_quiz(w: &World, lease: &str, questions: &[serde_json::Value]) {
+    let mut tx = db::as_lease(&w.worker, lease).await.unwrap();
+    sqlx::query("SELECT quiz_publish($1, 'none passed')")
+        .bind(serde_json::json!(questions))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// The bodies of the passages a quiz lease can read.
+async fn passages_for(w: &World, lease: &str) -> Vec<Uuid> {
+    let mut tx = db::as_lease(&w.worker, lease).await.unwrap();
+    let found: Vec<(Uuid,)> = sqlx::query_as("SELECT doc FROM quiz_passages()").fetch_all(&mut *tx).await.unwrap();
+    found.into_iter().map(|(doc,)| doc).collect()
+}
+
+/// A user with a chosen model, one ready file and one ready note.
+async fn with_material(w: &World, name: &str, hash: u8) -> (User, Uuid, Uuid) {
+    let u = user(w, name).await;
+    let model = add_model(w, Some(u.id)).await;
+    let choose = format!("UPDATE account SET model_choice = 'own', chosen_endpoint = '{model}' WHERE id = '{}'", u.id);
+    exec(&w.owner, &choose).await;
+    let (source, _) = upload(w, &u, hash).await.unwrap();
+    let (lease, _) = claim(w).await.unwrap();
+    make_ready(w, &u, source, &lease).await;
+    let (note, _) = create_note(w, &u, "text").await.unwrap();
+    let version = current(w, note).await;
+    ready_note(w, &u, version).await;
+    (u, source, note)
+}
+
+#[tokio::test]
+async fn a_quiz_is_only_of_its_owners_ready_material() {
+    let w = world().await;
+    let (a, file, note) = with_material(&w, "a", 1).await;
+    let (b, b_file, b_note) = with_material(&w, "b", 2).await;
+    for (files, notes) in
+        [(vec![b_file], vec![]), (vec![], vec![b_note]), (vec![file, b_file], vec![]), (vec![], vec![])]
+    {
+        assert_eq!(create_quiz(&w, &a, &files, &notes).await.unwrap_err().code, Code::Invalid);
+    }
+    let into_b = User { id: a.id, token: a.token.clone(), notebook: b.notebook };
+    assert_eq!(create_quiz(&w, &into_b, &[file], &[]).await.unwrap_err().code, Code::NotFound);
+    let (waiting, _) = upload(&w, &a, 3).await.unwrap();
+    assert_eq!(create_quiz(&w, &a, &[waiting], &[]).await.unwrap_err().code, Code::Invalid);
+    exec(&w.owner, &format!("DELETE FROM source WHERE id = '{waiting}'")).await;
+    let (quiz, _) = create_quiz(&w, &b, &[b_file], &[b_note]).await.unwrap();
+    assert_eq!(call(&w, &a, "SELECT delete_quiz($1)", quiz).await.unwrap_err().code, Code::NotFound);
+    assert_eq!(count(&w, "SELECT count(*) FROM quiz").await, 1, "a refused quiz leaves nothing");
+
+    // Without a chosen model there is no quiz.
+    exec(&w.owner, "UPDATE account SET model_choice = 'shared', chosen_endpoint = NULL WHERE email = 'a'").await;
+    assert_eq!(create_quiz(&w, &a, &[file], &[note]).await.unwrap_err().code, Code::Conflict);
+    call(&w, &b, "SELECT delete_quiz($1)", quiz).await.unwrap();
+    assert_eq!(count(&w, "SELECT count(*) FROM job WHERE quiz_id IS NOT NULL").await, 0);
+}
+
+#[tokio::test]
+async fn a_quiz_lease_reads_its_own_material_and_publishes_only_what_it_can_cite() {
+    let w = world().await;
+    let (a, file, note) = with_material(&w, "a", 1).await;
+    let (_, b_file, _) = with_material(&w, "b", 2).await;
+    let version = current(&w, note).await;
+    let (quiz, job) = create_quiz(&w, &a, &[file], &[note]).await.unwrap();
+    let (lease, claimed) = claim(&w).await.unwrap();
+    assert_eq!(claimed, job);
+    assert_eq!(passages_for(&w, &lease).await, [file, version]);
+    assert_eq!(passages_for(&w, "forged").await, Vec::<Uuid>::new());
+    // Nothing else is opened to the lease.
+    let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
+    let (chunks,): (i64,) = sqlx::query_as("SELECT count(*) FROM chunk").fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(chunks, 0);
+    assert!(sqlx::query("SELECT * FROM quiz_question").execute(&mut *tx).await.is_err());
+    drop(tx);
+    let mut nowhere = question("page", file);
+    nowhere["citations"][0]["location"] = serde_json::json!({"page": 9});
+    let questions = [question("page", b_file), nowhere, question("page", file), question("note", version)];
+    publish_quiz(&w, &lease, &questions).await;
+    let numbers = "SELECT string_agg(number::text, ',' ORDER BY number) FROM quiz_question";
+    assert_eq!(one_text(&w, numbers).await, "1,2", "another's file and a place the file lacks are left out");
+    let titles = "SELECT string_agg(source_title, ',' ORDER BY source_title) FROM quiz_citation";
+    assert_eq!(one_text(&w, titles).await, "f.pdf,t");
+    let state = "SELECT q.status || ':' || j.state FROM quiz q JOIN job j ON j.quiz_id = q.id";
+    assert_eq!(one_text(&w, state).await, "ready:done");
+
+    // A version a question cites is kept when the note moves on.
+    save_note(&w, &a, note, "two").await.unwrap();
+    exec(&w.owner, "UPDATE note_version SET created_at = now() - interval '90 days'").await;
+    sqlx::query("SELECT sweep()").execute(&w.worker).await.unwrap();
+    assert_eq!(count(&w, &format!("SELECT count(*) FROM note_version WHERE id = '{version}'")).await, 1);
+    // Deleting the material keeps the question and the citation's name.
+    call(&w, &a, "SELECT delete_source($1)", file).await.unwrap();
+    call(&w, &a, "SELECT delete_note($1)", note).await.unwrap();
+    let left = "SELECT count(*) FROM quiz_citation WHERE source_id IS NULL AND note_version_id IS NULL";
+    assert_eq!(count(&w, left).await, 2);
+    call(&w, &a, "SELECT delete_notebook($1)", a.notebook).await.unwrap();
+    assert_eq!(count(&w, &format!("SELECT count(*) FROM quiz WHERE id = '{quiz}'")).await, 0);
+}
+
+#[tokio::test]
+async fn a_quiz_with_nothing_to_publish_or_no_worker_left_fails_in_words() {
+    let w = world().await;
+    let (a, file, _) = with_material(&w, "a", 1).await;
+    create_quiz(&w, &a, &[file], &[]).await.unwrap();
+    let (lease, _) = claim(&w).await.unwrap();
+    publish_quiz(&w, &lease, &[]).await;
+    let error = "SELECT status || ': ' || error FROM quiz";
+    assert_eq!(one_text(&w, error).await, "failed: none passed");
+    exec(&w.owner, "DELETE FROM quiz").await;
+    create_quiz(&w, &a, &[file], &[]).await.unwrap();
+    exec(&w.owner, "UPDATE job SET failures = 4 WHERE quiz_id IS NOT NULL").await;
+    let (lease, _) = claim(&w).await.unwrap();
+    let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
+    exec_tx(&mut tx, "SELECT release_job('failed')").await;
+    tx.commit().await.unwrap();
+    assert!(one_text(&w, error).await.starts_with("failed: This quiz couldn't be made"));
 }

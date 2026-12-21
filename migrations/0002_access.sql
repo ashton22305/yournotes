@@ -50,12 +50,15 @@ DECLARE t text;
 BEGIN
   FOREACH t IN ARRAY ARRAY['notebook', 'source', 'segment', 'chunk', 'conversation', 'message',
                            'citation', 'job', 'shared_usage', 'private_grant', 'endpoint',
-                           'note', 'note_version']
+                           'note', 'note_version', 'quiz', 'quiz_material', 'quiz_question',
+                           'quiz_citation', 'quiz_attempt', 'quiz_response']
   LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
   END LOOP;
   FOREACH t IN ARRAY ARRAY['notebook', 'source', 'segment', 'chunk', 'conversation', 'message',
-                           'citation', 'job', 'shared_usage', 'note', 'note_version']
+                           'citation', 'job', 'shared_usage', 'note', 'note_version', 'quiz',
+                           'quiz_material', 'quiz_question', 'quiz_citation', 'quiz_attempt',
+                           'quiz_response']
   LOOP
     EXECUTE format('CREATE POLICY own ON %I USING (account_id = (SELECT current_account()))', t);
   END LOOP;
@@ -122,11 +125,16 @@ GRANT SELECT, INSERT (account_id, notebook_id, message_id, number, source_id, no
   ON citation TO api;
 GRANT SELECT (id, account_id, context_tokens) ON endpoint TO api;
 
+-- Quizzes are made and published through functions below; the worker touches no quiz table.
+GRANT SELECT ON quiz, quiz_question, quiz_citation, quiz_attempt, quiz_response TO api;
+GRANT INSERT (account_id, notebook_id, quiz_id) ON quiz_attempt TO api;
+GRANT INSERT (account_id, notebook_id, quiz_id, attempt_id, question_id, choice) ON quiz_response TO api;
+
 GRANT SELECT, UPDATE (pages, media_type) ON source TO worker;
 GRANT SELECT, INSERT, DELETE ON segment TO worker;
 GRANT SELECT, DELETE, INSERT (account_id, notebook_id, source_id, note_version_id, seq, location, body),
   UPDATE (embedding, embedding_model) ON chunk TO worker;
-GRANT SELECT (id, account_id, notebook_id, source_id, note_version_id, failures, request_id, lease_hash, state,
+GRANT SELECT (id, account_id, notebook_id, source_id, note_version_id, quiz_id, failures, request_id, lease_hash, state,
               parsed, chunks_total, chunks_embedded)
   ON job TO worker;
 GRANT UPDATE (parsed, chunks_total, chunks_embedded) ON job TO worker;

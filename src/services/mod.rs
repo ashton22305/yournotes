@@ -10,4 +10,6 @@ pub mod model_client;
 pub mod notes;
 pub mod office;
 pub mod parser;
+pub mod quizzes;
 pub mod worker;
+mod worker_quiz;
