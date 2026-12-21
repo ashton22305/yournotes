@@ -43,7 +43,9 @@
 
   const states = { uploading: 'Uploading', queued: 'Waiting', processing: 'Reading', ready: 'Ready', failed: '' };
   const busy = $derived(notes.processing || files.some((f) => f.status === 'queued' || f.status === 'processing'));
-  const ready = $derived(notes.ready || files.some((f) => f.status === 'ready'));
+  /** An older copy of a link goes on being searched while a newer one is read. */
+  const searchable = (f: SourceFile) => f.status === 'ready' || !!f.link?.searchable;
+  const ready = $derived(notes.ready || files.some(searchable));
 
   async function loadFiles() {
     files = await api('GET', `/api/notebooks/${id}/sources`);

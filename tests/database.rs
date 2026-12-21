@@ -1164,3 +1164,15 @@ async fn a_link_goes_with_its_last_copy_and_a_duplicate_rule_spares_copies() {
     call(&w, &a, "SELECT delete_notebook($1)", a.notebook).await.unwrap();
     assert_eq!(count(&w, "SELECT count(*) FROM link").await, 0);
 }
+
+#[tokio::test]
+async fn a_cited_heading_cut_to_the_longest_kept_is_still_found_in_its_note() {
+    let w = world().await;
+    let found = "SELECT in_note($1, $2, $3)";
+    let cited = serde_json::json!({"heading": "abc", "paragraph": 1});
+    for (body, longest, expected) in [("# abcdef", 3, true), ("abcdef\n===", 3, true), ("# abcdef", 6, false)] {
+        let query = sqlx::query_as(found).bind(&cited).bind(body).bind(longest);
+        let (is_in,): (bool,) = query.fetch_one(&w.owner).await.unwrap();
+        assert_eq!(is_in, expected, "{body} {longest}");
+    }
+}

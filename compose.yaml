@@ -82,7 +82,14 @@ services:
       DATABASE_URL: postgres://api:${API_DB_PASSWORD:-}@postgres/yournotes
       GATEWAY_URL: http://172.30.14.250:8081
       FETCHER_URL: http://fetcher:8080
-    networks: [front, data, embed, models, fetch]
+      # Listens only on the network shared with the proxy, so the fetcher cannot reach it.
+      LISTEN: 172.30.10.250:8080
+    networks:
+      front: {ipv4_address: 172.30.10.250}
+      data: {}
+      embed: {}
+      models: {}
+      fetch: {}
     depends_on: *after
 
   gateway:

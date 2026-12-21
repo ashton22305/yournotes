@@ -27,7 +27,7 @@ admin account SELECT (blocked_at, created_at, deleted_at, email, entra_oid, id, 
 admin account UPDATE (blocked_at, deleted_at, quota_bytes)
 admin audit INSERT (action, admin_id, at, target_id)
 admin audit SELECT (action, admin_id, at, target_id)
-admin settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
+admin settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, heading_chars, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
 api account SELECT (email, id)
 api chunk SELECT (account_id, body, embedding, embedding_model, id, location, note_version_id, notebook_id, search, seq, source_id)
 api citation INSERT (account_id, location, message_id, note_version_id, notebook_id, number, source_id, source_title)
@@ -46,7 +46,7 @@ api notebook INSERT (account_id, name)
 api notebook SELECT (account_id, created_at, id, name)
 api notebook UPDATE (name)
 api segment SELECT (account_id, body, location, method, notebook_id, producer, source_id, unit)
-api settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
+api settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, heading_chars, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
 api source SELECT (account_id, created_at, error, id, label, link_id, media_type, notebook_id, pages, sha256, size_bytes, status, title, touched_at)
 api source UPDATE (label, title, touched_at)
 auth account INSERT (email, entra_oid)
@@ -54,14 +54,14 @@ auth account SELECT (blocked_at, chosen_endpoint, created_at, deleted_at, email,
 auth account UPDATE (email)
 auth session INSERT (account_id, expires_at, is_admin, token_hash)
 auth session SELECT (account_id, expires_at, is_admin, signed_in_at, token_hash)
-auth settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
+auth settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, heading_chars, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
 gateway account SELECT (chosen_endpoint, id, model_choice)
 gateway account UPDATE (chosen_endpoint, model_choice)
 gateway endpoint INSERT (account_id, base_url, context_tokens, id, key_cipher, key_version, model, name, reasoning, vision)
 gateway endpoint SELECT (account_id, base_url, context_tokens, created_at, id, key_cipher, key_version, model, name, reasoning, revision, vision)
 gateway endpoint UPDATE (base_url, context_tokens, key_cipher, key_version, model, name, reasoning, revision, vision)
 gateway private_grant SELECT (account_id, host, port)
-gateway settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
+gateway settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, heading_chars, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
 gateway shared_usage INSERT (account_id, tokens)
 gateway shared_usage SELECT (account_id, id, tokens, used_at)
 worker chunk INSERT (account_id, body, location, note_version_id, notebook_id, seq, source_id)
@@ -73,7 +73,7 @@ worker job UPDATE (chunks_embedded, chunks_total, parsed)
 worker note_version SELECT (account_id, body, created_at, error, id, note_id, notebook_id, number, ready)
 worker segment INSERT (account_id, body, location, method, notebook_id, producer, source_id, unit)
 worker segment SELECT (account_id, body, location, method, notebook_id, producer, source_id, unit)
-worker settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
+worker settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, heading_chars, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
 worker source SELECT (account_id, created_at, error, id, label, link_id, media_type, notebook_id, pages, sha256, size_bytes, status, title, touched_at)
 worker source UPDATE (media_type, pages)
 
@@ -185,7 +185,7 @@ ingest_start() definer=true [worker]
 inner_product(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
 inner_product(sparsevec,sparsevec) definer=false [admin, api, auth, gateway, worker]
 inner_product(vector,vector) definer=false [admin, api, auth, gateway, worker]
-in_note(jsonb,text) definer=false []
+in_note(jsonb,text,integer) definer=false []
 is_count(jsonb) definer=false [api, worker]
 is_location(jsonb) definer=false [api, worker]
 is_recent_admin() definer=true [admin, api, auth, gateway, worker]

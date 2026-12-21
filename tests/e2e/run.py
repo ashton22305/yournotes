@@ -411,7 +411,7 @@ def main():
         probe = f"timeout 3 bash -c '</dev/tcp/{target}' 2>/dev/null && echo yes || echo no"
         return compose("exec", "-T", service, "bash", "-c", probe).stdout.strip() == "yes"
 
-    for target in ["postgres/5432", "azurite/10000", "172.30.14.250/8081", "api/8080", "gateway/8080", "parser/8080"]:
+    for target in ["postgres/5432", "azurite/10000", "172.30.14.250/8081", "api/8080", "172.30.10.250/8080", "gateway/8080", "parser/8080"]:
         check(not reaches("fetcher", target), f"the fetcher reached {target}")
     check(reaches("api", "fetcher/8080") and not reaches("worker", "fetcher/8080"), "only the api asks the fetcher")
     step("the fetcher cannot reach the database, file store or another service")

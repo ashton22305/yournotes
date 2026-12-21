@@ -274,9 +274,17 @@ async fn set_page(State(f): State<Arc<Fake>>, Path(name): Path<String>, body: By
     StatusCode::NO_CONTENT
 }
 
-/// A PDF by its name, and otherwise a web page.
+/// A PDF by its name, and otherwise a web page, in the old Cyrillic set if the name says so. A name
+/// with `slow` in it is slow to answer.
 async fn page(State(f): State<Arc<Fake>>, Path(name): Path<String>) -> Response {
-    let said = if name.ends_with(".pdf") { "application/pdf" } else { "text/html; charset=utf-8" };
+    if name.contains("slow") {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    let said = match name.rsplit('.').next() {
+        Some("pdf") => "application/pdf",
+        Some("koi8") => "text/html; charset=koi8-r",
+        _ => "text/html; charset=utf-8",
+    };
     match held(&f.pages).get(&name) {
         Some(body) => ([(CONTENT_TYPE, said)], body.clone()).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),

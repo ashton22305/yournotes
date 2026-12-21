@@ -37,10 +37,11 @@ CREATE TABLE settings (
   upload_abandon_seconds integer NOT NULL,
   deletion_days integer NOT NULL,
   usage_keep_days integer NOT NULL,
-  note_version_keep_days integer NOT NULL
+  note_version_keep_days integer NOT NULL,
+  heading_chars integer NOT NULL
 );
 -- Placeholders: `migrate` replaces every value from the configuration file.
-INSERT INTO settings VALUES (true, 2147483648, 104857600, 2, 2, 120, 5, 3600, 5, 300, 32, 3600, 30, 2, 30);
+INSERT INTO settings VALUES (true, 2147483648, 104857600, 2, 2, 120, 5, 3600, 5, 300, 32, 3600, 30, 2, 30, 200);
 
 -- ---- accounts and models
 

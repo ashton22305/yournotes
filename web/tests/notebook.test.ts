@@ -113,8 +113,8 @@ describe('a notebook: files', () => {
 describe('a notebook: links', () => {
   const ADD = 'POST /api/notebooks/n/links';
   const REFRESH = 'POST /api/links/l/refresh';
-  const linked = (over = {}) =>
-    file('w', { title: 'x.example/a', type: 'text/html', link: { id: 'l', url: 'https://x.example/a' }, ...over });
+  const linked = (over = {}) => file('w', { title: 'x.example/a', type: 'text/html', link: kept(), ...over });
+  const kept = (over = {}) => ({ id: 'l', url: 'https://x.example/a', error: null, searchable: false, ...over });
   const address = () => screen.getByLabelText('Link to a page or file');
   const refreshing = () => screen.getByRole('button', { name: 'Refresh' });
 
@@ -154,6 +154,23 @@ describe('a notebook: links', () => {
     await shown('Damaged.');
     expect(screen.getByRole('link', { name: 'x.example/a' }).getAttribute('href')).toBe('/api/sources/w/original');
     expect(refreshing().hasAttribute('disabled')).toBe(false);
+  });
+});
+
+describe('a notebook: a link with an older copy', () => {
+  const kept = { id: 'l', url: 'https://x.example/a', newer: false };
+
+  it('says why the last refresh failed beside the copy that is kept', async () => {
+    const link = { ...kept, error: 'No text was found.', searchable: true };
+    open({ 'GET /api/notebooks/n/sources': [file('w', { title: 'x.example/a', link })] });
+    await shown('The last refresh failed: No text was found.');
+  });
+
+  it('can be asked about while a newer copy is read', async () => {
+    const link = { ...kept, error: null, searchable: true };
+    open({ 'GET /api/notebooks/n/sources': [file('w', { title: 'x.example/a', status: 'queued', link })] });
+    await askable();
+    expect(gone('The last refresh failed')).toBe(true);
   });
 });
 

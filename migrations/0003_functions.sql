@@ -190,8 +190,9 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp 
 DECLARE uid uuid := public.caller(); last public.source; created uuid;
 BEGIN
   PERFORM 1 FROM public.user_lock WHERE account_id = uid FOR UPDATE;
+  -- A copy that could not be read hands nothing on while another can.
   SELECT * INTO last FROM public.source WHERE link_id = p_link AND account_id = uid
-  ORDER BY created_at DESC LIMIT 1;
+  ORDER BY status = 'failed', created_at DESC LIMIT 1;
   IF NOT FOUND THEN RAISE EXCEPTION 'no such link' USING ERRCODE = 'YN007'; END IF;
   IF EXISTS (SELECT 1 FROM public.source WHERE link_id = p_link
              AND status IN ('uploading', 'queued', 'processing')) THEN
@@ -213,6 +214,8 @@ BEGIN
   SELECT * INTO src FROM public.source s
   WHERE s.id = p_source AND s.account_id = uid AND s.status = 'uploading' AND s.link_id IS NOT NULL;
   IF NOT FOUND THEN RAISE EXCEPTION 'no such upload' USING ERRCODE = 'YN007'; END IF;
+  -- A copy that could not be read was never cited.
+  DELETE FROM public.source s WHERE s.link_id = src.link_id AND s.status = 'failed';
   SELECT * INTO last FROM public.source s WHERE s.link_id = src.link_id AND s.id <> src.id
   ORDER BY s.created_at DESC LIMIT 1;
   IF last.status = 'ready' AND last.sha256 = p_sha256 THEN
@@ -220,8 +223,6 @@ BEGIN
     source_id := last.id;
     RETURN;
   END IF;
-  -- A copy that could not be read was never cited.
-  DELETE FROM public.source s WHERE s.link_id = src.link_id AND s.status = 'failed';
   UPDATE public.source s SET media_type = p_media_type WHERE s.id = src.id;
   job_id := public.finish_upload(src.id, p_sha256, p_size, p_request);
   source_id := src.id;
@@ -311,13 +312,15 @@ $$;
 CREATE FUNCTION line_count(body text) RETURNS integer LANGUAGE sql IMMUTABLE AS
   $$ SELECT length(body) - length(replace(body, E'\n', '')) + 1 $$;
 
--- A note's text has no units stored, so a section is looked for in the text itself.
-CREATE FUNCTION in_note(cited jsonb, body text) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+-- A note's text has no units stored, so a section is looked for in the text itself. A cited heading
+-- is cut to the longest a location holds.
+CREATE FUNCTION in_note(cited jsonb, body text, heading_chars integer) RETURNS boolean
+LANGUAGE sql IMMUTABLE AS $$
   SELECT coalesce((cited ->> 'paragraph')::int <= line_count(body) AND (
     cited -> 'heading' = 'null'::jsonb OR EXISTS (
       SELECT 1 FROM regexp_split_to_table(body, E'\n') AS line
-      WHERE cited ->> 'heading' IN (regexp_replace(line, '^\s+|\s+$', '', 'g'),
-                                    regexp_replace(line, '^#+\s+|\s+$', '', 'g')))), false)
+      WHERE cited ->> 'heading' IN (left(regexp_replace(line, '^\s+|\s+$', '', 'g'), heading_chars),
+                                    left(regexp_replace(line, '^#+\s+|\s+$', '', 'g'), heading_chars)))), false)
 $$;
 
 CREATE FUNCTION cited_file(c citation) RETURNS text
@@ -336,7 +339,7 @@ CREATE FUNCTION cited_note(c citation) RETURNS text
 LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
   SELECT n.title FROM public.note_version v JOIN public.note n ON n.id = v.note_id
   WHERE v.id = c.note_version_id AND v.notebook_id = c.notebook_id AND v.account_id = c.account_id
-    AND v.ready AND public.in_note(c.location, v.body)
+    AND v.ready AND public.in_note(c.location, v.body, (SELECT heading_chars FROM public.settings))
   FOR KEY SHARE OF v
 $$;
 

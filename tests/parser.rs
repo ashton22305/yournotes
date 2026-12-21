@@ -59,7 +59,15 @@ async fn a_file_with_more_pages_than_allowed_is_refused_with_a_reason() {
 
 fn rules() -> Rules {
     let office = OfficeLimits { max_entries: 100, max_unpacked_bytes: 10_000_000, max_ratio: 100 };
-    Rules { max_pages: 100, max_text_bytes: 1_000_000, text_unit_lines: 60, flags: FLAGS, office }
+    Rules {
+        max_pages: 100,
+        max_text_bytes: 1_000_000,
+        text_unit_lines: 60,
+        flags: FLAGS,
+        office,
+        max_heading_chars: 200,
+        max_tag_bytes: 500_000,
+    }
 }
 
 fn shown(media_type: &str, file: &[u8]) -> Vec<(String, String)> {

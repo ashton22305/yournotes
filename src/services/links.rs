@@ -70,7 +70,8 @@ async fn fetch_into(app: &Api, token: &str, id: Uuid, url: &str) -> Result<(Opti
     let started = Started::read(request, stall).await.map_err(|_| Error::invalid(BROKEN_OFF))?;
     let media_type = crate::media::of_link(&path, &said, &started.start).ok_or_else(|| Error::invalid(NOT_READ))?;
     let mut incoming = Incoming::new(app, token, id, max_bytes(&app.limits, media_type));
-    incoming.link_type = Some(media_type);
+    let page = media_type == crate::media::HTML;
+    incoming.link_type = Some(if page { crate::media::page_type(&said) } else { media_type.to_owned() });
     incoming.receive(started).await.map_err(of_a_link)
 }
 
@@ -82,6 +83,11 @@ async fn save(app: &Api, token: &str, id: Uuid, url: &str) -> Result<(StatusCode
     }
     let (job, view) = result?;
     Ok((queued(app, job, view.id).await, Json(view)))
+}
+
+/// Runs `work` to its end even if the request is given up, so that no upload is left half open.
+async fn finished<T: Send + 'static>(work: impl Future<Output = Result<T>> + Send + 'static) -> Result<T> {
+    crate::log::detached(work).await.map_err(Error::internal)?
 }
 
 /// Records the link and opens the upload for its first copy, before anything is fetched.
@@ -102,8 +108,11 @@ async fn add(
     Body(body): Body<NewLink>,
 ) -> Result<(StatusCode, Json<FileView>)> {
     let url = checked(&body.url, app.limits.max_url_chars)?;
-    let id = start(&app, &token, notebook, &url).await?;
-    save(&app, &token, id, url.as_str()).await
+    finished(async move {
+        let id = start(&app, &token, notebook, &url).await?;
+        save(&app, &token, id, url.as_str()).await
+    })
+    .await
 }
 
 /// Opens the upload for a link's next copy: its id, and the address to fetch.
@@ -121,8 +130,11 @@ async fn refresh(
     Session(token): Session,
     Path(link): Path<Uuid>,
 ) -> Result<(StatusCode, Json<FileView>)> {
-    let (id, url) = restart(&app, &token, link).await?;
-    save(&app, &token, id, &url).await
+    finished(async move {
+        let (id, url) = restart(&app, &token, link).await?;
+        save(&app, &token, id, &url).await
+    })
+    .await
 }
 
 #[cfg(test)]

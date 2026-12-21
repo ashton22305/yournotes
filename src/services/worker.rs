@@ -183,7 +183,8 @@ impl Worker {
         let mut tx = db::as_lease(&self.db, lease).await?;
         let find = "SELECT body FROM note_version WHERE id = $1";
         let (body,): (String,) = sqlx::query_as(find).bind(version).fetch_one(&mut *tx).await?;
-        Ok(parsing::Parsed { producer: "note".into(), units: crate::units::markdown(&body), media_type: None })
+        let units = crate::units::markdown(&body, self.limits.max_heading_chars);
+        Ok(parsing::Parsed { producer: "note".into(), units, media_type: None })
     }
 
     async fn read_file(&self, lease: &str, source: Uuid) -> Result<parsing::Parsed> {

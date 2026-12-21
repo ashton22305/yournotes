@@ -50,7 +50,8 @@ sentence and a link to Settings.
 - Beside "Add file", one box for a web address and "Add link". While it is fetched, "Fetching".
 - A link sits in the file list as its latest saved copy, with "Original page" and "Refresh". A web
   page opens as its saved text; a linked file opens like an upload.
-- When a refresh finds nothing new, say "No change since it was saved."
+- When a refresh finds nothing new, say "No change since it was saved." When a new copy could not be
+  read, the earlier one stays, with "The last refresh failed:" and the reason.
 - A citation opens the copy it used, which says when it was saved and whether a newer copy exists.
 
 ## Never

@@ -831,7 +831,11 @@ async fn a_link_is_read_cited_refreshed_and_its_old_copy_still_opens() {
     let url = set_page(&s, "cells", PAGE).await;
     let added = student.ok("POST", &at.links, Some(json!({"url": format!("{url}#top")})), 202).await;
     let (first, link) = (id(&added), id(&added["link"]));
-    assert_eq!(added["link"], json!({"id": link, "url": url, "newer": false}), "{added}");
+    assert_eq!(
+        added["link"],
+        json!({"id": link, "url": url, "newer": false, "error": null, "searchable": false}),
+        "{added}"
+    );
     assert_eq!((&added["type"], &added["status"]), (&json!("text/html"), &json!("queued")));
     assert_eq!(added["title"], url.strip_prefix("http://").unwrap());
     student.ok("POST", &at.links, Some(json!({"url": url})), 409).await;
@@ -928,4 +932,58 @@ async fn a_link_that_cannot_be_fetched_leaves_nothing_and_files_are_read_as_uplo
     let refresh = format!("/api/links/{}/refresh", id(&page["link"]));
     student.ok("POST", &refresh, None, 202).await;
     assert_eq!(student.ok("GET", &at.sources, None, 200).await.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_refresh_that_cannot_be_read_replaces_nothing() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let at = linked(student).await;
+    let url = set_page(&s, "cells", PAGE).await;
+    let added = student.ok("POST", &at.links, Some(json!({"url": url})), 202).await;
+    let (first, refresh) = (id(&added), format!("/api/links/{}/refresh", id(&added["link"])));
+    process(&s).await;
+    set_page(&s, "cells", b"<div id=app></div>").await;
+    let empty = student.ok("POST", &refresh, None, 202).await;
+    // The copy that was read goes on being searched while the new one waits.
+    assert_eq!(empty["link"]["searchable"], true, "{empty}");
+    process(&s).await;
+    let listed = student.ok("GET", &at.sources, None, 200).await;
+    assert_eq!((listed.as_array().unwrap().len(), id(&listed[0])), (1, first.clone()), "{listed}");
+    assert_eq!((&listed[0]["status"], &listed[0]["link"]["newer"]), (&json!("ready"), &json!(false)));
+    assert!(listed[0]["link"]["error"].as_str().unwrap().starts_with("No text was found"), "{listed}");
+    let path = format!("/api/notebooks/{}/conversations", at.notebook);
+    let conversation = id(&student.ok("POST", &path, None, 201).await);
+    assert_eq!(ask_for_citation(student, &conversation, WHERE).await["file"], first.as_str());
+
+    // As it was again, the failed copy goes and nothing else is kept.
+    set_page(&s, "cells", PAGE).await;
+    assert_eq!(id(&student.ok("POST", &refresh, None, 200).await), first);
+    let listed = student.ok("GET", &at.sources, None, 200).await;
+    assert_eq!(listed[0]["link"]["error"], Value::Null, "{listed}");
+    let (copies,): (i64,) = sqlx::query_as("SELECT count(*) FROM source").fetch_one(&s.w.owner).await.unwrap();
+    assert_eq!(copies, 1);
+}
+
+#[tokio::test]
+async fn a_link_given_up_on_is_still_saved_and_a_page_is_read_in_the_character_set_named_for_it() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let at = linked(student).await;
+    let url = set_page(&s, "slow.koi8", b"<p>\xc1\xc2\xd7</p>").await;
+    let asked = student.ok("POST", &at.links, Some(json!({"url": url})), 202);
+    assert!(tokio::time::timeout(Duration::from_millis(500), asked).await.is_err());
+    let mut file = Value::Null;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        file = student.ok("GET", &at.sources, None, 200).await[0].clone();
+        if file["status"] == "queued" {
+            break;
+        }
+    }
+    assert_eq!((&file["status"], &file["type"]), (&json!("queued"), &json!("text/html")), "{file}");
+    process(&s).await;
+    assert_eq!(text_of(student, &id(&file)).await, "аб\u{432}\n");
 }

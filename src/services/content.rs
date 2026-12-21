@@ -165,12 +165,15 @@ struct Progress {
     chunks_embedded: i32,
 }
 
-/// The link a saved copy came from, and whether a later copy of it has been saved.
+/// The link a saved copy came from: whether a later copy has been saved, why the last refresh failed,
+/// and whether any copy of it can be searched.
 #[derive(Serialize)]
 struct Linked {
     id: Uuid,
     url: String,
     newer: bool,
+    error: Option<String>,
+    searchable: bool,
 }
 
 #[derive(Serialize)]
@@ -209,6 +212,8 @@ struct FileRow {
     link_id: Option<Uuid>,
     url: Option<String>,
     newer: bool,
+    refresh_error: Option<String>,
+    searchable: bool,
 }
 
 impl From<FileRow> for FileView {
@@ -218,21 +223,38 @@ impl From<FileRow> for FileView {
             notebook: r.notebook_id,
             title: r.title,
             label: r.label,
-            media_type: r.media_type,
+            media_type: media::split_charset(&r.media_type).0.to_owned(),
             size: r.size_bytes,
             status: r.status,
             progress: Progress { parsed: r.parsed, chunks_total: r.chunks_total, chunks_embedded: r.chunks_embedded },
             error: r.error,
             pages: r.pages,
             created: r.created_at,
-            link: r.link_id.zip(r.url).map(|(id, url)| Linked { id, url, newer: r.newer }),
+            link: r.link_id.zip(r.url).map(|(id, url)| Linked {
+                id,
+                url,
+                newer: r.newer,
+                error: r.refresh_error,
+                searchable: r.searchable,
+            }),
         }
     }
 }
 
-/// A later copy of the same link, once it has arrived.
+/// A later copy of the same link, once it has arrived. One that could not be read replaces nothing.
 const NEWER: &str = "EXISTS (SELECT 1 FROM source n WHERE n.link_id = s.link_id
-    AND n.created_at > s.created_at AND n.status <> 'uploading')";
+    AND n.created_at > s.created_at AND n.status NOT IN ('uploading', 'failed'))";
+
+/// A copy that could not be read, of a link with one that is read or being read.
+const PASSED_OVER: &str = "(s.status = 'failed' AND EXISTS (SELECT 1 FROM source n
+    WHERE n.link_id = s.link_id AND n.status IN ('queued', 'processing', 'ready')))";
+
+/// Why the link's last refresh failed, and whether any of its copies can be searched.
+const OF_THE_LINK: &str = "(SELECT n.error FROM source n WHERE n.link_id = s.link_id
+        AND n.created_at > s.created_at AND n.status = 'failed'
+        ORDER BY n.created_at DESC LIMIT 1) AS refresh_error,
+    EXISTS (SELECT 1 FROM source n JOIN chunk c ON c.source_id = n.id
+        WHERE n.link_id = s.link_id AND n.status = 'ready') AS searchable";
 
 const FILE: &str = "SELECT s.id, s.notebook_id, s.title, s.label, s.media_type, s.size_bytes, s.status, s.error,
     s.pages, coalesce(j.parsed, false) AS parsed, coalesce(j.chunks_total, 0) AS chunks_total,
@@ -240,7 +262,7 @@ const FILE: &str = "SELECT s.id, s.notebook_id, s.title, s.label, s.media_type, 
 const FROM: &str = "FROM source s LEFT JOIN job j ON j.source_id = s.id LEFT JOIN link l ON l.id = s.link_id";
 
 fn files_where(condition: &str) -> String {
-    format!("{FILE}, {NEWER} AS newer {FROM} WHERE {condition}")
+    format!("{FILE}, {NEWER} AS newer, {OF_THE_LINK} {FROM} WHERE {condition}")
 }
 
 pub(super) async fn read_file(tx: &mut Tx, id: Uuid) -> Result<FileView> {
@@ -264,7 +286,8 @@ async fn list_files(
     app.signed_in(&mut tx).await?;
     find_notebook(&mut tx, notebook).await?;
     // A link is listed once, as its latest copy, where it was added.
-    let listed = files_where(&format!("s.notebook_id = $1 AND s.status <> 'uploading' AND NOT {NEWER}"));
+    let listed =
+        files_where(&format!("s.notebook_id = $1 AND s.status <> 'uploading' AND NOT {NEWER} AND NOT {PASSED_OVER}"));
     let sql = sqlx::AssertSqlSafe(format!("{listed} ORDER BY coalesce(l.created_at, s.created_at)"));
     let rows: Vec<FileRow> = sqlx::query_as(sql).bind(notebook).fetch_all(&mut *tx).await?;
     Ok(Json(rows.into_iter().map(FileView::from).collect()))
@@ -447,7 +470,7 @@ pub(super) struct Incoming<'a> {
     blocks: u32,
     last_touch: std::time::Instant,
     /// For a fetched link: the type it turned out to be.
-    pub(super) link_type: Option<&'static str>,
+    pub(super) link_type: Option<String>,
 }
 
 impl<'a> Incoming<'a> {
@@ -521,7 +544,7 @@ impl<'a> Incoming<'a> {
     async fn record(&self, tx: &mut Tx) -> Result<(Option<Uuid>, Uuid)> {
         let hash = self.hash.clone().finalize().to_vec();
         let (size, request) = (self.size as i64, crate::log::request_id());
-        let Some(media_type) = self.link_type else {
+        let Some(media_type) = self.link_type.as_deref() else {
             let finish = "SELECT finish_upload($1, $2, $3, $4)";
             let query = sqlx::query_as(finish).bind(self.id).bind(hash).bind(size).bind(request);
             let (job,): (Uuid,) = query.fetch_one(&mut **tx).await?;

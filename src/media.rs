@@ -70,6 +70,25 @@ pub fn of_link(path: &str, content_type: &str, start: &[u8]) -> Option<&'static 
     }
 }
 
+/// A web page's stored type: with the character set the server named for it, if it is a known one.
+pub fn page_type(content_type: &str) -> String {
+    let parameters = content_type.split(';').skip(1).filter_map(|p| p.split_once('='));
+    let mut charsets = parameters.filter(|(name, _)| name.trim().eq_ignore_ascii_case("charset"));
+    let label = charsets.next().map(|(_, value)| value.trim().trim_matches('"'));
+    match label.and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes())) {
+        Some(encoding) => format!("{HTML};charset={}", encoding.name()),
+        None => HTML.to_owned(),
+    }
+}
+
+/// A stored type as its essence and the character set kept with it.
+pub fn split_charset(media_type: &str) -> (&str, Option<&str>) {
+    match media_type.split_once(";charset=") {
+        Some((essence, charset)) => (essence, Some(charset)),
+        None => (media_type, None),
+    }
+}
+
 /// The name a download is offered under: the title, with the type's extension if it was renamed
 /// without it.
 pub fn download_name(title: &str, media_type: &str) -> String {
@@ -143,6 +162,17 @@ mod tests {
             assert_eq!(of_link(path, said, start), expected, "{path} {said}");
         }
         assert_eq!(download_name("x.example/a", HTML), "x.example/a.html");
+    }
+
+    #[test]
+    fn a_page_keeps_the_character_set_named_for_it_if_it_is_a_known_one() {
+        let kept = page_type(r#"text/html; boundary=x; Charset="koi8-r""#);
+        assert_eq!(kept, "text/html;charset=KOI8-R");
+        assert_eq!(split_charset(&kept), (HTML, Some("KOI8-R")));
+        for said in ["text/html", "text/html; charset=nonsense", "text/html; level=1"] {
+            assert_eq!(page_type(said), HTML, "{said}");
+        }
+        assert_eq!(split_charset(HTML), (HTML, None));
     }
 
     #[test]

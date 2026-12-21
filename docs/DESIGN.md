@@ -289,7 +289,8 @@ The only service that reads model keys or connects to a model. It has two listen
 
 - **Does:** takes a URL from the api and passes back what is there.
 - **Isolation:** it reaches the internet, and has no database access, storage access or keys. It
-  cannot reach any other service: only the api reaches it.
+  cannot reach any other service: only the api reaches it, and the api listens only on the network it
+  shares with the proxy.
 - **Addresses:** the gateway's checks (section 8), on every hop, except that a public page may be plain
   `http`, since nothing secret is sent. There are no grants: no student can fetch a private address.
   It follows a few redirects (a setting, 5), sends no cookies and uses no proxy.
@@ -539,7 +540,7 @@ account
 
 The model will never write in the sources area. Saved answers are not part of this design.
 
-Answers draw on sources and notes. Links are not built.
+Answers draw on sources and notes.
 
 ### Accounts and models
 
@@ -703,7 +704,8 @@ parse ----------------- worker -> parser
   has to finish within Azure's 240 seconds. The file never goes to the file store directly.
 - **Links:** the api has the `fetcher` bring what a URL points to and stores it through the upload
   path, so size, quota, jobs and citations are those of a file. A copy is saved, answers cite that
-  copy, and it changes only when the user asks for a refresh, which saves a new copy. Once the new
+  copy, and it changes only when the user asks for a refresh, which saves a new copy. A new copy that
+  cannot be read replaces nothing. Once the new
   copy is ready it alone is searched; a copy a saved answer cites is kept. A web page is tokenized
   (`html5ever`, with no tree built and nothing run) in the parser's sandbox and cut at its headings,
   like Markdown. Its images are not read. A link to a supported file is read as that file.

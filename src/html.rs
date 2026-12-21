@@ -8,7 +8,7 @@ use html5ever::TokenizerResult;
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::tokenizer::states::RawKind;
 use html5ever::tokenizer::{Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 /// Elements whose content is not part of what the page says: code, menus, controls and asides.
 const LEFT_OUT: &[&str] = &[
@@ -43,6 +43,15 @@ const BLOCKS: &[&str] = &[
     "body",
 ];
 
+/// What bounds the reading of a page.
+#[derive(Clone, Copy)]
+pub struct Caps {
+    pub heading_chars: usize,
+    /// Roughly the longest one tag or comment may be. The tokenizer looks through a tag's attributes
+    /// for each new one, so the time a tag takes grows with the square of its length.
+    pub tag_bytes: usize,
+}
+
 /// How the tokenizer must read what is inside an element, where that is not as markup.
 fn raw_kind(name: &str) -> Option<RawKind> {
     match name {
@@ -65,6 +74,7 @@ struct Page {
     /// The left-out element being passed over, and how many of its name are open.
     left_out: Option<(String, usize)>,
     preformatted: usize,
+    heading_chars: usize,
     in_heading: bool,
     /// The paragraph being gathered.
     block: String,
@@ -113,9 +123,18 @@ impl Page {
         }
         let title = tidy(&std::mem::take(&mut self.block)).replace('\n', " ");
         if !title.is_empty() {
-            self.end_section();
-            self.heading = Some(title);
+            self.begin_section(title);
         }
+    }
+
+    /// A heading too long to name a section is cut to name it, and kept whole as its first paragraph.
+    fn begin_section(&mut self, title: String) {
+        self.end_section();
+        let short: String = title.chars().take(self.heading_chars).collect();
+        if short != title {
+            self.paragraphs.push(title);
+        }
+        self.heading = Some(short);
     }
 
     /// Counts the elements of the left-out one's name, until the last of them closes.
@@ -187,20 +206,28 @@ impl Page {
         // A heading never closed is text like any other.
         self.in_heading = false;
         self.end_section();
-        number_on(&mut self.units);
+        number_on(&mut self.units, self.heading_chars);
         self.units
     }
 }
 
-struct Sink(RefCell<Page>);
+struct Sink {
+    page: RefCell<Page>,
+    /// Set by anything the tokenizer finishes, to tell when it is held up inside one tag.
+    emitted: Cell<bool>,
+}
 
 impl TokenSink for Sink {
     type Handle = ();
 
     fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
+        // An error is told of from inside a tag.
+        if !matches!(token, Token::ParseError(_)) {
+            self.emitted.set(true);
+        }
         match token {
-            Token::TagToken(tag) => return self.0.borrow_mut().tag(&tag),
-            Token::CharacterTokens(text) => self.0.borrow_mut().text(&text),
+            Token::TagToken(tag) => return self.page.borrow_mut().tag(&tag),
+            Token::CharacterTokens(text) => self.page.borrow_mut().text(&text),
             _ => {}
         }
         TokenSinkResult::Continue
@@ -217,25 +244,50 @@ fn declared(bytes: &[u8]) -> Option<&'static Encoding> {
     Encoding::for_label(label)
 }
 
-/// The page as text. A byte-order mark decides; then bytes that are UTF-8 are read as it; then what
-/// the page says of itself; and otherwise the old Western set, as browsers do.
-fn decode(bytes: &[u8]) -> String {
-    let utf8 = std::str::from_utf8(bytes).is_ok();
-    let encoding = if utf8 { UTF_8 } else { declared(bytes).unwrap_or(WINDOWS_1252) };
-    encoding.decode(bytes).0.into_owned()
+/// The page as text. A byte-order mark decides; then the character set the server named; then bytes
+/// that are UTF-8 are read as it; then what the page says of itself; and otherwise the old Western
+/// set, as browsers do.
+fn decode(bytes: &[u8], named: Option<&str>) -> String {
+    let guessed = || match std::str::from_utf8(bytes) {
+        Ok(_) => UTF_8,
+        Err(_) => declared(bytes).unwrap_or(WINDOWS_1252),
+    };
+    let named = named.and_then(|label| Encoding::for_label(label.as_bytes()));
+    named.unwrap_or_else(guessed).decode(bytes).0.into_owned()
+}
+
+/// Feeds the page a piece at a time, and gives up when the tokenizer finishes nothing for more than
+/// `tag_bytes`.
+fn tokenize(tokenizer: &Tokenizer<Sink>, text: &str, tag_bytes: usize) -> Result<(), String> {
+    let input = BufferQueue::default();
+    let (mut rest, mut held) = (text, 0);
+    while !rest.is_empty() {
+        let (piece, left) = rest.split_at(rest.ceil_char_boundary((tag_bytes / 2).max(1)));
+        rest = left;
+        tokenizer.sink.emitted.set(false);
+        input.push_back(piece.into());
+        // It stops only for a script to run, which none is asked to.
+        while let TokenizerResult::Script(()) = tokenizer.feed(&input) {}
+        held = if tokenizer.sink.emitted.get() { 0 } else { held + piece.len() };
+        if held > tag_bytes {
+            return Err(TOO_TANGLED.to_owned());
+        }
+    }
+    tokenizer.end();
+    Ok(())
 }
 
 const NO_TEXT: &str = "No text was found on that page. A page that needs JavaScript to show its text can't be read.";
+const TOO_TANGLED: &str = "That page has a tag or comment too long to read.";
 
-/// Runs in the parser's child. `Err` is a reason about the page, in a student's words.
-pub fn read(bytes: &[u8]) -> Result<Parsed, String> {
-    let tokenizer = Tokenizer::new(Sink(RefCell::default()), Default::default());
-    let input = BufferQueue::default();
-    input.push_back(decode(bytes).into());
-    // It stops only for a script to run, which none is asked to.
-    while let TokenizerResult::Script(()) = tokenizer.feed(&input) {}
-    tokenizer.end();
-    let units = tokenizer.sink.0.into_inner().finish();
+/// Runs in the parser's child. `charset` is the one the server named. `Err` is a reason about the
+/// page, in a student's words.
+pub fn read(bytes: &[u8], charset: Option<&str>, caps: Caps) -> Result<Parsed, String> {
+    let page = Page { heading_chars: caps.heading_chars, ..Page::default() };
+    let sink = Sink { page: RefCell::new(page), emitted: Cell::new(false) };
+    let tokenizer = Tokenizer::new(sink, Default::default());
+    tokenize(&tokenizer, &decode(bytes, charset), caps.tag_bytes)?;
+    let units = tokenizer.sink.page.into_inner().finish();
     if units.is_empty() {
         return Err(NO_TEXT.to_owned());
     }
@@ -247,12 +299,14 @@ mod tests {
     use super::*;
     use crate::location::paragraphs;
 
+    const CAPS: Caps = Caps { heading_chars: 20, tag_bytes: 1000 };
+
     fn units(html: &str) -> Vec<(Option<String>, u32, String)> {
         let shown = |u: Unit| match u.location {
             Location::Section { heading, paragraph } => (heading, paragraph, u.text),
             other => panic!("{other:?}"),
         };
-        read(html.as_bytes()).unwrap().units.into_iter().map(shown).collect()
+        read(html.as_bytes(), None, CAPS).unwrap().units.into_iter().map(shown).collect()
     }
 
     fn texts(html: &str) -> Vec<String> {
@@ -315,21 +369,57 @@ mod tests {
     #[test]
     fn a_page_with_no_text_says_so() {
         for page in ["", "<div id=app></div><script>render()</script>"] {
-            assert_eq!(read(page.as_bytes()).err().as_deref(), Some(NO_TEXT), "{page}");
+            assert_eq!(read(page.as_bytes(), None, CAPS).err().as_deref(), Some(NO_TEXT), "{page}");
+        }
+    }
+
+    fn guess(bytes: &[u8]) -> String {
+        decode(bytes, None)
+    }
+
+    #[test]
+    fn the_servers_character_set_outranks_the_pages_but_not_a_byte_order_mark() {
+        assert_eq!(decode(b"<meta charset=iso-8859-7>\xc1", Some("koi8-r")).chars().last(), Some('а'));
+        assert!(decode("é".as_bytes(), Some("windows-1252")).ends_with("Ã©"));
+        assert_eq!(decode(b"\xff\xfea\0", Some("koi8-r")), "a");
+        assert_eq!(decode(b"\xe9", Some("nonsense")), "é");
+    }
+
+    #[test]
+    fn a_long_heading_is_cut_to_name_its_section_and_kept_whole_in_it() {
+        let long = "é".repeat(21);
+        let found = units(&format!("<h1>{long}</h1><p>under</p><h1>{}</h1>", "é".repeat(20)));
+        let short = "é".repeat(20);
+        assert_eq!(found[0], (Some(short.clone()), 1, format!("# {short}\n\n{long}\n\nunder\n")));
+        // The other has the same name, so it goes on numbering.
+        assert_eq!(found[1], (Some(short.clone()), 3, format!("# {short}\n")));
+    }
+
+    #[test]
+    fn a_tag_or_comment_far_too_long_stops_the_reading() {
+        let attributes: String = (0..400).map(|n| format!(" a{n}=1")).collect();
+        for page in [format!("<p{attributes}>x</p>"), format!("<!--{}-->x", "c".repeat(2100))] {
+            assert_eq!(read(page.as_bytes(), None, CAPS).err().as_deref(), Some(TOO_TANGLED));
+        }
+        // Long text is not one token, and a tag within the limit is read wherever the pieces fall.
+        let tag = format!("<p title='{}'>x</p>", "t".repeat(980));
+        for before in [0, 250, 499] {
+            let page = format!("{}{tag}{}", "é".repeat(before), "z".repeat(3000));
+            assert!(read(page.as_bytes(), None, CAPS).is_ok(), "{before}");
         }
     }
 
     #[test]
     fn older_character_sets_are_read() {
-        assert_eq!(decode("é".as_bytes()), "é");
-        assert_eq!(decode(b"\xe9"), "é");
-        assert_eq!(decode(b"\xff\xfea\0"), "a");
-        assert!(decode(b"<meta charset=\"koi8-r\">\xc1").ends_with('а'));
-        assert!(decode(b"<meta content='x; CHARSET=iso-8859-7'>\xe1").ends_with('α'));
-        assert!(decode(b"<meta charset='koi8-r'>\xc1").ends_with('а'));
-        assert!(decode(b"<meta charset=shift_jis>\x82\xa0").ends_with('あ'));
-        assert!(decode(b"<meta charset=nonsense>\xe9").ends_with('é'));
+        assert_eq!(guess("é".as_bytes()), "é");
+        assert_eq!(guess(b"\xe9"), "é");
+        assert_eq!(guess(b"\xff\xfea\0"), "a");
+        assert!(guess(b"<meta charset=\"koi8-r\">\xc1").ends_with('а'));
+        assert!(guess(b"<meta content='x; CHARSET=iso-8859-7'>\xe1").ends_with('α'));
+        assert!(guess(b"<meta charset='koi8-r'>\xc1").ends_with('а'));
+        assert!(guess(b"<meta charset=shift_jis>\x82\xa0").ends_with('あ'));
+        assert!(guess(b"<meta charset=nonsense>\xe9").ends_with('é'));
         // Valid UTF-8 is read as it, whatever the page claims.
-        assert!(decode("<meta charset=koi8-r>é".as_bytes()).ends_with('é'));
+        assert!(guess("<meta charset=koi8-r>é".as_bytes()).ends_with('é'));
     }
 }

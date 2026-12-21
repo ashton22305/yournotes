@@ -133,13 +133,15 @@ with an error, it cannot be reached or takes too long, or what is there cannot b
 link whose first fetch fails. A notebook holds an address once.
 
 Each saved copy is a file, read, cited, shown and downloaded like an upload, with `link: {id, url,
-newer}` where `newer` says a later copy exists (`link` is null for an upload). The list of a
-notebook's files shows a link once, as its latest copy. Refreshing is refused with `conflict` while
-that copy is being read. Search uses the latest copy that is ready. A replaced copy no answer cites
+newer, error, searchable}` (`link` is null for an upload). `newer` says a later copy exists, `error`
+why a later one could not be read, and `searchable` that a copy of the link is ready. The list of a
+notebook's files shows a link once, as its latest copy; one that could not be read is passed over
+for an earlier one. Refreshing is refused with `conflict` while a copy is being read. Search uses the latest copy that is ready. A replaced copy no answer cites
 is removed after `note_version_keep_days`; a cited one is kept, so the citation opens it. Deleting any
 copy with `DELETE /api/sources/{id}` deletes the link and every copy.
 
-A web page is read as text, cut at its headings, and cited by heading and paragraph. Scripts, menus
+A web page is read as text, in the character set the server names for it, cut at its headings, and
+cited by heading and paragraph. Scripts, menus
 (`nav`), footers, asides and form controls are left out, and images are not read. A page that shows
 its text only by running JavaScript cannot be read. It is downloaded as a `.html` file, never shown
 as a page of this site.
@@ -192,7 +194,7 @@ A filled diamond means "belongs to": deleting the owner deletes it. A citation o
 | account | | id, email, is admin |
 | model | account | id, name, base URL, model, context size, has key, capabilities (`vision`, `reasoning`), revision |
 | notebook | account | id, name, created |
-| file | notebook | id, title, label, type, size, status, progress (parsed, chunks total, chunks embedded), error, pages (units read), created, link (null, or id, url and newer) |
+| file | notebook | id, title, label, type, size, status, progress (parsed, chunks total, chunks embedded), error, pages (units read), created, link (null, or id, url, newer, error and searchable) |
 | note | notebook | id, title, body, version, status (`processing`, `ready` or `failed`), error, updated |
 | unit | file or note version | location, text |
 | conversation | notebook | id, title, created |
@@ -239,6 +241,8 @@ defaults; the file lists them all, with comments.
 | Jobs at once per user | 2 |
 | Question | 2,000 characters |
 | Link | 2,000 characters; fetched within 60 s, redirects included; at most 5 redirects, each address checked again |
+| Heading a passage is cited by | cut at 200 characters; the whole heading stays in the text |
+| Web page | refused if one tag or comment runs much past 512 KB |
 | Shared model, per user, per 5 hours and per day | 2,000,000 and 5,000,000 tokens, far above normal use |
 | Smallest model context | 4,096 tokens |
 | Session | 30 days |

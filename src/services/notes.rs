@@ -186,7 +186,7 @@ async fn version(
     let found = sqlx::query_as(VERSION).bind(version).bind(note).fetch_optional(&mut *tx).await?;
     let (title, body, created, newer): (String, String, time::OffsetDateTime, bool) =
         found.ok_or_else(Error::not_found)?;
-    let units = crate::units::markdown(&body).into_iter().map(Shown::from).collect();
+    let units = crate::units::markdown(&body, app.limits.max_heading_chars).into_iter().map(Shown::from).collect();
     Ok(Json(Version { title, units, created, newer }))
 }
 

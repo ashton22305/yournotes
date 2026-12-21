@@ -28,4 +28,5 @@
   {#if fetching}<span class="secondary" role="status">Fetching</span>{/if}
   {#if note}<span class="secondary" role="status">{note}</span>{/if}
   {#if error}<p class="error" role="alert">{error}</p>{/if}
+  {#if link.error}<p class="error">The last refresh failed: {link.error}</p>{/if}
 {/if}
