@@ -9,6 +9,8 @@ use crate::llm::{Chat, ChatRequest, estimate_tokens, parse_reply};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
+use std::future::Future;
+use std::time::Instant;
 
 /// The numbers of quiz making, from the configuration.
 #[derive(Clone, Copy)]
@@ -17,6 +19,10 @@ pub struct Settings {
     pub per_call: usize,
     pub duplicate_share: f64,
     pub draft_max_tokens: u32,
+    /// Passage tokens one quiz is drafted from, over all calls.
+    pub passage_tokens: usize,
+    /// Reorders the options before they are checked, since a model tends to write the right one first.
+    pub shuffle: fn(&mut [String], &mut usize) -> Result<()>,
     pub rules: Rules,
 }
 
@@ -27,6 +33,8 @@ impl From<&Limits> for Settings {
             per_call: limits.quiz_questions_per_call,
             duplicate_share: limits.quiz_duplicate_share,
             draft_max_tokens: limits.quiz_draft_max_tokens,
+            passage_tokens: limits.quiz_passage_tokens,
+            shuffle,
             rules: Rules::from(limits),
         }
     }
@@ -54,6 +62,24 @@ pub struct Question {
 pub struct Material<'a> {
     pub passages: &'a [Passage],
     pub budget: usize,
+    /// No call is started after this.
+    pub expires: Instant,
+}
+
+/// How far making a quiz has got: kept, so that a job that stops resumes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct State {
+    /// The first pass over the material, or the one that tops it up.
+    pub pass: usize,
+    /// How many questions this pass is for; 0 before it starts.
+    pub count: usize,
+    /// How many of this pass's calls are done.
+    pub next: usize,
+}
+
+/// Where each call's questions go, together with how far they bring the quiz.
+pub trait Store {
+    fn save(&mut self, questions: &[Question], state: State) -> impl Future<Output = Result<()>> + Send;
 }
 
 #[derive(Deserialize)]
@@ -133,10 +159,13 @@ struct Section {
     wanted: usize,
 }
 
+fn tokens(passages: &[Passage]) -> usize {
+    passages.iter().map(|p| estimate_tokens(&p.text)).sum()
+}
+
 /// Every part of the material that fits, taken evenly from across it.
 fn thinned(part: &[Passage], budget: usize) -> Vec<Passage> {
-    let total: usize = part.iter().map(|p| estimate_tokens(&p.text)).sum();
-    let keep = (part.len() * budget / total.max(1)).clamp(1, part.len());
+    let keep = (part.len() * budget / tokens(part).max(1)).clamp(1, part.len());
     let mut used = 0;
     let spaced = (0..keep).map(|i| &part[i * part.len() / keep]);
     let fits = |p: &&Passage| {
@@ -146,17 +175,65 @@ fn thinned(part: &[Passage], budget: usize) -> Vec<Passage> {
     spaced.filter(fits).cloned().collect()
 }
 
-/// Divides `count` questions over the material: consecutive parts of it, one per call, at least one
-/// per file or note while there are questions enough.
-fn sections(passages: &[Passage], count: usize, per_call: usize, budget: usize) -> Vec<Section> {
-    let docs = passages.chunk_by(|a, b| a.doc == b.doc).count();
-    let parts = count.div_ceil(per_call.max(1)).max(docs).min(count).min(passages.len());
+/// Thins several files or notes into one call, each with its share of the room: the shortest first,
+/// so that what it leaves goes to the longer ones.
+fn thinned_each(docs: &[&[Passage]], budget: usize) -> Vec<Passage> {
+    let mut order: Vec<&[Passage]> = docs.to_vec();
+    order.sort_by_key(|d| tokens(d));
+    let (mut kept, mut room) = (vec![], budget);
+    for (done, doc) in order.iter().enumerate() {
+        let part = thinned(doc, room / (order.len() - done));
+        room -= tokens(&part);
+        kept.extend(part);
+    }
+    kept
+}
+
+/// How `count` divides in proportion to `sizes`, at least one each. `count` is not under their number.
+fn shares(sizes: &[usize], count: usize) -> Vec<usize> {
+    let mut shares = vec![1; sizes.len()];
+    for _ in sizes.len()..count {
+        // The one with the most material for each question it has so far.
+        let most = (0..sizes.len()).max_by(|&a, &b| (sizes[a] * shares[b]).cmp(&(sizes[b] * shares[a])));
+        if let Some(i) = most {
+            shares[i] += 1;
+        }
+    }
+    shares
+}
+
+/// Each call's files or notes and how many questions it asks of them.
+type Planned<'a> = Vec<(Vec<&'a [Passage]>, usize)>;
+
+/// One file or note's questions, in as many calls of consecutive passages as they need.
+fn of_one(doc: &[Passage], wanted: usize, per_call: usize) -> Planned<'_> {
+    let parts = wanted.div_ceil(per_call.max(1)).min(doc.len());
     let part = |i: usize| {
-        let range = i * passages.len() / parts..(i + 1) * passages.len() / parts;
-        let wanted = count / parts + usize::from(i < count % parts);
-        Section { passages: thinned(&passages[range], budget), wanted }
+        let range = i * doc.len() / parts..(i + 1) * doc.len() / parts;
+        (vec![&doc[range]], wanted / parts + usize::from(i < wanted % parts))
     };
-    (0..parts).map(part).filter(|s| !s.passages.is_empty()).collect()
+    (0..parts).map(part).collect()
+}
+
+/// Every file and note gets a question while there are questions enough. With fewer questions than
+/// files, neighbouring ones share a call.
+fn planned(passages: &[Passage], count: usize, per_call: usize) -> Planned<'_> {
+    let docs: Vec<&[Passage]> = passages.chunk_by(|a, b| a.doc == b.doc).collect();
+    if docs.len() > count {
+        let group = |i: usize| (docs[i * docs.len() / count..(i + 1) * docs.len() / count].to_vec(), 1);
+        return (0..count).map(group).collect();
+    }
+    let sizes: Vec<usize> = docs.iter().map(|d| tokens(d)).collect();
+    docs.iter().zip(shares(&sizes, count)).flat_map(|(doc, wanted)| of_one(doc, wanted, per_call)).collect()
+}
+
+/// The calls of one pass for `count` questions. The same material and count give the same calls.
+fn sections(material: &Material<'_>, count: usize, settings: &Settings) -> Vec<Section> {
+    let planned = planned(material.passages, count, settings.per_call);
+    // Two passes share the quiz's allowance of passage tokens.
+    let budget = material.budget.min(settings.passage_tokens / (2 * planned.len()).max(1));
+    let section = |(docs, wanted): (Vec<&[Passage]>, usize)| Section { passages: thinned_each(&docs, budget), wanted };
+    planned.into_iter().map(section).filter(|s| !s.passages.is_empty()).collect()
 }
 
 fn shown(passages: &[Passage]) -> Vec<serde_json::Value> {
@@ -248,61 +325,83 @@ struct Maker<'a, C> {
 }
 
 impl<C: Chat> Maker<'_, C> {
-    fn draft_request(&self, section: &Section, asked: &[Question]) -> ChatRequest {
-        let already: Vec<&String> = asked.iter().map(|q| &q.text).collect();
-        let body = json!({"count": section.wanted, "options": self.settings.options, "already_asked": already,
+    fn draft_request(&self, section: &Section, asked: &[String]) -> ChatRequest {
+        let body = json!({"count": section.wanted, "options": self.settings.options, "already_asked": asked,
             "passages": shown(&section.passages)});
         ChatRequest::new(DRAFT, body.to_string(), self.settings.draft_max_tokens, Some(draft_schema()))
     }
 
-    /// Adds the section's questions that pass the checks and are not already asked.
-    async fn ask_of(&self, section: &Section, questions: &mut Vec<Question>) -> Result<()> {
-        let draft: Draft = ask(self.model, self.draft_request(section, questions)).await?;
+    /// Drafted questions that pass the checks code can make, their options reordered.
+    async fn drafted(&self, section: &Section, asked: &[String]) -> Result<Vec<Drafted>> {
+        let draft: Draft = ask(self.model, self.draft_request(section, asked)).await?;
         let coded = draft.questions.into_iter().filter(|q| passes_checks(section, q, self.settings));
-        let coded: Vec<Drafted> = coded.take(section.wanted).collect();
-        for q in verified(self.model, section, coded, self.settings.rules.verify_max_tokens).await? {
-            let share = self.settings.duplicate_share;
-            if !questions.iter().any(|old| same_question(&old.text, &q.question, share)) {
-                questions.push(placed(section, q, &self.settings.rules));
-            }
+        let mut coded: Vec<Drafted> = coded.take(section.wanted).collect();
+        for q in &mut coded {
+            (self.settings.shuffle)(&mut q.options, &mut q.correct)?;
         }
-        Ok(())
+        Ok(coded)
     }
 
-    /// One pass over the material for the questions still missing.
-    async fn pass(&self, material: &Material<'_>, count: usize, questions: &mut Vec<Question>) -> Result<()> {
-        let missing = count.saturating_sub(questions.len());
-        if missing == 0 {
-            return Ok(());
+    /// The section's checked questions that are not already asked, which `asked` then holds too.
+    async fn ask_of(&self, section: &Section, asked: &mut Vec<String>) -> Result<Vec<Question>> {
+        let coded = self.drafted(section, asked).await?;
+        let mut kept = vec![];
+        for q in verified(self.model, section, coded, self.settings.rules.verify_max_tokens).await? {
+            let share = self.settings.duplicate_share;
+            if !asked.iter().any(|old| same_question(old, &q.question, share)) {
+                asked.push(q.question.clone());
+                kept.push(placed(section, q, &self.settings.rules));
+            }
         }
-        for section in sections(material.passages, missing, self.settings.per_call, material.budget) {
-            self.ask_of(&section, questions).await?;
-        }
-        Ok(())
+        Ok(kept)
     }
 }
 
-/// Up to `count` checked questions: one pass over the material, and one more for what it missed.
-pub async fn make<C: Chat>(
+/// A quiz part made: what is asked for, how far it has got, and the questions it has.
+pub struct Making {
+    pub requested: usize,
+    pub state: State,
+    pub asked: Vec<String>,
+}
+
+/// The pass that follows, or none: one pass over the material, and one more for what it missed.
+fn following(state: State, requested: usize, have: usize) -> Option<State> {
+    let missing = requested.saturating_sub(have);
+    let next = State { pass: state.pass + usize::from(state.count > 0), count: missing, next: 0 };
+    (next.pass < 2 && missing > 0).then_some(next)
+}
+
+/// Makes the calls still to be made, saving what each yields, until there are enough questions, no
+/// call is left or time is up. An error leaves what was saved.
+pub async fn make<C: Chat, S: Store>(
     model: &C,
     settings: &Settings,
     material: &Material<'_>,
-    count: usize,
-) -> Result<Vec<Question>> {
+    mut making: Making,
+    store: &mut S,
+) -> Result<()> {
     let maker = Maker { model, settings };
-    let mut questions = vec![];
-    maker.pass(material, count, &mut questions).await?;
-    maker.pass(material, count, &mut questions).await?;
-    Ok(questions)
+    while Instant::now() < material.expires && making.asked.len() < making.requested {
+        let parts = sections(material, making.state.count, settings);
+        let Some(section) = parts.get(making.state.next) else {
+            let Some(next) = following(making.state, making.requested, making.asked.len()) else { break };
+            making.state = next;
+            continue;
+        };
+        let questions = maker.ask_of(section, &mut making.asked).await?;
+        making.state.next += 1;
+        store.save(&questions, making.state).await?;
+    }
+    Ok(())
 }
 
-/// Puts the options in a random order, since a model tends to write the right one first.
-pub fn shuffle(question: &mut Question) -> Result<()> {
-    for last in (1..question.options.len()).rev() {
+/// Puts the options in a random order, keeping track of the right one.
+fn shuffle(options: &mut [String], correct: &mut usize) -> Result<()> {
+    for last in (1..options.len()).rev() {
         let drawn = getrandom::u32().map_err(|e| Error::internal(format!("no random bytes: {e}")))?;
         let other = drawn as usize % (last + 1);
-        question.options.swap(last, other);
-        question.correct = moved(question.correct, last, other);
+        options.swap(last, other);
+        *correct = moved(*correct, last, other);
     }
     Ok(())
 }
@@ -359,8 +458,44 @@ mod tests {
         vec![passage(1, 1, FIRST), passage(1, 2, SECOND)]
     }
 
+    fn in_order(_: &mut [String], _: &mut usize) -> Result<()> {
+        Ok(())
+    }
+
+    fn reversed(options: &mut [String], correct: &mut usize) -> Result<()> {
+        options.reverse();
+        *correct = options.len() - 1 - *correct;
+        Ok(())
+    }
+
     fn settings() -> Settings {
-        Settings::from(&Limits::defaults().unwrap())
+        Settings { shuffle: in_order, ..Settings::from(&Limits::defaults().unwrap()) }
+    }
+
+    /// What was saved, call by call.
+    #[derive(Default)]
+    struct Saved(Vec<Question>, Vec<State>);
+
+    impl Store for Saved {
+        async fn save(&mut self, questions: &[Question], state: State) -> Result<()> {
+            let copy = |q: &Question| Question {
+                text: q.text.clone(),
+                options: q.options.clone(),
+                correct: q.correct,
+                citations: q.citations.clone(),
+            };
+            self.0.extend(questions.iter().map(copy));
+            self.1.push(state);
+            Ok(())
+        }
+    }
+
+    fn material(passages: &[Passage]) -> Material<'_> {
+        Material { passages, budget: 1000, expires: Instant::now() + std::time::Duration::from_secs(60) }
+    }
+
+    fn fresh(requested: usize) -> Making {
+        Making { requested, state: State::default(), asked: vec![] }
     }
 
     fn question(text: &str, evidence: &str, quote: &str) -> serde_json::Value {
@@ -380,7 +515,9 @@ mod tests {
 
     async fn made(model: &Script, count: usize) -> Result<Vec<Question>> {
         let passages = lecture();
-        make(model, &settings(), &Material { passages: &passages, budget: 1000 }, count).await
+        let mut saved = Saved::default();
+        make(model, &settings(), &material(&passages), fresh(count), &mut saved).await?;
+        Ok(saved.0)
     }
 
     #[tokio::test]
@@ -462,20 +599,104 @@ mod tests {
         assert!(!same_question("a b c d", "a b c e", 0.8), "three of five");
     }
 
-    fn asks(sections: &[Section]) -> Vec<(usize, usize)> {
-        sections.iter().map(|s| (s.wanted, s.passages.len())).collect()
+    fn asks(passages: &[Passage], count: usize) -> Vec<(usize, usize)> {
+        let parts = sections(&material(passages), count, &settings());
+        parts.iter().map(|s| (s.wanted, s.passages.len())).collect()
     }
 
     #[test]
     fn questions_are_spread_over_the_material() {
         let pages: Vec<Passage> = (1..=12).map(|n| passage(1, n, "abcdef")).collect();
-        assert_eq!(asks(&sections(&pages, 12, 5, 1000)), [(4, 4), (4, 4), (4, 4)]);
-        assert_eq!(asks(&sections(&pages, 7, 5, 1000)), [(4, 6), (3, 6)]);
-        // Each file or note gets its own call while there are questions enough.
+        assert_eq!(asks(&pages, 12), [(4, 4), (4, 4), (4, 4)]);
+        assert_eq!(asks(&pages, 7), [(4, 6), (3, 6)]);
+        // With fewer questions than files, neighbouring files share a call.
         let docs: Vec<Passage> = (1..=3).map(|n| passage(n, 1, "abcdef")).collect();
-        assert_eq!(asks(&sections(&docs, 5, 5, 1000)), [(2, 1), (2, 1), (1, 1)]);
-        assert_eq!(asks(&sections(&docs, 1, 5, 1000)), [(1, 3)]);
-        assert!(sections(&[], 5, 5, 1000).is_empty());
+        assert_eq!(asks(&docs, 5), [(1, 1), (2, 1), (2, 1)]);
+        assert_eq!(asks(&docs, 2), [(1, 1), (1, 2)]);
+        assert_eq!(asks(&docs, 1), [(1, 3)]);
+        assert!(asks(&[], 5).is_empty());
+    }
+
+    #[test]
+    fn a_short_file_beside_a_long_one_is_still_asked_about() {
+        let mut passages: Vec<Passage> = (1..=40).map(|n| passage(1, n, &"x".repeat(60))).collect();
+        passages.push(passage(2, 1, "A short note."));
+        passages.extend((1..=9).map(|n| passage(3, n, &"y".repeat(60))));
+        for count in [3, 5, 20] {
+            let parts = sections(&material(&passages), count, &settings());
+            let docs: HashSet<u128> = parts
+                .iter()
+                .flat_map(|s| &s.passages)
+                .map(|p| match p.doc {
+                    Doc::File(id) | Doc::Note(id) => id.as_u128(),
+                })
+                .collect();
+            assert_eq!(docs.len(), 3, "{count} questions");
+            assert_eq!(parts.iter().map(|s| s.wanted).sum::<usize>(), count);
+        }
+        assert_eq!(shares(&[40, 1, 9], 20), [15, 1, 4]);
+        // Also when they have to share one call.
+        let one = sections(&material(&passages), 1, &settings());
+        let short = one[0].passages.iter().any(|p| p.text == "A short note.");
+        assert!(short && one[0].passages.len() > 1);
+    }
+
+    #[test]
+    fn a_quiz_is_drafted_from_no_more_than_its_allowance() {
+        let pages: Vec<Passage> = (1..=100).map(|n| passage(1, n, &"x".repeat(30))).collect();
+        let limited = Settings { passage_tokens: 400, ..settings() };
+        let parts = sections(&material(&pages), 20, &limited);
+        assert_eq!(parts.iter().map(|s| tokens(&s.passages)).sum::<usize>(), 200, "half for each pass");
+    }
+
+    #[tokio::test]
+    async fn a_failed_call_keeps_what_was_saved_and_the_next_run_resumes() {
+        let passages = vec![passage(1, 1, FIRST), passage(2, 1, SECOND)];
+        let first = draft(&[question("How many phases?", "E1", FIRST)]);
+        let model = Script::new(&[first, agree(1), "no".into(), "no".into()]);
+        let mut saved = Saved::default();
+        let failed = make(&model, &settings(), &material(&passages), fresh(2), &mut saved).await;
+        assert!(failed.is_err());
+        assert_eq!((saved.0.len(), saved.1.clone()), (1, vec![State { pass: 0, count: 2, next: 1 }]));
+
+        let model = Script::new(&[draft(&[question("What releases energy?", "E1", SECOND)]), agree(1)]);
+        let making = Making { requested: 2, state: saved.1[0], asked: vec!["How many phases?".into()] };
+        make(&model, &settings(), &material(&passages), making, &mut saved).await.unwrap();
+        assert_eq!(saved.0.len(), 2);
+        assert_eq!(model.asked()[0]["passages"][0]["text"], SECOND);
+        assert_eq!(model.asked()[0]["already_asked"], json!(["How many phases?"]));
+    }
+
+    #[tokio::test]
+    async fn no_call_is_made_after_time_is_up() {
+        let passages = lecture();
+        let late = Material { expires: Instant::now(), ..material(&passages) };
+        let model = Script::new(&[]);
+        make(&model, &settings(), &late, fresh(2), &mut Saved::default()).await.unwrap();
+        assert!(model.asked().is_empty());
+    }
+
+    #[test]
+    fn there_is_one_pass_and_one_top_up() {
+        let start = State::default();
+        let first = State { pass: 0, count: 5, next: 0 };
+        assert_eq!(following(start, 5, 0), Some(first));
+        assert_eq!(following(State { next: 2, ..first }, 5, 3), Some(State { pass: 1, count: 2, next: 0 }));
+        assert_eq!(following(State { pass: 1, count: 2, next: 1 }, 5, 4), None);
+        assert_eq!(following(State { next: 2, ..first }, 5, 5), None);
+    }
+
+    #[tokio::test]
+    async fn the_checker_sees_the_options_in_the_order_the_student_will() {
+        let drafted = draft(&[question("How many phases?", "E1", FIRST)]);
+        let verdict = json!({"verdicts": [{"id": "q1", "correct": [3], "supported": true}]}).to_string();
+        let model = Script::new(&[drafted, verdict]);
+        let settings = Settings { shuffle: reversed, ..settings() };
+        let passages = lecture();
+        let mut saved = Saved::default();
+        make(&model, &settings, &material(&passages), fresh(1), &mut saved).await.unwrap();
+        assert_eq!(model.asked()[1]["questions"][0]["options"], json!(["seven", "six", "five", "four"]));
+        assert_eq!((saved.0[0].correct, saved.0[0].options[3].as_str()), (3, "four"));
     }
 
     #[test]
@@ -507,13 +728,13 @@ mod tests {
     #[test]
     fn shuffling_moves_the_key_with_its_option() {
         assert_eq!((moved(2, 2, 0), moved(0, 2, 0), moved(1, 2, 0)), (0, 2, 1));
-        let options: Vec<String> = ["a", "b", "c", "d"].map(String::from).into();
         let mut firsts = HashSet::new();
         for _ in 0..200 {
-            let mut q = Question { text: "?".into(), options: options.clone(), correct: 0, citations: vec![] };
-            shuffle(&mut q).unwrap();
-            assert_eq!(q.options[q.correct], "a");
-            firsts.insert(q.correct);
+            let mut options: Vec<String> = ["a", "b", "c", "d"].map(String::from).into();
+            let mut correct = 0;
+            shuffle(&mut options, &mut correct).unwrap();
+            assert_eq!(options[correct], "a");
+            firsts.insert(correct);
         }
         assert_eq!(firsts.len(), 4, "the right option lands anywhere");
     }

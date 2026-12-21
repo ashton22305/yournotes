@@ -1,7 +1,8 @@
 import { fireEvent, render, screen } from '@testing-library/svelte';
 import { describe, expect, it, vi } from 'vitest';
 import Notebook from '../src/components/Notebook.svelte';
-import { dialogs, page, refusal, server } from './server';
+import { Quizzes, type Quiz } from '../src/lib/quizzes.svelte';
+import { dialogs, held, page, refusal, server } from './server';
 import { gone, press, shown, type } from './ui';
 
 const file = (id: string, status = 'ready') => ({
@@ -186,5 +187,67 @@ describe('a quiz beside the rest', () => {
     await press('New quiz');
     await press('Edit');
     await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'Close quiz' })).toBeNull());
+  });
+});
+
+describe('replies that come late', () => {
+  const detail = { attempts: [] };
+  const card = (id: string) => quiz(id) as Quiz;
+
+  it('do not take the place of what was asked for since', async () => {
+    const [first, sitting] = [held(), held()];
+    server({ 'GET /api/quizzes/a': first.route, 'GET /api/quizzes/b': detail, 'GET /api/attempts/t': sitting.route });
+    const quizzes = new Quizzes('n');
+    const slow = quizzes.open('a');
+    await quizzes.open('b');
+    first.send(detail);
+    await slow;
+    expect(quizzes.view).toMatchObject({ name: 'quiz', id: 'b' });
+    const review = quizzes.review('t');
+    expect(quizzes.busy).toBe(true);
+    quizzes.close();
+    sitting.send(attempt);
+    await review;
+    expect([quizzes.view, quizzes.busy]).toEqual([null, false]);
+  });
+
+  it('do not bring back a list from before', async () => {
+    const old = held();
+    const s = server({ [LIST]: old.route });
+    const quizzes = new Quizzes('n');
+    const slow = quizzes.load();
+    s.routes[LIST] = [];
+    await quizzes.load();
+    old.send([quiz('q')]);
+    await slow;
+    expect(quizzes.list).toEqual([]);
+  });
+
+  it('closes only what was deleted, or is about to be shown', async () => {
+    const late = held();
+    server({
+      [LIST]: [],
+      'GET /api/quizzes/a': detail,
+      'GET /api/quizzes/b': late.route,
+      'POST /api/quizzes/q/attempts': attempt,
+      'DELETE /api/quizzes/a': undefined,
+      'DELETE /api/quizzes/b': undefined,
+      'DELETE /api/quizzes/q': undefined,
+    });
+    dialogs({ confirm: true });
+    const quizzes = new Quizzes('n');
+    await quizzes.open('a');
+    await quizzes.remove(card('b'));
+    expect(quizzes.view).toMatchObject({ id: 'a' });
+    const opening = quizzes.open('b');
+    await quizzes.remove(card('b'));
+    late.send(detail);
+    await opening;
+    expect(quizzes.view).toBeNull();
+    await quizzes.start('q');
+    await quizzes.remove(card('a'));
+    expect(quizzes.view).toMatchObject({ name: 'attempt' });
+    await quizzes.remove(card('q'));
+    expect(quizzes.view).toBeNull();
   });
 });

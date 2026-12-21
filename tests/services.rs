@@ -201,8 +201,11 @@ impl Parts<'_> {
 }
 
 async fn stack() -> Stack {
+    stack_with(Limits::defaults().unwrap()).await
+}
+
+async fn stack_with(limits: Limits) -> Stack {
     let w = world().await;
-    let limits = Limits::defaults().unwrap();
     let fake = fake_provider().await;
     let fake_url = format!("http://127.0.0.1:{}", fake.port);
     let files = storage().await;
@@ -937,14 +940,13 @@ async fn a_quiz_that_cannot_be_made_says_why() {
         let note = id(&student.ok("POST", &notes, Some(json!({"title": "n", "body": body})), 201).await);
         process(&s).await;
         made.push(id(&student.ok("POST", &quizzes, asked(&[], &[&note], 2), 202).await));
+        // The model of the last one is gone before its job runs.
+        if body.starts_with("The nucleus") {
+            let gone = "UPDATE job SET endpoint_id = NULL WHERE quiz_id = $1::uuid";
+            sqlx::query(gone).bind(made.last()).execute(&s.w.owner).await.unwrap();
+        }
+        process(&s).await;
     }
-    // The model of the last one is gone before its job runs.
-    sqlx::query("UPDATE job SET endpoint_id = NULL WHERE quiz_id = $1::uuid")
-        .bind(&made[2])
-        .execute(&s.w.owner)
-        .await
-        .unwrap();
-    process(&s).await;
     let why = ["passed checking", "has text to ask about", "deleted"];
     for (quiz, why) in made.iter().zip(why) {
         let seen = student.ok("GET", &format!("/api/quizzes/{quiz}"), None, 200).await;
@@ -965,4 +967,77 @@ async fn a_quiz_that_cannot_be_made_says_why() {
     let state = "SELECT state || ':' || waits || ':' || failures FROM job WHERE quiz_id = $1::uuid";
     let (state,): (String,) = sqlx::query_as(state).bind(&waiting).fetch_one(&s.w.owner).await.unwrap();
     assert_eq!(state, "queued:1:0");
+    // Not before the limit frees up, and one quiz at a time.
+    let held = "SELECT run_after > now() + interval '4 hours' FROM job WHERE quiz_id = $1::uuid";
+    let (held,): (bool,) = sqlx::query_as(held).bind(&waiting).fetch_one(&s.w.owner).await.unwrap();
+    assert!(held);
+    let refused = student.ok("POST", &quizzes, asked(&[], &[&note], 1), 409).await;
+    assert!(refused["message"].as_str().unwrap().contains("other quiz"), "{refused}");
+
+    // Asked for too long ago, it is not made now.
+    sqlx::query("UPDATE quiz SET created_at = now() - interval '1 day'").execute(&s.w.owner).await.unwrap();
+    sqlx::query("UPDATE job SET run_after = now()").execute(&s.w.owner).await.unwrap();
+    process(&s).await;
+    let seen = student.ok("GET", &format!("/api/quizzes/{waiting}"), None, 200).await;
+    assert!(seen["error"].as_str().unwrap().contains("too long"), "{seen}");
+}
+
+#[tokio::test]
+async fn a_quiz_whose_calls_time_out_is_counted_and_finished_with_what_it_had() {
+    let limits = Limits { job_model_call_seconds: 1, ..Limits::defaults().unwrap() };
+    let s = stack_with(limits).await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    let notes = format!("/api/notebooks/{notebook}/notes");
+    let quizzes = format!("/api/notebooks/{notebook}/quizzes");
+    let mut chosen = vec![];
+    for body in ["Ribosomes build the proteins.", "A slow-chat page about the nucleus."] {
+        chosen.push(id(&student.ok("POST", &notes, Some(json!({"title": "n", "body": body})), 201).await));
+        process(&s).await;
+    }
+    let job = "SELECT state || ':' || failures FROM job WHERE quiz_id = $1::uuid";
+    // Alone it never finishes; after a part that did, it is finished with that part.
+    let both: Vec<&str> = chosen.iter().map(String::as_str).collect();
+    for (notes, status, questions) in [(vec![both[1]], "failed", 0), (both.clone(), "ready", 1)] {
+        let quiz = id(&student.ok("POST", &quizzes, asked(&[], &notes, 2), 202).await);
+        process(&s).await;
+        let (state,): (String,) = sqlx::query_as(job).bind(&quiz).fetch_one(&s.w.owner).await.unwrap();
+        assert_eq!(state, "queued:1", "a timed-out call is counted");
+        let again = "UPDATE job SET failures = 4, run_after = now() WHERE quiz_id = $1::uuid";
+        sqlx::query(again).bind(&quiz).execute(&s.w.owner).await.unwrap();
+        process(&s).await;
+        let seen = student.ok("GET", &format!("/api/quizzes/{quiz}"), None, 200).await;
+        assert_eq!((&seen["status"], &seen["questions"]), (&json!(status), &json!(questions)), "{seen}");
+    }
+}
+
+#[tokio::test]
+async fn a_quiz_being_made_does_not_hold_back_an_upload() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    let note = json!({"title": "n", "body": "A slow-chat page about the nucleus."});
+    let note = id(&student.ok("POST", &format!("/api/notebooks/{notebook}/notes"), Some(note), 201).await);
+    process(&s).await;
+    let quizzes = format!("/api/notebooks/{notebook}/quizzes");
+    let quiz = id(&student.ok("POST", &quizzes, asked(&[], &[&note], 1), 202).await);
+    let uploaded = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let file = id(&student.upload(&notebook, "lecture.pdf", &lecture()).await.json());
+        loop {
+            let seen = student.ok("GET", &format!("/api/sources/{file}"), None, 200).await;
+            if seen["status"] == "ready" {
+                return student.ok("GET", &format!("/api/quizzes/{quiz}"), None, 200).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    };
+    let working = s.worker.run_forever(false, web::Shutdown::listen().unwrap());
+    let seen = tokio::select! {
+        () = working => panic!("the worker stopped"),
+        seen = uploaded => seen,
+    };
+    assert_eq!(seen["status"], "processing", "the file was ready first: {seen}");
 }

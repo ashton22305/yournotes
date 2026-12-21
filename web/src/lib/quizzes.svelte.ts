@@ -32,55 +32,75 @@ export class Quizzes {
   busy = $state(false);
   processing = $derived(this.list.some((q) => q.status === 'processing'));
 
+  // What is on screen is settled by the last thing asked for: a reply to an earlier one is dropped.
+  #turn = 0;
+  #loads = 0;
+  /** The quiz being opened, until it is. */
+  #target: string | null = null;
+
   constructor(private readonly notebook: string) {}
 
-  async #run(work: () => Promise<unknown>) {
+  async #run(work: (current: () => boolean) => Promise<unknown>, target: string | null = null) {
+    const turn = ++this.#turn;
+    const current = () => turn === this.#turn;
+    this.#target = target;
     this.error = '';
     this.busy = true;
     try {
-      await work();
+      await work(current);
     } catch (e) {
-      this.error = message(e);
+      if (current()) this.error = message(e);
     }
+    if (!current()) return;
+    this.#target = null;
     this.busy = false;
   }
 
   load = async () => {
-    this.list = await api('GET', `/api/notebooks/${this.notebook}/quizzes`);
+    const load = ++this.#loads;
+    const list = await api<Quiz[]>('GET', `/api/notebooks/${this.notebook}/quizzes`);
+    if (load === this.#loads) this.list = list;
   };
 
-  compose() {
+  #leave(view: View | null) {
+    this.#turn += 1;
+    this.#target = null;
     this.error = '';
-    this.view = { name: 'new' };
+    this.busy = false;
+    this.view = view;
+  }
+
+  compose() {
+    this.#leave({ name: 'new' });
   }
 
   close() {
-    this.view = null;
+    this.#leave(null);
   }
 
-  async #show(id: string) {
+  async #show(id: string, current: () => boolean) {
     const quiz = await api<{ attempts: Sitting[] }>('GET', `/api/quizzes/${id}`);
-    this.view = { name: 'quiz', id, attempts: quiz.attempts };
+    if (current()) this.view = { name: 'quiz', id, attempts: quiz.attempts };
   }
 
-  open = (id: string) => this.#run(() => this.#show(id));
+  open = (id: string) => this.#run((current) => this.#show(id, current), id);
 
   make = (material: Material) =>
-    this.#run(async () => {
+    this.#run(async (current) => {
       const quiz = await api<Quiz>('POST', `/api/notebooks/${this.notebook}/quizzes`, material);
       await this.load();
-      await this.#show(quiz.id);
+      if (current()) await this.#show(quiz.id, current);
     });
+
+  async #sit(current: () => boolean, call: Promise<Attempt>) {
+    const attempt = await call;
+    if (current()) this.view = { name: 'attempt', attempt };
+  }
 
   start = (quiz: string) =>
-    this.#run(async () => {
-      this.view = { name: 'attempt', attempt: await api('POST', `/api/quizzes/${quiz}/attempts`) };
-    });
+    this.#run((current) => this.#sit(current, api('POST', `/api/quizzes/${quiz}/attempts`)), quiz);
 
-  review = (attempt: string) =>
-    this.#run(async () => {
-      this.view = { name: 'attempt', attempt: await api('GET', `/api/attempts/${attempt}`) };
-    });
+  review = (attempt: string) => this.#run((current) => this.#sit(current, api('GET', `/api/attempts/${attempt}`)));
 
   answer = (attempt: Attempt, question: string, choice: number) =>
     this.#run(async () => {
@@ -88,12 +108,21 @@ export class Quizzes {
       attempt.questions = attempt.questions.map((q) => (q.id === question ? answered : q));
     });
 
+  #concerns(quiz: string) {
+    const view = this.view;
+    if (this.#target === quiz) return true;
+    if (view?.name === 'quiz') return view.id === quiz;
+    return view?.name === 'attempt' && view.attempt.quiz === quiz;
+  }
+
   async remove(quiz: Quiz) {
     if (!confirm(`Delete the quiz on "${quiz.title}" and its attempts?`)) return;
-    await this.#run(async () => {
+    try {
       await api('DELETE', `/api/quizzes/${quiz.id}`);
-      this.view = null;
+      if (this.#concerns(quiz.id)) this.close();
       await this.load();
-    });
+    } catch (e) {
+      this.error = message(e);
+    }
   }
 }

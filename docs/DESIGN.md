@@ -639,12 +639,14 @@ changes go through database functions, each callable only by the role shown.
 | `start_upload`, `finish_upload` | api | Open an upload; finish it: hash, duplicate rule, quota, record the job |
 | `create_note`, `save_note` | api | Write a note version and its job together |
 | `delete_source`, `delete_note`, `delete_notebook` | api | Lock jobs before what they reach, then delete |
-| `claim_job()` | worker | A new random lease token for one eligible job, or nothing |
+| `claim_job(quiz)` | worker | A new random lease token for one eligible job, or nothing; only quizzes, or only the rest, when asked |
 | `renew_lease()` | worker | Extends by 2 minutes; called every 30 seconds |
 | `release_job(why)` | worker | `waiting`, `failed` or `shutdown`, below |
+| `release_until(at)` | worker | As `waiting`, and not due before the time a usage limit frees up |
 | `ingest_start`, `ingest_publish`, `ingest_fail` | worker | File or note version and job states, together |
 | `create_quiz`, `delete_quiz` | api | Write a quiz, its material and its job together; delete it |
-| `quiz_passages`, `quiz_publish` | worker | Read the leased quiz's material; save its questions and finish the job |
+| `quiz_state`, `quiz_asked`, `quiz_passages` | worker | Read the leased quiz: how far it has got, its saved questions, its material |
+| `quiz_save`, `quiz_publish` | worker | Save one part's questions; finish the quiz and its job |
 | `sweep()` | maintenance | Removes uploads with no activity for a while (a setting, default an hour), accounts deleted long enough ago, expired sessions, old usage records, replaced note versions no answer cites |
 | `waiting_jobs()` | maintenance | Jobs whose queue message may have been lost |
 
@@ -657,7 +659,8 @@ can take that lock, and nothing relies on an advisory lock, which any role could
 no retry. A parser that is busy or unreachable only makes the job wait. Otherwise a failed attempt counts toward 5 failures, after which the job and its source fail
 with "This file couldn't be processed. Try uploading it again." An expired lease (a stopped
 worker) counts as a failure. An offline dependency waits with backoff (5 s doubling to 5 minutes)
-and never fails the job. Shutdown requeues immediately and counts nothing.
+and never fails the job; a model call that was sent and timed out, or whose reply broke off, is a
+failed attempt. Shutdown requeues immediately and counts nothing.
 
 **Crashes.** Every worker write holds the job row, so a worker that lost its lease cannot commit.
 Jobs may repeat a model call, but not a saved result.
@@ -813,20 +816,28 @@ code enqueues the job. The model has no tools.
 
 The student ticks ready files and notes (all are ticked to begin with) and says how many questions.
 
-1. The passages of the material are cut into consecutive parts, one per model call: enough parts for
-   5 questions each, and at least one for every file or note while there are questions enough. A part
-   too long for the model is thinned evenly across its length, not cut off at the end.
+1. The questions are divided between the files and notes: at least one for each while there are
+   questions enough, the rest in proportion to their length. Each file or note's passages are cut into
+   consecutive parts, one per model call, 5 questions at most to a call. With fewer questions than
+   files and notes, neighbouring ones share a call, each with its share of the room. A part too long
+   for the call is thinned evenly across its length, not cut off at the end. All the parts of a quiz
+   together hold at most 60,000 tokens of passages.
 2. Each call drafts questions with 4 options, the right one, and quoted citations.
 3. Code drops a question with the wrong number of options, two options alike, or a quote that is not
-   in the passage it names.
-4. A second call answers each question from the same passages **without being told the key**. A
-   question is kept only if it finds the marked option correct, no other, and shown by the cited
-   passages.
+   in the passage it names. The options of the rest are shuffled.
+4. A second call answers each question from the same passages **without being told the key**, seeing
+   the options in the order the student will. A question is kept only if it finds the marked option
+   correct, no other, and shown by the cited passages.
 5. A question sharing 0.8 of its words with one already kept is dropped.
-6. If there are too few, steps 1 to 5 run once more for the rest.
-7. The options are shuffled, and the database saves the questions, leaving out any citation whose file
-   or note has gone meanwhile, and any question left with none. A quiz with no question fails and says
-   why; one with fewer than asked for says so.
+6. Each part's kept questions are saved as soon as they are checked, with how far the job has got, so
+   a job that waits or stops resumes there. The database leaves out any citation whose file or note
+   has gone meanwhile, and any question left with none.
+7. If there are too few, steps 1 to 6 run once more for the rest.
+
+A quiz with no question fails and says why; one with fewer than asked for says so. A job that fails
+for good after some parts were saved finishes the quiz with those. An account has one quiz being made
+at a time, and one not made 6 hours after it was asked for is finished with what it has. The worker
+makes quizzes beside files and notes, not in line with them, so a long quiz holds up no upload.
 
 Each attempt is kept, one choice per question, never changed. The right option and the sources are
 sent to the browser only for a question the attempt has answered. A question stays when its file or
@@ -834,7 +845,8 @@ note is deleted or its note is edited, and is marked. A note version a question 
 an answer cites. Deleting a quiz deletes its attempts.
 
 A job reads only the material of its own quiz, through a database function; it cannot read or write
-the quiz tables. If the shared model's limit runs out the job waits.
+the quiz tables. If the shared model's limit runs out the job waits until the limit frees up. A model
+call that was sent and timed out counts as a failed attempt, since it may have been paid for.
 
 ## 14. HTTP routes
 

@@ -300,12 +300,18 @@ CREATE TABLE quiz (
   requested integer NOT NULL CHECK (requested > 0),
   status text NOT NULL DEFAULT 'processing' CHECK (status IN ('processing', 'ready', 'failed')),
   error text,
+  -- How far making it has got, so that a job that stops resumes: which pass over the material,
+  -- how many questions that pass is for, and how many of its model calls are done.
+  pass integer NOT NULL DEFAULT 0,
+  pass_count integer NOT NULL DEFAULT 0,
+  next_part integer NOT NULL DEFAULT 0,
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   FOREIGN KEY (notebook_id, account_id) REFERENCES notebook (id, account_id) ON DELETE CASCADE,
   CHECK ((status = 'failed') = (error IS NOT NULL)),
   UNIQUE (id, notebook_id, account_id)
 );
 CREATE INDEX quiz_notebook ON quiz (account_id, notebook_id, created_at);
+CREATE UNIQUE INDEX quiz_one_processing ON quiz (account_id) WHERE status = 'processing';
 
 CREATE TABLE quiz_material (             -- what a quiz is to be made from
   account_id uuid NOT NULL,

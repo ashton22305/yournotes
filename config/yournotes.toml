@@ -148,6 +148,10 @@ quiz_questions_per_call = 5
 quiz_draft_max_tokens = 2000
 # Two questions sharing this much of their words (0 to 1) are the same question.
 quiz_duplicate_share = 0.8
+# The most tokens of passages one quiz is drafted from, over all its calls, however much is chosen.
+quiz_passage_tokens = 60000
+# A quiz not made this long after it was asked for is finished with the questions it has, or fails.
+quiz_deadline_seconds = 21600
 # A quote shorter than this must be a whole line with real content.
 quote_short_chars = 15
 # ...with a word of at least this many letters, or an equation.

@@ -1,20 +1,26 @@
 //! The worker's quiz job: read the chosen material, have the model make and check the questions,
-//! and publish what passed.
+//! and save each call's as they pass, so that a job that stops resumes where it was.
 
 use super::worker::Worker;
 use crate::db;
 use crate::error::{Error, Result};
 use crate::grounding::{Doc, Passage, Place};
 use crate::location::Location;
-use crate::quiz::{self, Material, Question, Settings};
+use crate::quiz::{self, Making, Material, Question, Settings, State, Store};
 use serde_json::json;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const PASSAGES: &str = "SELECT doc, note, title, location, body FROM quiz_passages()";
 const NOTHING_TO_READ: &str = "None of the chosen files and notes has text to ask about.";
 const NONE_PASSED: &str = "No question from that material passed checking. Try other files or notes.";
+const TOO_LATE: &str = "This quiz took too long to make. Try again later.";
+const SAVE: &str = "SELECT quiz_save($1, $2, $3, $4)";
 
 type Row = (Uuid, bool, String, sqlx::types::Json<Location>, String);
+
+/// Requested, age in seconds, pass, pass count, next part.
+type Progress = (i32, i64, i32, i32, i32);
 
 fn passage((doc, note, title, location, text): Row) -> Passage {
     let doc = if note { Doc::Note(doc) } else { Doc::File(doc) };
@@ -35,36 +41,73 @@ fn saved(q: &Question) -> serde_json::Value {
     json!({"text": q.text, "options": q.options, "correct": q.correct, "citations": citations})
 }
 
-/// How many questions were asked for, and the passages to make them from.
-async fn chosen(db: &sqlx::PgPool, lease: &str) -> Result<(usize, Vec<Passage>)> {
+fn whole(n: i32) -> usize {
+    usize::try_from(n).unwrap_or_default()
+}
+
+/// A leased quiz as it stands.
+struct Job {
+    making: Making,
+    passages: Vec<Passage>,
+    age: Duration,
+}
+
+async fn leased(db: &sqlx::PgPool, lease: &str) -> Result<Job> {
     let mut tx = db::as_lease(db, lease).await?;
-    let (count,): (Option<i32>,) = sqlx::query_as("SELECT quiz_requested()").fetch_one(&mut *tx).await?;
+    let found: Option<Progress> = sqlx::query_as("SELECT * FROM quiz_state()").fetch_optional(&mut *tx).await?;
+    let (requested, age, pass, count, next) = found.ok_or_else(Error::lease_lost)?;
+    let asked: Vec<(String,)> = sqlx::query_as("SELECT quiz_asked()").fetch_all(&mut *tx).await?;
     let rows: Vec<Row> = sqlx::query_as(PASSAGES).fetch_all(&mut *tx).await?;
-    let count = count.and_then(|n| usize::try_from(n).ok()).ok_or_else(Error::lease_lost)?;
-    Ok((count, rows.into_iter().map(passage).collect()))
+    let state = State { pass: whole(pass), count: whole(count), next: whole(next) };
+    let asked = asked.into_iter().map(|(text,)| text).collect();
+    let making = Making { requested: whole(requested), state, asked };
+    let age = Duration::from_secs(u64::try_from(age).unwrap_or_default());
+    Ok(Job { making, passages: rows.into_iter().map(passage).collect(), age })
+}
+
+struct Saving<'a> {
+    db: &'a sqlx::PgPool,
+    lease: &'a str,
+}
+
+impl Store for Saving<'_> {
+    async fn save(&mut self, questions: &[Question], state: State) -> Result<()> {
+        let mut tx = db::as_lease(self.db, self.lease).await?;
+        let rows: Vec<_> = questions.iter().map(saved).collect();
+        let query = sqlx::query(SAVE).bind(sqlx::types::Json(rows)).bind(state.pass as i32);
+        query.bind(state.count as i32).bind(state.next as i32).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
 }
 
 impl Worker {
-    async fn questions(&self, lease: &str, count: usize, passages: &[Passage]) -> Result<Vec<Question>> {
+    async fn fill(&self, lease: &str, job: Job, left: Duration) -> Result<()> {
         let model = self.model(lease);
         let budget = quiz::passage_budget(&self.limits, model.info().await?.context_size)?;
-        let material = Material { passages, budget };
-        let mut questions = quiz::make(&model, &Settings::from(&self.limits), &material, count).await?;
-        questions.iter_mut().try_for_each(quiz::shuffle)?;
-        Ok(questions)
+        let material = Material { passages: &job.passages, budget, expires: Instant::now() + left };
+        let mut store = Saving { db: &self.db, lease };
+        quiz::make(&model, &Settings::from(&self.limits), &material, job.making, &mut store).await
+    }
+
+    /// Finishes the quiz with the questions saved; with none, it fails saying `why`.
+    async fn publish(&self, lease: &str, why: &str) -> Result<()> {
+        let mut tx = db::as_lease(&self.db, lease).await?;
+        sqlx::query("SELECT quiz_publish($1)").bind(why).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub(super) async fn make_quiz(&self, lease: &str) -> Result<()> {
-        let (count, passages) = chosen(&self.db, lease).await?;
-        if passages.is_empty() {
+        let job = leased(&self.db, lease).await?;
+        if job.passages.is_empty() {
             return Err(Error::invalid(NOTHING_TO_READ));
         }
-        let questions = self.questions(lease, count, &passages).await?;
-        let mut tx = db::as_lease(&self.db, lease).await?;
-        let publish = sqlx::query("SELECT quiz_publish($1, $2)");
-        let rows: Vec<_> = questions.iter().map(saved).collect();
-        publish.bind(sqlx::types::Json(rows)).bind(NONE_PASSED).execute(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(())
+        let left = Duration::from_secs(self.limits.quiz_deadline_seconds).saturating_sub(job.age);
+        if left.is_zero() {
+            return self.publish(lease, TOO_LATE).await;
+        }
+        self.fill(lease, job, left).await?;
+        self.publish(lease, NONE_PASSED).await
     }
 }

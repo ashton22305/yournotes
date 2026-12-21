@@ -18,6 +18,12 @@ async function reply(route: Route, body: unknown): Promise<Response> {
   return out === undefined ? new Response(null, { status: 204 }) : json(out);
 }
 
+/** A reply held back until the test sends it, so that replies can arrive out of order. */
+export function held() {
+  const { promise, resolve } = Promise.withResolvers<Response>();
+  return { route: () => promise, send: (body: unknown) => resolve(json(body)) };
+}
+
 export function server(routes: Record<string, Route>) {
   const calls: { key: string; body: unknown }[] = [];
   vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
