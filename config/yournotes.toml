@@ -63,6 +63,8 @@ deletion_days = 30
 usage_keep_days = 2
 answer_seconds = 60
 model_call_seconds = 20
+# A call made by a background job may take longer: nobody is waiting on it.
+job_model_call_seconds = 120
 model_wait_seconds = 10
 # A model that answers 429 is tried once more after this, within the one call's time limit.
 model_retry_seconds = 2

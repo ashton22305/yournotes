@@ -272,7 +272,9 @@ The only service that reads model keys or connects to a model. It has two listen
   which one they use. Admins set the shared model. Adding or changing one checks the URL and tries
   the model before saving (section 8).
 - **Internal** (api and worker only): one chat call. The api sends the user's session, and the user's
-  chosen model is used; the worker sends its lease, and the job fixes the model.
+  chosen model is used; the worker sends its lease, and the job fixes the model: the one its owner had
+  chosen when the job was queued. If that model is deleted the job's calls are refused. The shared
+  model's limits count a job's calls as they count questions, and a job waits when they run out.
 - **Keeps:** one queue per model, chat ahead of jobs.
 - **Never sees:** the content tables. It gets prompts as they pass through and stores none.
 

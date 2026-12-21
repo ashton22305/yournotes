@@ -79,30 +79,31 @@ worker source UPDATE (media_type, pages)
 account all_rows PERMISSIVE [admin, auth] ALL using(true) check()
 account own PERMISSIVE [api, gateway] ALL using((id = ( SELECT current_account() AS current_account))) check()
 chunk one_file RESTRICTIVE [worker] ALL using(((source_id = ( SELECT live_lease.source_id
-   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error))) OR (note_version_id = ( SELECT live_lease.note_version_id
-   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error))))) check()
+   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, endpoint_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error))) OR (note_version_id = ( SELECT live_lease.note_version_id
+   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, endpoint_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error))))) check()
 chunk own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 citation own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 conversation own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
+endpoint one_model RESTRICTIVE [gateway] ALL using(((( SELECT (live_session()).account_id AS account_id) IS NOT NULL) OR (id = ( SELECT (live_lease()).endpoint_id AS endpoint_id)))) check()
 endpoint own PERMISSIVE [api, gateway] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 endpoint shared_read PERMISSIVE [api, gateway] SELECT using(((account_id IS NULL) AND (( SELECT current_account() AS current_account) IS NOT NULL))) check()
 endpoint shared_write PERMISSIVE [gateway] ALL using(((account_id IS NULL) AND ( SELECT is_recent_admin() AS is_recent_admin))) check(((account_id IS NULL) AND ( SELECT is_recent_admin() AS is_recent_admin)))
 job one_job RESTRICTIVE [worker] ALL using((id = ( SELECT live_lease.id
-   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error)))) check()
+   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, endpoint_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error)))) check()
 job own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 message own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 note own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 note_version one_version RESTRICTIVE [worker] ALL using((id = ( SELECT live_lease.note_version_id
-   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error)))) check()
+   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, endpoint_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error)))) check()
 note_version own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 notebook own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 private_grant own PERMISSIVE [gateway] ALL using(((account_id = ( SELECT current_account() AS current_account)) OR ((account_id IS NULL) AND (( SELECT current_account() AS current_account) IS NOT NULL)))) check()
 segment one_file RESTRICTIVE [worker] ALL using((source_id = ( SELECT live_lease.source_id
-   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error)))) check()
+   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, endpoint_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error)))) check()
 segment own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 shared_usage own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 source one_file RESTRICTIVE [worker] ALL using((id = ( SELECT live_lease.source_id
-   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error)))) check()
+   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, endpoint_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error)))) check()
 source only_uploads RESTRICTIVE [api] DELETE using((status = 'uploading'::text)) check()
 source own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 
@@ -201,9 +202,10 @@ l2_normalize(vector) definer=false [admin, api, auth, gateway, worker]
 l2_norm(halfvec) definer=false [admin, api, auth, gateway, worker]
 l2_norm(sparsevec) definer=false [admin, api, auth, gateway, worker]
 line_count(text) definer=false []
-live_lease() definer=true [worker]
+live_lease() definer=true [gateway, worker]
 live_session() definer=true [admin, api, auth, gateway, worker]
 location_within(jsonb,jsonb) definer=false []
+pin_model() definer=true []
 publish_file(uuid) definer=true []
 publish_version(uuid) definer=true []
 quota_of(uuid) definer=true []
