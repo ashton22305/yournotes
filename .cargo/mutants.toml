@@ -7,7 +7,7 @@ additional_cargo_args = ["--all-features", "--locked"]
 
 # Not worth changing: thin start-up code that the end-to-end tests cover, the test provider, and
 # the logger (its output is not a promise).
-exclude_globs = ["src/bin/**", "src/log.rs"]
+exclude_globs = ["src/bin/**", "crates/core/src/log.rs"]
 
 # Functions that only format text for people or Debug output, and the upload loop: a stream of awaits
 # against the file store and database. The end-to-end tests prove that loop (a file that is not a

@@ -12,7 +12,7 @@ WEB = re.compile(r"eslint-disable|svelte-ignore|@ts-ignore|@ts-expect-error|@ts-
 
 
 def rust_files():
-    for path in sorted(pathlib.Path("src").rglob("*.rs")) + [pathlib.Path("build.rs")]:
+    for path in sorted([*pathlib.Path("src").rglob("*.rs"), *pathlib.Path("crates").rglob("*.rs")]):
         if path.exists():
             yield path
 

@@ -138,7 +138,7 @@ jobs:
           tool: cargo-llvm-cov
       # Nothing is left out. The programs in src/bin are run as processes by tests/programs.
       - run: >
-          cargo llvm-cov --all-features --locked --summary-only --fail-under-lines 85 --fail-under-functions 90
+          cargo llvm-cov --workspace --all-features --locked --summary-only --fail-under-lines 85 --fail-under-functions 90
 
   mutants:
     name: tests notice changes to the changed lines
@@ -177,14 +177,29 @@ jobs:
         with:
           tool: cargo-mutants
       - name: the lines this pull request changes
-        run: git diff "origin/${{ github.base_ref }}...HEAD" -- 'src/**/*.rs' > changes.diff
+        # Both places are named, so that a file that only moved is seen as moved and not as new.
+        run: git diff -M "origin/${{ github.base_ref }}...HEAD" -- 'src/**/*.rs' 'crates/**/*.rs' > changes.diff
       - name: change each one, run the tests, and require a failure
+        env:
+          # The toolchain actions turn this off, and then each change rebuilds its crate from nothing.
+          CARGO_INCREMENTAL: "1"
         run: |
-          if [ -s changes.diff ]; then
-            cargo mutants --in-diff changes.diff --no-shuffle --output mutants.out --jobs 1 --cap-lints=true
-          else
+          if [ ! -s changes.diff ]; then
             echo "no Rust lines changed"
+            exit 0
           fi
+          run() {
+            cargo mutants --in-diff changes.diff --no-shuffle --output . --jobs 1 --cap-lints=true "$@"
+          }
+          # First the tests of the changed crate alone. Exit 2 is a change they missed and 3 one they
+          # timed out on: those, and only those, then face every test in the workspace.
+          status=0
+          run || status=$?
+          case $status in
+            0) ;;
+            2 | 3) run --iterate --test-workspace=true ;;
+            *) exit "$status" ;;
+          esac
       - if: failure()
         uses: actions/upload-artifact@v4
         with:

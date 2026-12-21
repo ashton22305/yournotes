@@ -1,0 +1,16 @@
+[package]
+name = "yn-fetcher"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+yn-core = { path = "../core", version = "0.1.0" }
+axum.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

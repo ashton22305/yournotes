@@ -1,5 +1,5 @@
 {
-  "path": ["src", "web/src", "web/tests", "tests", "scripts"],
+  "path": ["src", "crates", "web/src", "web/tests", "tests", "scripts"],
   "format": ["rust", "typescript", "javascript", "markup", "svelte", "astro", "python"],
   "ignore": ["**/node_modules/**", "**/dist/**", "**/*.css", "**/*.snap"],
   "minLines": 8,

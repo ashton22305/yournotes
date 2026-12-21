@@ -1,0 +1,21 @@
+[package]
+name = "yn-answers"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+yn-core = { path = "../core", version = "0.1.0" }
+base64.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+unicode-normalization.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

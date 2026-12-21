@@ -2,9 +2,10 @@
 //! gateway's keys, sets the shared model. `migrate grant <email|shared> <host> <port>`
 //! allows a private model address. `migrate reembed` embeds again what another embedding model did.
 
-use yournotes::config::{Limits, env};
-use yournotes::vault::Vault;
-use yournotes::{db, setup, storage};
+use yn_core::config::{Limits, env};
+use yn_core::vault::Vault;
+use yn_core::{db, storage};
+use yn_setup::setup;
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -29,13 +30,13 @@ async fn prepare(pool: &sqlx::PgPool, limits: &Limits) -> Result<(), Failure> {
     blobs.create_container().await?;
     queue.create().await?;
     start_shared_model(pool, limits).await?;
-    yournotes::log::info("migrated", serde_json::json!({}));
+    yn_core::log::info("migrated", serde_json::json!({}));
     Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Failure> {
-    yournotes::log::init("migrate");
+    yn_core::log::init("migrate");
     let limits = Limits::load()?;
     let pool = db::pool(&env("DATABASE_URL")?, limits.db_connections_migrate, limits.db_acquire_seconds)?;
     let args: Vec<String> = std::env::args().skip(1).collect();

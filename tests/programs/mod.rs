@@ -14,10 +14,10 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use yournotes::config::Limits;
-use yournotes::services::office::OfficeLimits;
-use yournotes::services::parser::{Flags, Rules};
-use yournotes::services::render::PictureRules;
+use yn_core::config::Limits;
+use yn_parser::office::OfficeLimits;
+use yn_parser::parser::{Flags, Rules};
+use yn_parser::render::PictureRules;
 
 const API: &str = env!("CARGO_BIN_EXE_api");
 const AUTH: &str = env!("CARGO_BIN_EXE_auth");

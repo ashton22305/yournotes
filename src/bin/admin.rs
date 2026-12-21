@@ -1,8 +1,8 @@
 use std::sync::Arc;
-use yournotes::config::{Limits, env, env_or};
-use yournotes::oidc::{Directory, Provider};
-use yournotes::services::admin::{Admin, router};
-use yournotes::{db, web};
+use yn_accounts::admin::{Admin, router};
+use yn_accounts::oidc::{Directory, Provider};
+use yn_core::config::{Limits, env, env_or};
+use yn_core::{db, web};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -28,7 +28,7 @@ fn state(limits: &Limits) -> Result<Arc<Admin>, Failure> {
 
 #[tokio::main]
 async fn main() -> Result<(), Failure> {
-    yournotes::log::init("admin");
+    yn_core::log::init("admin");
     let limits = Limits::load()?;
     let origin = env("PUBLIC_ORIGIN")?;
     let app = web::service(router(state(&limits)?), Some(&origin), limits.json_body_bytes(), &limits);

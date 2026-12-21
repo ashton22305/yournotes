@@ -1,7 +1,7 @@
 use std::sync::Arc;
-use yournotes::config::{Limits, env, env_or};
-use yournotes::services::api::{Api, router};
-use yournotes::{db, llm::Embedder, storage, web};
+use yn_api::api::{Api, router};
+use yn_core::config::{Limits, env, env_or};
+use yn_core::{db, llm::Embedder, storage, web};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -21,7 +21,7 @@ fn state(limits: &Limits) -> Result<Arc<Api>, Failure> {
 
 #[tokio::main]
 async fn main() -> Result<(), Failure> {
-    yournotes::log::init("api");
+    yn_core::log::init("api");
     let limits = Limits::load()?;
     let origin = env("PUBLIC_ORIGIN")?;
     let app = web::service(router(state(&limits)?), Some(&origin), limits.json_body_bytes(), &limits);
