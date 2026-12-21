@@ -915,6 +915,7 @@ CI also runs checks that need no judgement, and each fails the build (`.github/w
 | `cargo deny`, `npm audit` | Advisories, licences, banned crates (a second TLS stack), where crates come from |
 | `hadolint`, `trivy config`, `docker compose config`, `gitleaks` | Dockerfiles, container settings, Compose files, secrets in the history |
 | `cargo llvm-cov --fail-under-lines 85 --fail-under-functions 90` | At least 85% of the Rust lines and 90% of the functions are run by the cargo tests (unit, database and service tests). Nothing is left out, the start-up code in `src/bin` included |
+| `npm test` (in the test workflow) | At least 85% of the lines and 90% of the functions of `web/src` are run by the unit and component tests (Vitest) |
 | `cargo mutants --in-diff` (pull requests, except those of the first pass, whose whole codebase was new, and of the second) | Each changed line of Rust is altered a little, and the tests must fail. A test that passes either way proves nothing |
 
 Mutation testing covers only the lines a pull request changes, so its cost follows the size of the
@@ -934,23 +935,20 @@ so these are the tests that count the start-up code.
 ### Frontend
 
 What checks the web code today: `svelte-check`, ESLint with the same size and complexity limits as
-Rust, Prettier, `knip`, `jscpd`, a build that fails on anything the CSP forbids, and one Playwright
+Rust, Prettier, `knip`, `jscpd`, a build that fails on anything the CSP forbids, unit and component
+tests of `web/src` with a coverage floor (`web/tests`, Vitest), and one Playwright
 script (`tests/e2e/browser.py`). The script clicks through the screens in Chromium against the test
 stack, fails on any console error and checks that a notebook does not scroll sideways at 320px.
 
-The logic has no unit tests, and the script stops at its first failure and does not try what goes
-wrong. Decided, to be built before quizzes:
+The script stops at its first failure and does not try what goes wrong. Decided, to be built before
+quizzes:
 
-- **Unit and component tests** with Vitest, for `web/src/lib` and the Svelte components.
 - **Browser tests** split by screen, including what the test stack does not produce on its own,
   faked in Playwright: a failed upload, an answer stream that breaks midway, a reply that arrives
   after the user has moved on.
 - **Accessibility:** an axe scan of each screen.
 - **Phone layout:** on every screen, no sideways scroll at 320px and touch targets of at least 44px.
 - **Browsers:** Chromium, Firefox and WebKit.
-
-- **Coverage:** the web code gets the same floor as the Rust, at least 85% of lines and 90% of
-  functions.
 
 Screenshots are not compared.
 

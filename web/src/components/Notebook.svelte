@@ -12,6 +12,7 @@
     type SourceFile,
     type Stage,
   } from '../lib/api';
+  import { latest } from '../lib/latest';
   import { Notes } from '../lib/notes.svelte';
   import Answer from './Answer.svelte';
   import { isOffice, OFFICE_FACT } from '../lib/office';
@@ -36,14 +37,20 @@
   let pageError = $state('');
   let uploading = $state<string[]>([]);
   let pollSeconds = $state<number | null>(null);
+  /** A question asked before the conversations are in would be put in one of its own, then lost. */
+  let loaded = $state(false);
+  /** The chosen conversation's messages are on their way. */
+  let opening = $state(false);
+  let opened = 0;
 
   const states = { uploading: 'Uploading', queued: 'Waiting', processing: 'Reading', ready: 'Ready', failed: '' };
   const busy = $derived(notes.processing || files.some((f) => f.status === 'queued' || f.status === 'processing'));
   const ready = $derived(notes.ready || files.some((f) => f.status === 'ready'));
 
-  async function loadFiles() {
-    files = await api('GET', `/api/notebooks/${id}/sources`);
-  }
+  const loadFiles = latest(
+    () => api<SourceFile[]>('GET', `/api/notebooks/${id}/sources`),
+    (found) => (files = found),
+  );
   async function load() {
     try {
       pollSeconds = (await api<{ file_poll_seconds: number }>('GET', '/api/settings')).file_poll_seconds;
@@ -53,14 +60,25 @@
       const models = await api<Models>('GET', '/api/endpoints');
       usable = models.choice === 'shared' ? models.shared !== null : models.choice !== null;
       if (conversations[0]) await open(conversations[0].id);
+      loaded = true;
     } catch (e) {
       pageError = message(e);
     }
   }
   async function open(conversation: string | null) {
+    const mine = ++opened;
     current = conversation;
     askError = null;
-    messages = conversation ? await api('GET', `/api/conversations/${conversation}/messages`) : [];
+    messages = [];
+    opening = !!conversation;
+    if (!conversation) return;
+    try {
+      const found = await api<Message[]>('GET', `/api/conversations/${conversation}/messages`);
+      if (mine === opened) messages = found;
+    } catch (e) {
+      if (mine === opened) askError = new ApiError('internal', message(e));
+    }
+    if (mine === opened) opening = false;
   }
 
   // While any file or note is being processed, look again every few seconds.
@@ -110,14 +128,17 @@
   }
 
   async function removeConversation() {
-    if (!current || !confirm('Delete this conversation?')) return;
+    const doomed = current;
+    if (!doomed || working || !confirm('Delete this conversation?')) return;
+    working = 'Deleting';
     try {
-      await api('DELETE', `/api/conversations/${current}`);
-      conversations = conversations.filter((c) => c.id !== current);
+      await api('DELETE', `/api/conversations/${doomed}`);
+      conversations = conversations.filter((c) => c.id !== doomed);
       await open(conversations[0]?.id ?? null);
     } catch (e) {
       askError = e as ApiError;
     }
+    working = '';
   }
 
   function progressText(p: Stage): string {
@@ -137,14 +158,17 @@
 
   async function submit(event?: Event) {
     event?.preventDefault();
-    if (!question.trim() || working || !ready) return;
+    if (!loaded || opening || !question.trim() || working || !ready) return;
     askError = null;
     working = 'Searching your files';
+    const sent = question;
     try {
-      const saved = await ask(await conversationToAsk(), question, (p: Stage) => (working = progressText(p)));
+      const saved = await ask(await conversationToAsk(), sent, (p: Stage) => (working = progressText(p)));
       messages = [...messages, ...saved];
-      question = '';
-      conversations = await api('GET', `/api/notebooks/${id}/conversations`);
+      // A follow-up typed while the answer was on its way stays.
+      if (question === sent) question = '';
+      // Only the titles: the answer is in, so failing here is not a failure to ask.
+      conversations = await api<Conversation[]>('GET', `/api/notebooks/${id}/conversations`).catch(() => conversations);
     } catch (e) {
       askError = e instanceof ApiError ? e : new ApiError('internal', message(e));
     }
@@ -243,7 +267,7 @@
                 if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) void submit(e);
               }}></textarea>
           </label>
-          <button class="primary" disabled={!ready || !!working}>Ask</button>
+          <button class="primary" disabled={!loaded || opening || !ready || !!working}>Ask</button>
           {#if !ready}<span class="secondary">Add a file or a note and wait for it to be ready.</span>{/if}
         </form>
       {/if}
