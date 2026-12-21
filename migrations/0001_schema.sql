@@ -300,11 +300,6 @@ CREATE TABLE quiz (
   requested integer NOT NULL CHECK (requested > 0),
   status text NOT NULL DEFAULT 'processing' CHECK (status IN ('processing', 'ready', 'failed')),
   error text,
-  -- How far making it has got, so that a job that stops resumes: which pass over the material,
-  -- how many questions that pass is for, and how many of its model calls are done.
-  pass integer NOT NULL DEFAULT 0,
-  pass_count integer NOT NULL DEFAULT 0,
-  next_part integer NOT NULL DEFAULT 0,
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   FOREIGN KEY (notebook_id, account_id) REFERENCES notebook (id, account_id) ON DELETE CASCADE,
   CHECK ((status = 'failed') = (error IS NOT NULL)),
@@ -413,6 +408,9 @@ CREATE TABLE job (
   parsed boolean NOT NULL DEFAULT false,
   chunks_total integer NOT NULL DEFAULT 0,
   chunks_embedded integer NOT NULL DEFAULT 0,
+  -- How far a quiz job has got, so that one that stops resumes. It holds a draft with its key, so
+  -- the api role is not granted it.
+  quiz_progress jsonb,
   error text,
   FOREIGN KEY (source_id, notebook_id, account_id)
     REFERENCES source (id, notebook_id, account_id) ON DELETE CASCADE,

@@ -179,8 +179,8 @@ impl Worker {
 
     async fn wait_until(&self, lease: &str, limit: &Error) -> Result<()> {
         let mut tx = db::as_lease(&self.db, lease).await?;
-        let release = sqlx::query("SELECT release_until($1::timestamptz)").bind(&limit.retry_at);
-        release.execute(&mut *tx).await?;
+        let release = sqlx::query("SELECT release_until($1::timestamptz, $2)").bind(&limit.retry_at);
+        release.bind(self.limits.quiz_deadline_seconds as i64).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -329,6 +329,9 @@ impl Worker {
     /// made beside files and notes, so that a long one holds no upload back.
     pub async fn run_forever(&self, drain: bool, stop: Shutdown) {
         tokio::join!(self.serve(false, drain, &stop), self.serve(true, drain, &stop));
+        // Draining, one loop may have taken the message that woke the other after it had left.
+        self.run_all(false, &stop).await;
+        self.run_all(true, &stop).await;
     }
 
     async fn serve(&self, quizzes: bool, drain: bool, stop: &Shutdown) {

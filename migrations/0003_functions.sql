@@ -413,12 +413,16 @@ BEGIN
 END $$;
 
 -- As 'waiting', for a limit that says when it frees up: not looked at before then.
-CREATE FUNCTION release_until(p_at timestamptz) RETURNS void
+-- A quiz is looked at again no later than its deadline, p_quiz_seconds after it was asked for.
+CREATE FUNCTION release_until(p_at timestamptz, p_quiz_seconds bigint) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
-DECLARE j public.job := public.hold_lease();
+DECLARE j public.job := public.hold_lease(); deadline timestamptz;
 BEGIN
+  SELECT q.created_at + make_interval(secs => p_quiz_seconds) INTO deadline
+  FROM public.quiz q WHERE q.id = j.quiz_id;
+  -- least() passes over a null: only a quiz has a deadline.
   UPDATE public.job SET state = 'queued', lease_hash = NULL, lease_until = NULL, waits = waits + 1,
-    run_after = greatest(p_at, clock_timestamp() + public.backoff(j.waits))
+    run_after = least(greatest(p_at, clock_timestamp() + public.backoff(j.waits)), deadline)
   WHERE id = j.id;
 END $$;
 
@@ -517,7 +521,7 @@ GRANT EXECUTE ON FUNCTION storage_used() TO admin;
 GRANT EXECUTE ON FUNCTION start_upload(uuid, text, text),
   finish_upload(uuid, bytea, bigint, text), delete_source(uuid), delete_notebook(uuid),
   create_note(uuid, text, text, text), save_note(uuid, text, text, text), delete_note(uuid) TO api;
-GRANT EXECUTE ON FUNCTION claim_job(boolean), hold_lease(), renew_lease(), release_job(text), release_until(timestamptz),
+GRANT EXECUTE ON FUNCTION claim_job(boolean), hold_lease(), renew_lease(), release_job(text), release_until(timestamptz, bigint),
   ingest_start(), ingest_publish(), ingest_fail(text), sweep(), waiting_jobs() TO worker;
 
 RESET ROLE;
@@ -574,13 +578,11 @@ BEGIN
 END $$;
 
 -- What the leased quiz asks for, how long ago, and how far making it has got.
-CREATE FUNCTION quiz_state()
-RETURNS TABLE (requested integer, age_seconds bigint, pass integer, pass_count integer, next_part integer)
+CREATE FUNCTION quiz_state() RETURNS TABLE (requested integer, age_seconds bigint, progress jsonb)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
-  SELECT q.requested, extract(epoch FROM clock_timestamp() - q.created_at)::bigint, q.pass,
-         q.pass_count, q.next_part
-  FROM public.quiz q
-  WHERE session_user = 'worker' AND q.id = (SELECT quiz_id FROM public.live_lease())
+  SELECT q.requested, extract(epoch FROM clock_timestamp() - q.created_at)::bigint, j.quiz_progress
+  FROM public.live_lease() j JOIN public.quiz q ON q.id = j.quiz_id
+  WHERE session_user = 'worker'
 $$;
 
 -- The questions saved so far, so that none is asked again.
@@ -638,8 +640,9 @@ BEGIN
   RETURN true;
 END $$;
 
--- One model call's checked questions and how far that brings the quiz, together.
-CREATE FUNCTION quiz_save(p_questions jsonb, p_pass integer, p_pass_count integer, p_next integer)
+-- What a model call yielded (a draft, or the questions checked) and how far that brings the quiz,
+-- together.
+CREATE FUNCTION quiz_save(p_questions jsonb, p_progress jsonb)
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE j public.job := public.hold_lease(); question jsonb; made integer;
 BEGIN
@@ -648,8 +651,7 @@ BEGIN
   FOR question IN SELECT * FROM jsonb_array_elements(p_questions) LOOP
     IF public.add_question(j, made + 1, question) THEN made := made + 1; END IF;
   END LOOP;
-  UPDATE public.quiz SET pass = p_pass, pass_count = p_pass_count, next_part = p_next
-  WHERE id = j.quiz_id;
+  UPDATE public.job SET quiz_progress = p_progress WHERE id = j.id;
 END $$;
 
 -- The quiz and its job are finished together. With no question saved, the quiz fails.
@@ -668,6 +670,6 @@ END $$;
 
 GRANT EXECUTE ON FUNCTION create_quiz(uuid, uuid[], uuid[], integer, integer, text), delete_quiz(uuid) TO api;
 GRANT EXECUTE ON FUNCTION quiz_state(), quiz_asked(), quiz_passages(),
-  quiz_save(jsonb, integer, integer, integer), quiz_publish(text) TO worker;
+  quiz_save(jsonb, jsonb), quiz_publish(text) TO worker;
 
 RESET ROLE;

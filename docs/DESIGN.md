@@ -642,11 +642,11 @@ changes go through database functions, each callable only by the role shown.
 | `claim_job(quiz)` | worker | A new random lease token for one eligible job, or nothing; only quizzes, or only the rest, when asked |
 | `renew_lease()` | worker | Extends by 2 minutes; called every 30 seconds |
 | `release_job(why)` | worker | `waiting`, `failed` or `shutdown`, below |
-| `release_until(at)` | worker | As `waiting`, and not due before the time a usage limit frees up |
+| `release_until(at, seconds)` | worker | As `waiting`, and not due before the time a usage limit frees up, or a quiz's deadline if sooner |
 | `ingest_start`, `ingest_publish`, `ingest_fail` | worker | File or note version and job states, together |
 | `create_quiz`, `delete_quiz` | api | Write a quiz, its material and its job together; delete it |
 | `quiz_state`, `quiz_asked`, `quiz_passages` | worker | Read the leased quiz: how far it has got, its saved questions, its material |
-| `quiz_save`, `quiz_publish` | worker | Save one part's questions; finish the quiz and its job |
+| `quiz_save`, `quiz_publish` | worker | Save a part's draft or questions and how far it has got; finish the quiz and its job |
 | `sweep()` | maintenance | Removes uploads with no activity for a while (a setting, default an hour), accounts deleted long enough ago, expired sessions, old usage records, replaced note versions no answer cites |
 | `waiting_jobs()` | maintenance | Jobs whose queue message may have been lost |
 
@@ -829,8 +829,9 @@ The student ticks ready files and notes (all are ticked to begin with) and says 
    the options in the order the student will. A question is kept only if it finds the marked option
    correct, no other, and shown by the cited passages.
 5. A question sharing 0.8 of its words with one already kept is dropped.
-6. Each part's kept questions are saved as soon as they are checked, with how far the job has got, so
-   a job that waits or stops resumes there. The database leaves out any citation whose file or note
+6. Each part's draft is saved before it is checked, and its kept questions as soon as they are, with
+   how far the job has got, so a job that waits or stops resumes there and buys no draft twice. If
+   the material has changed meanwhile, the pass starts again. The database leaves out any citation whose file or note
    has gone meanwhile, and any question left with none.
 7. If there are too few, steps 1 to 6 run once more for the rest.
 

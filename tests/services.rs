@@ -1012,17 +1012,23 @@ async fn a_quiz_whose_calls_time_out_is_counted_and_finished_with_what_it_had() 
     }
 }
 
-#[tokio::test]
-async fn a_quiz_being_made_does_not_hold_back_an_upload() {
+/// A stack with a quiz queued whose draft takes a while: its student, notebook and id.
+async fn slow_quiz() -> (Stack, Person, String, String) {
     let s = stack().await;
     let c = cast(&s).await;
-    let student = &c.student;
+    let student = c.student;
     let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
     let note = json!({"title": "n", "body": "A slow-chat page about the nucleus."});
     let note = id(&student.ok("POST", &format!("/api/notebooks/{notebook}/notes"), Some(note), 201).await);
     process(&s).await;
     let quizzes = format!("/api/notebooks/{notebook}/quizzes");
     let quiz = id(&student.ok("POST", &quizzes, asked(&[], &[&note], 1), 202).await);
+    (s, student, notebook, quiz)
+}
+
+#[tokio::test]
+async fn a_quiz_being_made_does_not_hold_back_an_upload() {
+    let (s, student, notebook, quiz) = slow_quiz().await;
     let uploaded = async {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         let file = id(&student.upload(&notebook, "lecture.pdf", &lecture()).await.json());
@@ -1040,4 +1046,18 @@ async fn a_quiz_being_made_does_not_hold_back_an_upload() {
         seen = uploaded => seen,
     };
     assert_eq!(seen["status"], "processing", "the file was ready first: {seen}");
+}
+
+#[tokio::test]
+async fn a_draining_worker_leaves_nothing_queued_behind_a_quiz() {
+    let (s, student, notebook, _) = slow_quiz().await;
+    // Uploaded once the file loop has drained and left; the quiz loop takes its message.
+    let uploaded = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        id(&student.upload(&notebook, "lecture.pdf", &lecture()).await.json())
+    };
+    let working = s.worker.run_forever(true, web::Shutdown::listen().unwrap());
+    let (file, ()) = tokio::join!(uploaded, working);
+    let seen = student.ok("GET", &format!("/api/sources/{file}"), None, 200).await;
+    assert_eq!(seen["status"], "ready", "{seen}");
 }
