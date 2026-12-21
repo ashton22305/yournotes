@@ -1,0 +1,101 @@
+# DEVELOPMENT ONLY. Compose reads this file with compose.yaml by itself. Every password and key here is
+# public, and the fake sign-in lets anyone be anyone: never use it for anything others can reach.
+#
+# For a real model, put OPENROUTER_API_KEY=... in .env, which git ignores.
+
+x-origin: &origin
+  PUBLIC_ORIGIN: https://localhost:8443
+# The base64 of 32 zero bytes: plainly not a secret.
+x-storage: &storage
+  STORAGE_KEY: &storage-key AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+x-gateway: &gateway-keys
+  GATEWAY_KEYS: 1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+
+services:
+  proxy:
+    environment: *origin
+
+  auth:
+    environment:
+      <<: *origin
+      DATABASE_URL: postgres://auth:development@postgres/yournotes
+      OIDC_AUTHORITY: http://fake:8080
+      OIDC_CLIENT_ID: yournotes
+      OIDC_CLIENT_SECRET: fake
+    networks: [faketest]
+
+  admin:
+    environment:
+      <<: *origin
+      DATABASE_URL: postgres://admin:development@postgres/yournotes
+      OIDC_AUTHORITY: http://fake:8080
+      GRAPH_CLIENT_ID: yournotes-admin
+      GRAPH_CLIENT_SECRET: fake
+      GRAPH_URL: http://fake:8080/graph
+      TENANT_DOMAIN: example.onmicrosoft.com
+    networks: [faketest]
+
+  api:
+    environment:
+      <<: [*origin, *storage]
+      DATABASE_URL: postgres://api:development@postgres/yournotes
+    networks: [faketest]
+
+  gateway:
+    environment:
+      <<: [*origin, *gateway-keys]
+      DATABASE_URL: postgres://gateway:development@postgres/yournotes
+    networks: [faketest]
+
+  worker:
+    environment:
+      <<: *storage
+      DATABASE_URL: postgres://worker:development@postgres/yournotes
+    networks: [faketest]
+
+  maintenance:
+    environment:
+      <<: *storage
+      DATABASE_URL: postgres://worker:development@postgres/yournotes
+
+  # Every image is built with the test feature, so that the code is compiled once and not once with
+  # it and once without.
+  parser:
+    build: {args: {FEATURES: testkit}}
+
+  # Also sets the shared model: the test provider's, or OpenRouter's if there is a key.
+  migrate:
+    build: {args: {FEATURES: testkit}}
+    environment:
+      <<: [*storage, *gateway-keys]
+      DATABASE_URL: postgres://postgres:development@postgres/yournotes
+      AUTH_DB_PASSWORD: development
+      ADMIN_DB_PASSWORD: development
+      API_DB_PASSWORD: development
+      WORKER_DB_PASSWORD: development
+      GATEWAY_DB_PASSWORD: development
+      TEST_MODEL_URL: http://fake:8080/v1
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: development
+
+  azurite:
+    environment:
+      AZURITE_ACCOUNTS: yournotes:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+
+  # A fake sign-in provider, chat model and embedding API.
+  fake:
+    image: yournotes-fake
+    build: {context: ., target: service, args: {FEATURES: testkit}}
+    command: [fake-provider]
+    environment:
+      FAKE_URL: http://fake:8080
+      FAKE_PUBLIC_URL: http://localhost:8090
+    ports: ["127.0.0.1:8090:8080"]
+    networks: [faketest]
+
+networks:
+  # Outside the blocked Compose range, so the gateway may be granted access to the fake model.
+  faketest: {ipam: {config: [{subnet: 10.213.0.0/24}]}}

@@ -13,6 +13,8 @@ use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 use yournotes::config::Limits;
 use yournotes::error::Code;
+use yournotes::setup::{Start, start_shared_model};
+use yournotes::vault::{Vault, model_key_binding};
 use yournotes::{db, setup};
 
 struct User {
@@ -985,4 +987,32 @@ async fn a_new_embedding_model_puts_files_and_notes_back_to_be_embedded_only() {
     let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
     let held = sqlx::query("SELECT renew_lease()").execute(&mut *tx).await;
     assert_eq!(yournotes::error::Error::from(held.unwrap_err()).code, Code::LeaseLost);
+}
+
+#[tokio::test]
+async fn development_starts_with_a_shared_model_and_keeps_an_admins_choice() {
+    let w = world().await;
+    let limits = Limits::load().unwrap();
+    let vault = Vault::parse("1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").unwrap();
+    let start = |key: Option<&str>| Start { test_url: Some("http://fake:8080/v1".into()), key: key.map(Into::into) };
+    let saved = async || -> (Uuid, String, Option<Vec<u8>>, Option<i32>) {
+        let sql = "SELECT id, base_url, key_cipher, key_version FROM endpoint WHERE account_id IS NULL";
+        sqlx::query_as(sql).fetch_one(&w.owner).await.unwrap()
+    };
+    start_shared_model(&w.owner, &limits, &vault, &start(None)).await.unwrap();
+    let (id, url, cipher, _) = saved().await;
+    assert_eq!((url.as_str(), cipher), ("http://fake:8080/v1", None));
+
+    // A key replaces the test provider's model, and is encrypted for that row and URL.
+    start_shared_model(&w.owner, &limits, &vault, &start(Some("sk-one"))).await.unwrap();
+    let (same, url, cipher, version) = saved().await;
+    assert_eq!((same, &url), (id, &limits.default_model_url));
+    let bound = model_key_binding(None, id, &url);
+    assert_eq!(vault.decrypt(&cipher.unwrap(), version.unwrap(), &bound).unwrap(), "sk-one");
+
+    sqlx::query("UPDATE endpoint SET base_url = 'https://models.example/v1'").execute(&w.owner).await.unwrap();
+    for key in [None, Some("sk-two")] {
+        start_shared_model(&w.owner, &limits, &vault, &start(key)).await.unwrap();
+        assert_eq!(saved().await.1, "https://models.example/v1");
+    }
 }

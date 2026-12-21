@@ -6,6 +6,7 @@ use crate::error::{Code, Dependency, Error, Result};
 use crate::llm::{ChatMessage, ChatReply, ChatRequest, estimate_tokens};
 use crate::netguard::{self, Range};
 use crate::vault::Vault;
+use crate::vault::model_key_binding;
 use crate::web::{Body, Session, clean_line};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -383,11 +384,6 @@ async fn probe(to: &Target<'_>, limits: &crate::config::Limits) -> Result<()> {
         .ok_or_else(|| Error::upstream(Dependency::ChatModel, "That isn't an OpenAI-compatible chat model."))
 }
 
-fn binding(owner: Option<Uuid>, id: Uuid, base_url: &str) -> String {
-    let owner = owner.map_or("shared".to_owned(), |o| o.to_string());
-    format!("{owner}|{id}|{base_url}")
-}
-
 /// A model as it is about to be saved, once everything about it has been checked.
 struct Candidate {
     owner: Option<Uuid>,
@@ -418,7 +414,7 @@ fn kept_key(app: &Gateway, old: Option<&Endpoint>, new: &Settings, base_url: &st
         return Err(Error::invalid("Enter the key again, because the URL changed."));
     }
     let cipher = o.key_cipher.as_deref().unwrap_or_default();
-    let bound = binding(o.account_id, o.id, &o.base_url);
+    let bound = model_key_binding(o.account_id, o.id, &o.base_url);
     Ok(Some(app.vault.decrypt(cipher, o.key_version.unwrap_or_default(), &bound)?))
 }
 
@@ -460,7 +456,8 @@ async fn endpoint_by_id(tx: &mut Tx, id: Uuid) -> Result<Endpoint> {
 
 /// Encrypts the key and writes the row, if it is still the revision the person saw.
 async fn write(app: &Gateway, token: &str, c: &Candidate, old: Option<&Endpoint>, new: &Settings) -> Result<Endpoint> {
-    let sealed = c.key.as_deref().map(|k| app.vault.encrypt(k, &binding(c.owner, c.id, &c.base_url))).transpose()?;
+    let sealed =
+        c.key.as_deref().map(|k| app.vault.encrypt(k, &model_key_binding(c.owner, c.id, &c.base_url))).transpose()?;
     let (cipher, version) = sealed.unzip();
     let mut tx = db::as_session(&app.db, token).await?;
     let revision = old.map_or(0, |o| new.revision.unwrap_or(o.revision));
@@ -683,7 +680,7 @@ impl Chatting {
         let Some(cipher) = &e.key_cipher else {
             return Ok(None);
         };
-        let bound = binding(e.account_id, e.id, &e.base_url);
+        let bound = model_key_binding(e.account_id, e.id, &e.base_url);
         Ok(Some(self.app.vault.decrypt(cipher, e.key_version.unwrap_or_default(), &bound)?))
     }
 

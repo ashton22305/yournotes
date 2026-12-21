@@ -14,46 +14,37 @@ locally with Docker Compose. The Azure deployment is a later step.
 
 ## Start it
 
-Each way needs Docker with Compose. `scripts/setup` writes `.env` once and will not overwrite it.
+Either way needs only Docker with Compose. There is nothing to set up first: Compose reads
+[`compose.override.yaml`](compose.override.yaml) by itself, which is for **development only**. Its
+passwords and keys are public, and **anyone can sign in as anyone** through its fake sign-in.
 
 ### 1. With the test provider
 
-No Entra tenant, AI model or key: a fake one stands in for both, **anyone can sign in as anyone**,
-and its "answers" only repeat lines from your files. (With a key in `deploy/secrets/openrouter.key`,
-setup prepares way 2 instead.)
+No Entra tenant, AI model or key: a fake one stands in for the sign-in and the chat model, and its
+"answers" only repeat lines from your files. Search uses a small local embedding model.
 
 ```sh
-scripts/setup --fake
-docker compose up -d --build
-docker compose run --rm migrate migrate grant shared fake 8080
-```
-
-Open <https://localhost:8443>, accept the local certificate and sign in as `admin@example.com`. On the
-Admin page choose "Set shared model", open "Model and provider" and enter URL `http://fake:8080/v1`,
-any name and model, context 16000,
-and any text as the key (the form asks for one; the test provider ignores it).
-
-You should see the model saved; then, in a new notebook, an added file becomes ready and a question
-using its words is answered with a citation.
-
-### 2. Locally, with a real model
-
-Put an OpenRouter key in `deploy/secrets/openrouter.key` (ignored by git; use a separate key with a
-low spend limit) **before** running setup, which then sets up the local embedding model too:
-
-```sh
-scripts/setup --fake
 docker compose up -d --build              # the first build downloads the embedding model (146 MB)
-scripts/seed-model
 ```
 
-You should see setup say it found the key, then `Shared model set: GLM 5.3 (free, OpenRouter)`.
-Sign-in is still the fake one. The model is the one in `config/yournotes.toml`; `seed-model` sends the
-key to the app's own admin endpoint, which encrypts it, and never prints it.
+Open <https://localhost:8443>, accept the local certificate and sign in as `admin@example.com`.
 
-If you already have an `.env` from way 1, keep it: delete its `EMBEDDING_URL` and `EMBEDDING_MODEL`
-lines, add `COMPOSE_PROFILES=local-embedder`, run the last two commands, then
-`docker compose run --rm migrate migrate reembed` for files already added.
+You should see your notebooks; then, in a new one, an added file becomes ready and a question using
+its words is answered with a citation.
+
+### 2. With a real model
+
+Add your OpenRouter key to `.env`, which git ignores, and start as above:
+
+```sh
+echo 'OPENROUTER_API_KEY=<your key>' >> .env && chmod 600 .env
+docker compose up -d --build
+```
+
+The shared model is then the one in `config/yournotes.toml`, OpenRouter's free GLM, and its key is
+stored encrypted. Sign-in is still the fake one. Use a separate key with a low spend limit: it is
+encrypted with a key that is public here. A model you choose on the Admin page is left alone by later
+starts.
 
 ### Also
 
@@ -63,8 +54,9 @@ A model on your own computer is `http://host.docker.internal:<port>/v1`, and nee
 docker compose run --rm migrate migrate grant <your email or "shared"> host.docker.internal <port>
 ```
 
-Limits are in [`config/yournotes.toml`](config/yournotes.toml). Back up the database and file
-volumes together, and `GATEWAY_KEYS` from `.env` separately.
+Limits are in [`config/yournotes.toml`](config/yournotes.toml). Outside development, name the Compose
+files (`-f compose.yaml`) so that the override is left out, set the variables that file leaves empty,
+back up the database and file volumes together, and `GATEWAY_KEYS` separately.
 
 ## If something goes wrong
 
@@ -83,9 +75,9 @@ sudo resize2fs /dev/sda1
 was already tried twice. Wait a minute and ask again, or pick another model under "Model and
 provider". The same message can appear when saving a model, which then is not saved.
 
-**Old files are no longer found after changing the embedding model** (`EMBEDDING_MODEL`, for example
-moving from way 1 to way 2). Only passages embedded by the same model can be compared. Restart with
-the new setting, then embed them again:
+**Old files are no longer found after changing the embedding model** (`EMBEDDING_MODEL`). Only
+passages embedded by the same model can be compared. Restart with the new setting, then embed them
+again:
 
 ```sh
 docker compose up -d
@@ -94,13 +86,10 @@ docker compose run --rm migrate migrate reembed
 
 Files show as processing until this is done.
 
-**Asking says "Something went wrong" and the gateway log says "a stored model key could not be
-decrypted"** (`docker compose logs gateway`). `GATEWAY_KEYS` in `.env` is not the one the key was
-saved under, for example because `.env` was deleted and `scripts/setup` run again. Put the old value
-back. Without it, enter the keys again: `scripts/seed-model` or the Admin page for the shared model,
-and each person for their own. A new `.env` also has new database passwords, which an existing
-database refuses; if `migrate` fails on that and the old `.env` is gone, `docker compose down -v`
-starts over and **deletes all data**.
+**`migrate` fails with "password authentication failed"**, or the gateway log says "a stored model key
+could not be decrypted". The database was made with other passwords and keys than these, for example
+by an earlier version of this repository, which generated them into `.env`. `docker compose down -v`
+starts over and **deletes all data**. Remove that old `.env` too.
 
 ## Develop
 
@@ -113,7 +102,9 @@ scripts/dev cargo fmt --check
 python3 scripts/checks/limits.py          # no limit in code; config, struct and docs agree
 python3 scripts/checks/contracts.py       # routes and error codes match docs/contracts.md
 scripts/dev npm ci && scripts/dev npm run check && scripts/dev npm run build
-tests/e2e/run.py                          # against a running test-provider stack
+echo COMPOSE_FILE=compose.yaml:compose.override.yaml:deploy/compose.ci.yaml >> .env   # as CI runs it
+docker compose up -d --build              # the test provider also embeds, so no key may be in .env
+tests/e2e/run.py                          # against that stack
 tests/e2e/regressions.py                  # then this, for faults found earlier
 ```
 

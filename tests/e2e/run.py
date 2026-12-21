@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Uses the running test stack the way a person would, through the proxy.
 
-  scripts/setup --fake && docker compose up -d --build && tests/e2e/run.py
+  docker compose up -d --build && tests/e2e/run.py
 """
 import json, ssl, subprocess, sys, time, urllib.error, urllib.parse, urllib.request, uuid
 from http.cookiejar import CookieJar

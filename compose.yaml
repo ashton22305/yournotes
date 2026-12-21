@@ -1,4 +1,6 @@
-# Local development and testing. Run scripts/setup first. See README.md.
+# The services, with no secrets. `docker compose up` adds compose.override.yaml, which supplies public
+# development ones: see README.md. For anything but development, name the files (`-f compose.yaml`)
+# so that the override is left out, and set every variable below that has an empty default.
 name: yournotes
 
 x-service: &service
@@ -13,11 +15,11 @@ x-service: &service
     - ./config/yournotes.toml:/etc/yournotes.toml:ro
 
 x-env: &env
-  PUBLIC_ORIGIN: ${PUBLIC_ORIGIN}
+  PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
 
 x-storage: &storage
   STORAGE_ACCOUNT: yournotes
-  STORAGE_KEY: ${STORAGE_KEY}
+  STORAGE_KEY: ${STORAGE_KEY:-}
   BLOB_URL: http://azurite:10000/yournotes
   QUEUE_URL: http://azurite:10001/yournotes
 
@@ -51,10 +53,10 @@ services:
     command: [auth]
     environment:
       <<: *env
-      DATABASE_URL: postgres://auth:${AUTH_DB_PASSWORD}@postgres/yournotes
-      OIDC_AUTHORITY: ${OIDC_AUTHORITY}
-      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID}
-      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
+      DATABASE_URL: postgres://auth:${AUTH_DB_PASSWORD:-}@postgres/yournotes
+      OIDC_AUTHORITY: ${OIDC_AUTHORITY:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
     networks: [front, data, signin]
     depends_on: *after
 
@@ -63,12 +65,12 @@ services:
     command: [admin]
     environment:
       <<: *env
-      DATABASE_URL: postgres://admin:${ADMIN_DB_PASSWORD}@postgres/yournotes
-      OIDC_AUTHORITY: ${OIDC_AUTHORITY}
-      GRAPH_CLIENT_ID: ${GRAPH_CLIENT_ID}
-      GRAPH_CLIENT_SECRET: ${GRAPH_CLIENT_SECRET}
+      DATABASE_URL: postgres://admin:${ADMIN_DB_PASSWORD:-}@postgres/yournotes
+      OIDC_AUTHORITY: ${OIDC_AUTHORITY:-}
+      GRAPH_CLIENT_ID: ${GRAPH_CLIENT_ID:-}
+      GRAPH_CLIENT_SECRET: ${GRAPH_CLIENT_SECRET:-}
       GRAPH_URL: ${GRAPH_URL:-https://graph.microsoft.com/v1.0}
-      TENANT_DOMAIN: ${TENANT_DOMAIN}
+      TENANT_DOMAIN: ${TENANT_DOMAIN:-}
     networks: [front, data, signin]
     depends_on: *after
 
@@ -77,7 +79,7 @@ services:
     command: [api]
     environment:
       <<: [*env, *storage, *embedding]
-      DATABASE_URL: postgres://api:${API_DB_PASSWORD}@postgres/yournotes
+      DATABASE_URL: postgres://api:${API_DB_PASSWORD:-}@postgres/yournotes
       GATEWAY_URL: http://172.30.14.250:8081
     networks: [front, data, embed, models]
     depends_on: *after
@@ -87,8 +89,8 @@ services:
     command: [gateway]
     environment:
       <<: *env
-      DATABASE_URL: postgres://gateway:${GATEWAY_DB_PASSWORD}@postgres/yournotes
-      GATEWAY_KEYS: ${GATEWAY_KEYS}
+      DATABASE_URL: postgres://gateway:${GATEWAY_DB_PASSWORD:-}@postgres/yournotes
+      GATEWAY_KEYS: ${GATEWAY_KEYS:-}
       # Model calls are answered only on the network shared with api and worker.
       INTERNAL_LISTEN: 172.30.14.250:8081
     extra_hosts: ["host.docker.internal:host-gateway"]
@@ -104,7 +106,7 @@ services:
     command: [worker]
     environment:
       <<: [*storage, *embedding]
-      DATABASE_URL: postgres://worker:${WORKER_DB_PASSWORD}@postgres/yournotes
+      DATABASE_URL: postgres://worker:${WORKER_DB_PASSWORD:-}@postgres/yournotes
       PARSER_URL: http://parser:8080
     networks: [data, parse, embed, models]
     depends_on: *after
@@ -114,7 +116,7 @@ services:
     command: [maintenance]
     environment:
       <<: *storage
-      DATABASE_URL: postgres://worker:${WORKER_DB_PASSWORD}@postgres/yournotes
+      DATABASE_URL: postgres://worker:${WORKER_DB_PASSWORD:-}@postgres/yournotes
       MAINTENANCE_EVERY: "60"
     networks: [data]
     depends_on: *after
@@ -140,14 +142,14 @@ services:
     command: [migrate]
     environment:
       <<: *storage
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@postgres/yournotes
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-}@postgres/yournotes
       # For `migrate reembed`.
       EMBEDDING_MODEL: *embedding-model
-      AUTH_DB_PASSWORD: ${AUTH_DB_PASSWORD}
-      ADMIN_DB_PASSWORD: ${ADMIN_DB_PASSWORD}
-      API_DB_PASSWORD: ${API_DB_PASSWORD}
-      WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD}
-      GATEWAY_DB_PASSWORD: ${GATEWAY_DB_PASSWORD}
+      AUTH_DB_PASSWORD: ${AUTH_DB_PASSWORD:-}
+      ADMIN_DB_PASSWORD: ${ADMIN_DB_PASSWORD:-}
+      API_DB_PASSWORD: ${API_DB_PASSWORD:-}
+      WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:-}
+      GATEWAY_DB_PASSWORD: ${GATEWAY_DB_PASSWORD:-}
     networks: [data]
     depends_on:
       postgres: {condition: service_healthy}
@@ -157,7 +159,7 @@ services:
     image: pgvector/pgvector:pg17
     restart: unless-stopped
     environment:
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB: yournotes
     volumes: [postgres:/var/lib/postgresql/data]
     networks: [data]
@@ -171,7 +173,7 @@ services:
     restart: unless-stopped
     command: azurite --blobHost 0.0.0.0 --queueHost 0.0.0.0 --location /data --skipApiVersionCheck --disableTelemetry
     environment:
-      AZURITE_ACCOUNTS: yournotes:${STORAGE_KEY}
+      AZURITE_ACCOUNTS: yournotes:${STORAGE_KEY:-}
     volumes: [azurite:/data]
     networks: [data]
     # Ready when the blob and queue ports answer, so migrate does not race its start.
@@ -181,7 +183,6 @@ services:
       retries: 60
 
   embedder:
-    profiles: [local-embedder]
     build: {context: deploy, dockerfile: embedder.Dockerfile}
     restart: unless-stopped
     networks: [embed]

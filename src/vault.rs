@@ -8,6 +8,13 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use std::collections::BTreeMap;
+use uuid::Uuid;
+
+/// What a model key's ciphertext is tied to: its owner, or the shared model, its row and its URL.
+pub fn model_key_binding(owner: Option<Uuid>, id: Uuid, base_url: &str) -> String {
+    let owner = owner.map_or("shared".to_owned(), |o| o.to_string());
+    format!("{owner}|{id}|{base_url}")
+}
 
 pub struct Vault {
     keys: BTreeMap<i32, XChaCha20Poly1305>,

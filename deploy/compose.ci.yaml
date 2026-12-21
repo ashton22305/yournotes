@@ -1,4 +1,13 @@
-# CI only: it builds the images first, from a cache, and Compose must then use those as they are.
+# CI only, on top of compose.yaml and compose.override.yaml.
+x-embedding: &embedding
+  # The test provider embeds, so that the local model need not be downloaded and run.
+  EMBEDDING_URL: http://fake:8080/v1
+  EMBEDDING_MODEL: fake-embedding
+
 services:
-  migrate: {pull_policy: never}
+  api: {environment: *embedding}
+  worker: {environment: *embedding}
+  embedder: {profiles: [local-embedder]}
+  # CI builds the images first, from a cache, and Compose must then use those as they are.
+  migrate: {pull_policy: never, environment: *embedding}
   web: {image: yournotes-web}
