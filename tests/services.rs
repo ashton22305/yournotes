@@ -621,6 +621,7 @@ async fn a_student_uses_their_own_model_until_it_is_removed_or_the_shared_one_ru
     let mut mine = c.model.clone();
     mine["name"] = json!("mine");
     mine["key"] = json!("sk-test-key");
+    mine["model"] = json!("fake-locked");
     let own = student.ok("POST", "/api/endpoints", Some(mine), 201).await;
     let own_id = id(&own);
     assert!(own["has_key"].as_bool().unwrap() && !own.to_string().contains("sk-test-key"), "a key is never returned");
@@ -629,7 +630,7 @@ async fn a_student_uses_their_own_model_until_it_is_removed_or_the_shared_one_ru
     assert_eq!(someone.sign_in("other@example.com").await, 303);
     someone.ok("PATCH", &format!("/api/endpoints/{own_id}"), Some(c.model.clone()), 404).await;
     someone.ok("PUT", "/api/endpoints/choice", Some(json!({"choice": own_id})), 404).await;
-    let edit = json!({"name": "renamed", "revision": 1, "base_url": c.model["base_url"], "model": "fake", "context_size": 16000});
+    let edit = json!({"name": "renamed", "revision": 1, "base_url": c.model["base_url"], "model": "fake-locked", "context_size": 16000});
     let changed = student.ok("PATCH", &format!("/api/endpoints/{own_id}"), Some(edit), 200).await;
     assert!(changed["revision"] == 2 && changed["has_key"].as_bool().unwrap(), "an edit keeps the key: {changed}");
     let moved = json!({"name": "renamed", "revision": 2, "base_url": format!("{}/v1/x", s.fake_url), "model": "fake", "context_size": 16000});

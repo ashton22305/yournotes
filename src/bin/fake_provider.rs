@@ -2,6 +2,7 @@
 //! tests. Only built with the `testkit` feature. It trusts anyone who types an email address.
 
 use axum::extract::{Form, Path, Query, State};
+use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, patch, post};
@@ -239,9 +240,18 @@ fn reply_to(input: &Value) -> Value {
     }
 }
 
+/// The model named `fake-locked` answers only to this key, so that a test sees the key arrive.
+fn locked_out(headers: &HeaderMap, body: &Value) -> bool {
+    let sent = headers.get("authorization").and_then(|value| value.to_str().ok());
+    body["model"] == "fake-locked" && sent != Some("Bearer sk-test-key")
+}
+
 /// Recognises our prompts by their input. A draft quotes the line that shares the most words
 /// with the question.
-async fn chat(Json(body): Json<Value>) -> Response {
+async fn chat(headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if locked_out(&headers, &body) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     if reasoning_refuses(&body) {
         return StatusCode::BAD_REQUEST.into_response();
     }
