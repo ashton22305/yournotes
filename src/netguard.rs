@@ -119,6 +119,19 @@ pub fn host_of(url: &Url) -> String {
         .to_ascii_lowercase()
 }
 
+/// The address of a page or file on the web, as a link keeps it. A query is part of it; the part
+/// after `#` is not sent to a server, so it is dropped.
+pub fn page_url(raw: &str) -> Result<Url> {
+    let bad = || Error::invalid("Use a web address that starts with https:// or http://.");
+    let mut url = Url::parse(raw.trim()).map_err(|_| bad())?;
+    let signed_in = !url.username().is_empty() || url.password().is_some();
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() || signed_in {
+        return Err(bad());
+    }
+    url.set_fragment(None);
+    Ok(url)
+}
+
 /// Where the URL's host is, asked once.
 async fn resolve(url: &Url) -> Result<Vec<SocketAddr>> {
     let host = host_of(url);
@@ -151,9 +164,18 @@ fn allowed(address: SocketAddr, https: bool, granted: bool, blocked: &[Range]) -
 /// An HTTP client that can only reach the checked address for this URL. `granted` says whether an
 /// operator allowed this host and port as a private destination.
 pub async fn client(url: &Url, granted: bool, blocked: &[Range]) -> Result<reqwest::Client> {
+    pinned(url, url.scheme() == "https", granted, blocked).await
+}
+
+/// The same for fetching a link. Nothing secret is sent, so a public page may be plain http.
+pub async fn page_client(url: &Url, granted: bool, blocked: &[Range]) -> Result<reqwest::Client> {
+    pinned(url, true, granted, blocked).await
+}
+
+async fn pinned(url: &Url, private_enough: bool, granted: bool, blocked: &[Range]) -> Result<reqwest::Client> {
     let addresses = resolve(url).await?;
     for address in &addresses {
-        allowed(*address, url.scheme() == "https", granted, blocked)?;
+        allowed(*address, private_enough, granted, blocked)?;
     }
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -204,6 +226,30 @@ mod tests {
         assert!(client(&url("http://127.0.0.1:11434/v1"), true, &[]).await.is_ok());
         assert!(client(&url("http://8.8.8.8/v1"), false, &[]).await.is_err());
         assert!(client(&url("https://8.8.8.8/v1"), false, &[]).await.is_ok());
+    }
+
+    #[test]
+    fn a_link_keeps_its_query_and_drops_its_fragment() {
+        assert_eq!(page_url(" https://x.example/a?b=1#c ").unwrap().as_str(), "https://x.example/a?b=1");
+        assert_eq!(page_url("http://x.example").unwrap().as_str(), "http://x.example/");
+        for bad in [
+            "ftp://x.example/",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://u@x.example/",
+            "https://:p@x.example/",
+            "x.example",
+        ] {
+            assert!(page_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_may_be_plain_http_but_not_private() {
+        assert!(page_client(&url("http://8.8.8.8/"), false, &[]).await.is_ok());
+        assert!(page_client(&url("http://127.0.0.1/"), false, &[]).await.is_err());
+        assert!(page_client(&url("http://127.0.0.1/"), true, &[]).await.is_ok());
+        assert!(page_client(&url("http://169.254.169.254/"), true, &[]).await.is_err());
     }
 
     #[tokio::test]

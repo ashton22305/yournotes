@@ -45,6 +45,14 @@ sentence and a link to Settings.
   Naming asks in the browser's own prompt, and deleting in its own confirmation.
 - Notebooks offer Rename and Delete beside each name in the list, in the same way.
 
+## Links
+
+- Beside "Add file", one box for a web address and "Add link". While it is fetched, "Fetching".
+- A link sits in the file list as its latest saved copy, with "Original page" and "Refresh". A web
+  page opens as its saved text; a linked file opens like an upload.
+- When a refresh finds nothing new, say "No change since it was saved."
+- A citation opens the copy it used, which says when it was saved and whether a newer copy exists.
+
 ## Never
 
 - Gradients, glows, glass, drop shadows, decorative blobs or illustrations

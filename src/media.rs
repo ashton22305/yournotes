@@ -3,6 +3,8 @@
 pub const PDF: &str = "application/pdf";
 pub const TEXT: &str = "text/plain";
 pub const MARKDOWN: &str = "text/markdown";
+/// A web page. Only a link brings one: it cannot be uploaded.
+pub const HTML: &str = "text/html";
 pub const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 pub const PPTX: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
 pub const DOC: &str = "application/msword";
@@ -55,6 +57,19 @@ pub fn of_upload(name: &str, start: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// What a fetched link holds, from the type the server gave, the end of its address and its first
+/// bytes. A server saying "this is a page" wins over a name that says text, such as a `.md` shown
+/// as a page; the content wins over both.
+pub fn of_link(path: &str, content_type: &str, start: &[u8]) -> Option<&'static str> {
+    let said = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let page = matches!(said.as_str(), HTML | "application/xhtml+xml");
+    match of_upload(path, start) {
+        Some(known) if !(page && is_text(known)) => Some(known),
+        _ if page => Some(HTML),
+        _ => [TEXT, MARKDOWN].into_iter().find(|known| *known == said),
+    }
+}
+
 /// The name a download is offered under: the title, with the type's extension if it was renamed
 /// without it.
 pub fn download_name(title: &str, media_type: &str) -> String {
@@ -66,6 +81,7 @@ pub fn download_name(title: &str, media_type: &str) -> String {
         PPT => &["ppt"],
         TEXT => &["txt"],
         MARKDOWN => &["md", "markdown"],
+        HTML => &["html", "htm"],
         _ => &[],
     };
     match fitting.first() {
@@ -106,6 +122,27 @@ mod tests {
         for (name, start, expected) in told {
             assert_eq!(of_upload(name, start), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn a_link_is_told_by_content_then_by_what_the_server_says() {
+        let told = [
+            ("/a", "text/html; charset=utf-8", b"<!doctyp".as_slice(), Some(HTML)),
+            ("/a", "Application/XHTML+XML", b"<html/>", Some(HTML)),
+            ("/a.pdf", "text/html", b"%PDF-1.7", Some(PDF)),
+            ("/a.md", "text/html", b"<html>", Some(HTML)),
+            ("/a.md", "text/plain", b"# A", Some(MARKDOWN)),
+            ("/a.pdf", "text/html", b"<html>", Some(HTML)),
+            ("/notes", "text/plain", b"hello", Some(TEXT)),
+            ("/notes", " text/markdown ", b"# A", Some(MARKDOWN)),
+            ("/talk.pptx", "application/octet-stream", ZIP_MAGIC, Some(PPTX)),
+            ("/a.bin", "application/octet-stream", b"MZ", None),
+            ("/", "", b"<html>", None),
+        ];
+        for (path, said, start, expected) in told {
+            assert_eq!(of_link(path, said, start), expected, "{path} {said}");
+        }
+        assert_eq!(download_name("x.example/a", HTML), "x.example/a.html");
     }
 
     #[test]

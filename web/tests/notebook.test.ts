@@ -12,6 +12,7 @@ const file = (id: string, over = {}) => ({
   status: 'ready',
   progress: { parsed: true, chunks_total: 0, chunks_embedded: 0 },
   error: null,
+  link: null,
   ...over,
 });
 const cited = {
@@ -106,6 +107,53 @@ describe('a notebook: files', () => {
     dialogs({ confirm: true });
     await press('Delete', 0);
     await shown('Busy.');
+  });
+});
+
+describe('a notebook: links', () => {
+  const ADD = 'POST /api/notebooks/n/links';
+  const REFRESH = 'POST /api/links/l/refresh';
+  const linked = (over = {}) =>
+    file('w', { title: 'x.example/a', type: 'text/html', link: { id: 'l', url: 'https://x.example/a' }, ...over });
+  const address = () => screen.getByLabelText('Link to a page or file');
+  const refreshing = () => screen.getByRole('button', { name: 'Refresh' });
+
+  it('adds one, and says why when it is refused', async () => {
+    const s = open({ [SOURCES]: [], [ADD]: refusal('Not allowed.', 403) });
+    await shown('No files yet.');
+    await type('Link to a page or file', 'https://x.example/a');
+    await press('Add link');
+    await shown('Not allowed.');
+    s.routes[ADD] = linked();
+    s.routes[SOURCES] = [linked()];
+    await press('Add link');
+    await shown('x.example/a');
+    expect(s.sent(ADD)).toEqual([{ url: 'https://x.example/a' }, { url: 'https://x.example/a' }]);
+    expect((address() as HTMLInputElement).value).toBe('');
+    expect(gone('Not allowed.')).toBe(true);
+    expect(screen.getByRole('link', { name: 'x.example/a' }).getAttribute('href')).toBe('/viewer?file=w');
+    expect(screen.getByRole('link', { name: 'Original page' }).getAttribute('href')).toBe('https://x.example/a');
+  });
+
+  it('fetches it again when asked, and says when nothing changed or it fails', async () => {
+    const s = open({ [SOURCES]: [linked()], [REFRESH]: linked() });
+    await press('Refresh');
+    await shown('No change since it was saved.');
+    s.routes[REFRESH] = refusal('Gone.', 422);
+    await press('Refresh');
+    await shown('Gone.');
+    s.routes[REFRESH] = { ...linked(), id: 'x' };
+    s.routes[SOURCES] = [linked({ status: 'queued' })];
+    await press('Refresh');
+    await vi.waitFor(() => expect(refreshing().hasAttribute('disabled')).toBe(true));
+    expect(gone('No change since it was saved.')).toBe(true);
+  });
+
+  it('opens a linked file of another kind as it is, and can retry a failed one', async () => {
+    open({ [SOURCES]: [linked({ type: 'application/pdf', status: 'failed', error: 'Damaged.' })] });
+    await shown('Damaged.');
+    expect(screen.getByRole('link', { name: 'x.example/a' }).getAttribute('href')).toBe('/api/sources/w/original');
+    expect(refreshing().hasAttribute('disabled')).toBe(false);
   });
 });
 

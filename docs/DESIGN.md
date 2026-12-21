@@ -40,9 +40,8 @@ An admin can manage accounts from an admin dashboard: add, disable and delete pe
 limits, and set the shared chat model. Who is an admin is set in Azure only, never from the dashboard. Usage figures and
 system settings may be added later.
 
-Included in the MVP, but not yet built:
-
-- Add links to outside resources, which are read like files (section 11).
+A student can also add a link to a web page or a file, which is read like an upload and fetched again
+only when asked (section 11).
 
 Answers draw on notes. The user may type anything into a note.
 
@@ -137,7 +136,8 @@ ID        |                                          |   |            ^      |  
 
 ```
 
-Both auth and admin talk to Entra External ID. The proxy sends model settings to the gateway. The api and worker send it chat calls.
+Both auth and admin talk to Entra External ID. The proxy sends model settings to the gateway. The api and worker send it chat calls. Not drawn: the api asks the
+`fetcher` for what a link points to, and only the fetcher reaches those sites.
 
 ### Where each part runs
 
@@ -147,6 +147,7 @@ Both auth and admin talk to Entra External ID. The proxy sends model settings to
 | web, auth, admin, api | containers | Container Apps, internal |
 | gateway | container | Container App, internal, at most one copy |
 | parser | container | Container App, internal |
+| fetcher | container | Container App, internal |
 | sign-in | Entra External ID | Entra External ID |
 | embeddings | small local model, or a hosted API | hosted API |
 | worker | container | Container Apps job, started by the queue |
@@ -187,6 +188,7 @@ queue, says what state a job is in.
 | worker | Turns uploaded files and notes into searchable text | `worker` |
 | gateway | Your models, and every call to them | `gateway` |
 | parser | File to text by page | none |
+| fetcher | What a link points to | none |
 | maintenance | Cleans up what failures leave behind | `worker` |
 | postgres | All records and search data | |
 
@@ -283,6 +285,16 @@ The only service that reads model keys or connects to a model. It has two listen
 - **Isolation:** no credentials, database or network route out; each file in a child process with
   time and memory limits.
 
+### fetcher
+
+- **Does:** takes a URL from the api and passes back what is there.
+- **Isolation:** it reaches the internet, and has no database access, storage access or keys. It
+  cannot reach any other service: only the api reaches it.
+- **Addresses:** the gateway's checks (section 8), on every hop, except that a public page may be plain
+  `http`, since nothing secret is sent. There are no grants: no student can fetch a private address.
+  It follows a few redirects (a setting, 5), sends no cookies and uses no proxy.
+- **If down:** adding and refreshing a link fail with a retryable error; saved copies still work.
+
 ### Embedding API (not one of our services)
 
 - The api (questions) and worker (chunks) send text to an OpenAI-compatible embeddings endpoint.
@@ -318,8 +330,8 @@ would defeat that step, but not the quote checks, which run in code.
 
 The rule in both places: only the proxy is reachable from outside, only the gateway needs to reach
 chat models, and the parser needs to reach nothing. Besides the gateway, only auth and admin
-(Entra) and the api and worker (embeddings) call out. The MVP's `fetcher` (links, section 11) will
-also reach the internet, and nothing inside.
+(Entra) and the api and worker (embeddings) call out. The `fetcher` (links, section 11) also reaches
+the internet, and nothing inside.
 
 ### Local
 
@@ -332,6 +344,8 @@ also reach the internet, and nothing inside.
 | embed | api, worker, local embedder if used | isolated |
 | models | api, worker, gateway: the only place the gateway takes model calls | isolated |
 | signin | auth, admin | normal; the route to Entra External ID |
+| fetch | api, fetcher | isolated |
+| outbound | fetcher | normal; the sites that links point to |
 | egress | gateway, api, worker | normal; chat models (gateway) and a hosted embedding API |
 
 "Isolated" needs `internal: true` and `gateway_mode_ipv4: isolated`, with IPv6 off. With a local
@@ -543,11 +557,12 @@ Answers draw on sources and notes. Links are not built.
 | `notebook` | owner, name |
 | `source` | title, label, type, size, hash, file store key, status, error, pages, last activity (while uploading) |
 | `file_cleanup` | keys of stored files waiting to be deleted |
+| `link` | notebook, URL; each saved copy of it is a `source` |
 | `segment` | order in the file, location, how it was read (`text` or `flagged`), by which version, text |
 | `chunk` | a file or a note version, position, location, text, search index, vector, embedding model |
 | `note`, `note_version` | title and current version; number, body, whether it is searchable, error |
 
-A file never changes after upload. A file's status goes `uploading` -> `queued` -> `processing` ->
+A file never changes after upload; refreshing a link adds another. A file's status goes `uploading` -> `queued` -> `processing` ->
 `ready` or `failed`. Only `ready` files are searched.
 
 `segment` is what was read from each page; `chunk` is how that text is cut for search. They are
@@ -591,6 +606,7 @@ Study tools have no tables yet. They are designed with build step 7.
 | Deleted | Goes with it | Stays |
 |---|---|---|
 | File | stored file, pages, chunks, job | past answers; their citations lose the link |
+| Link (by deleting any copy of it) | every copy, as for a file | past answers; their citations lose the link |
 | Note | every version, chunks, jobs | past answers; their citations lose the link |
 | Notebook | everything in it | nothing |
 | Conversation | its questions, answers and citations | files |
@@ -626,12 +642,13 @@ changes go through database functions, each callable only by the role shown.
 |---|---|---|
 | `start_upload`, `finish_upload` | api | Open an upload; finish it: hash, duplicate rule, quota, record the job |
 | `create_note`, `save_note` | api | Write a note version and its job together |
+| `start_link`, `start_refresh`, `finish_link` | api | Open the upload for a link's copy; finish it, keeping nothing if the content is unchanged |
 | `delete_source`, `delete_note`, `delete_notebook` | api | Lock jobs before what they reach, then delete |
 | `claim_job()` | worker | A new random lease token for one eligible job, or nothing |
 | `renew_lease()` | worker | Extends by 2 minutes; called every 30 seconds |
 | `release_job(why)` | worker | `waiting`, `failed` or `shutdown`, below |
 | `ingest_start`, `ingest_publish`, `ingest_fail` | worker | File or note version and job states, together |
-| `sweep()` | maintenance | Removes uploads with no activity for a while (a setting, default an hour), accounts deleted long enough ago, expired sessions, old usage records, replaced note versions no answer cites |
+| `sweep()` | maintenance | Removes uploads with no activity for a while (a setting, default an hour), accounts deleted long enough ago, expired sessions, old usage records, replaced note versions and link copies no answer cites |
 | `waiting_jobs()` | maintenance | Jobs whose queue message may have been lost |
 
 **Claiming.** Eligible means queued and due, or running with an expired lease, for an enabled user
@@ -684,9 +701,12 @@ parse ----------------- worker -> parser
   against the user's shared-model limit and wait when it runs out.
 - **Large uploads (MVP):** the browser sends a file to the api in pieces, so that no one request
   has to finish within Azure's 240 seconds. The file never goes to the file store directly.
-- **Links (MVP):** a new `fetcher` service fetches the page. It reaches the internet and holds no
-  database access or keys. A copy is saved, answers cite that copy, and it changes only when the
-  user asks for a refresh.
+- **Links:** the api has the `fetcher` bring what a URL points to and stores it through the upload
+  path, so size, quota, jobs and citations are those of a file. A copy is saved, answers cite that
+  copy, and it changes only when the user asks for a refresh, which saves a new copy. Once the new
+  copy is ready it alone is searched; a copy a saved answer cites is kept. A web page is tokenized
+  (`html5ever`, with no tree built and nothing run) in the parser's sandbox and cut at its headings,
+  like Markdown. Its images are not read. A link to a supported file is read as that file.
 - **Chunks:** target 350 tokens, maximum 500, no overlap. Never cross a slide, and never split a
   table row or equation. Neighbors are fetched at answer time. A chunk is embedded as its text alone, with the model's
   prefix.
@@ -810,6 +830,7 @@ code enqueues the job. The model has no tools.
 | `POST /api/notebooks/{id}/conversations` | api | First pass |
 | `POST /api/conversations/{id}/messages` (SSE progress, then result) | api | First pass |
 | `GET /api/sources/{id}/text` | api | Second pass |
+| `POST /api/notebooks/{id}/links`, `POST /api/links/{id}/refresh` | api | Third pass |
 | `GET POST /api/notebooks/{id}/notes` | api | Second pass |
 | `GET PATCH DELETE /api/notes/{id}`, `GET .../versions/{version}` | api | Second pass |
 | `POST /api/notebooks/{id}/study-items` (returns 202) | api | MVP |
@@ -825,7 +846,8 @@ that does not exist.
 |---|---|
 | Reading another user's data | Token-derived RLS, composite foreign keys |
 | Using another user's endpoint or local model | Owner lookup, pinned jobs, per-user private grants |
-| Probing the internal network through a URL | Gateway address checks, pinned IP, no redirects |
+| Probing the internal network through a model URL | Gateway address checks, pinned IP, no redirects |
+| Probing the internal network through a link | The same checks in the fetcher on every redirect hop, pinned IP, and a network that reaches no other service |
 | Instructions inside a document | No tools, fixed steps, validated output, verifier |
 | Data leaking through rendered output | No raw HTML or remote images, strict CSP (the build fails on inline scripts or styles), system fonts |
 | Malicious upload | Isolated parser, child-process limits, `nosniff` on downloads |

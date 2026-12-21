@@ -3,7 +3,7 @@ SET ROLE app_owner;
 -- Errors, mapped by src/db.rs:
 --   YN001 lease lost    YN002 file too large   YN003 over quota        YN004 duplicate file
 --   YN005 cited file gone   YN006 not fully ingested   YN007 not found   YN008 too many uploads
---   YN011 empty file    42501 no live credential
+--   YN011 empty file    YN012 duplicate link   YN013 link being read   42501 no live credential
 
 CREATE FUNCTION caller() RETURNS uuid
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
@@ -106,12 +106,14 @@ BEGIN
   IF p_size > (SELECT max_file_bytes FROM public.settings) THEN
     RAISE EXCEPTION 'too large' USING ERRCODE = 'YN002';
   END IF;
-  IF EXISTS (SELECT 1 FROM public.source WHERE account_id = uid AND notebook_id = src.notebook_id
-             AND sha256 = p_sha256 AND status IN ('queued', 'processing', 'ready')) THEN
+  -- A link's copies are told apart by their URL, not their content.
+  IF src.link_id IS NULL AND EXISTS (SELECT 1 FROM public.source
+      WHERE account_id = uid AND notebook_id = src.notebook_id AND sha256 = p_sha256
+        AND link_id IS NULL AND status IN ('queued', 'processing', 'ready')) THEN
     RAISE EXCEPTION 'duplicate file' USING ERRCODE = 'YN004';
   END IF;
   DELETE FROM public.source WHERE account_id = uid AND notebook_id = src.notebook_id
-    AND sha256 = p_sha256 AND status = 'failed';
+    AND sha256 = p_sha256 AND link_id IS NULL AND status = 'failed';
   IF public.used_by(uid) + p_size > public.quota_of(uid) THEN
     RAISE EXCEPTION 'over quota' USING ERRCODE = 'YN003';
   END IF;
@@ -125,14 +127,20 @@ END $$;
 -- Deletes lock jobs before what they reach, the same order as the worker, so they cannot deadlock.
 CREATE FUNCTION delete_source(p_source uuid) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
-DECLARE uid uuid := public.caller(); book uuid;
+DECLARE uid uuid := public.caller(); book uuid; its_link uuid;
 BEGIN
   -- The documented lock order: user_lock, notebook, job, source.
   PERFORM 1 FROM public.user_lock WHERE account_id = uid FOR UPDATE;
   SELECT notebook_id INTO book FROM public.source WHERE id = p_source AND account_id = uid;
   IF book IS NULL THEN RAISE EXCEPTION 'no such file' USING ERRCODE = 'YN007'; END IF;
   PERFORM 1 FROM public.notebook WHERE id = book AND account_id = uid FOR KEY SHARE;
-  PERFORM 1 FROM public.job WHERE source_id = p_source AND account_id = uid ORDER BY id FOR UPDATE;
+  -- Deleting a saved copy of a link deletes the link, with every copy of it.
+  SELECT link_id INTO its_link FROM public.source WHERE id = p_source;
+  PERFORM 1 FROM public.job WHERE account_id = uid AND source_id IN
+    (SELECT id FROM public.source WHERE id = p_source OR link_id = its_link)
+  ORDER BY id FOR UPDATE;
+  DELETE FROM public.link WHERE id = its_link AND account_id = uid;
+  IF FOUND THEN RETURN; END IF;
   DELETE FROM public.source WHERE id = p_source AND account_id = uid;
   IF NOT FOUND THEN RAISE EXCEPTION 'no such file' USING ERRCODE = 'YN007'; END IF;
 END $$;
@@ -147,6 +155,76 @@ BEGIN
   IF NOT FOUND THEN RAISE EXCEPTION 'no such notebook' USING ERRCODE = 'YN007'; END IF;
   PERFORM 1 FROM public.job WHERE notebook_id = p_notebook ORDER BY id FOR UPDATE;
   DELETE FROM public.notebook WHERE id = p_notebook;
+END $$;
+
+-- ---- links. A saved copy is an upload like any other, tied to its link.
+
+-- A link whose last copy is gone, such as after a first fetch that failed, goes with it.
+CREATE FUNCTION link_emptied() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  DELETE FROM public.link l WHERE l.id = OLD.link_id
+    AND NOT EXISTS (SELECT 1 FROM public.source WHERE link_id = l.id);
+  RETURN OLD;
+END $$;
+CREATE TRIGGER link_emptied AFTER DELETE ON source
+  FOR EACH ROW WHEN (OLD.link_id IS NOT NULL) EXECUTE FUNCTION link_emptied();
+
+-- A new link and the upload that will hold its first copy. The media type is set once it is fetched.
+CREATE FUNCTION start_link(p_notebook uuid, p_url text, p_title text) RETURNS uuid
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE uid uuid := public.caller(); created uuid; made uuid;
+BEGIN
+  created := public.start_upload(p_notebook, p_title, 'text/html');
+  INSERT INTO public.link (account_id, notebook_id, url) VALUES (uid, p_notebook, p_url)
+  ON CONFLICT (notebook_id, url) DO NOTHING RETURNING id INTO made;
+  IF made IS NULL THEN RAISE EXCEPTION 'duplicate link' USING ERRCODE = 'YN012'; END IF;
+  UPDATE public.source SET link_id = made WHERE id = created;
+  RETURN created;
+END $$;
+
+-- The upload for the next copy of a link, which keeps the name and label of the last. Refused while
+-- a copy is still being fetched or read, so only one is at a time.
+CREATE FUNCTION start_refresh(p_link uuid) RETURNS uuid
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE uid uuid := public.caller(); last public.source; created uuid;
+BEGIN
+  PERFORM 1 FROM public.user_lock WHERE account_id = uid FOR UPDATE;
+  SELECT * INTO last FROM public.source WHERE link_id = p_link AND account_id = uid
+  ORDER BY created_at DESC LIMIT 1;
+  IF NOT FOUND THEN RAISE EXCEPTION 'no such link' USING ERRCODE = 'YN007'; END IF;
+  IF EXISTS (SELECT 1 FROM public.source WHERE link_id = p_link
+             AND status IN ('uploading', 'queued', 'processing')) THEN
+    RAISE EXCEPTION 'link being read' USING ERRCODE = 'YN013';
+  END IF;
+  created := public.start_upload(last.notebook_id, last.title, last.media_type);
+  UPDATE public.source SET link_id = p_link, label = last.label WHERE id = created;
+  RETURN created;
+END $$;
+
+-- Finishes a fetched copy. When it is byte for byte the copy already read, no new version is kept:
+-- the answer is that copy, and no job.
+CREATE FUNCTION finish_link(p_source uuid, p_media_type text, p_sha256 bytea, p_size bigint, p_request text,
+  OUT job_id uuid, OUT source_id uuid)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE uid uuid := public.caller(); src public.source; last public.source;
+BEGIN
+  PERFORM 1 FROM public.user_lock WHERE account_id = uid FOR UPDATE;
+  SELECT * INTO src FROM public.source s
+  WHERE s.id = p_source AND s.account_id = uid AND s.status = 'uploading' AND s.link_id IS NOT NULL;
+  IF NOT FOUND THEN RAISE EXCEPTION 'no such upload' USING ERRCODE = 'YN007'; END IF;
+  SELECT * INTO last FROM public.source s WHERE s.link_id = src.link_id AND s.id <> src.id
+  ORDER BY s.created_at DESC LIMIT 1;
+  IF last.status = 'ready' AND last.sha256 = p_sha256 THEN
+    DELETE FROM public.source s WHERE s.id = src.id;
+    source_id := last.id;
+    RETURN;
+  END IF;
+  -- A copy that could not be read was never cited.
+  DELETE FROM public.source s WHERE s.link_id = src.link_id AND s.status = 'failed';
+  UPDATE public.source s SET media_type = p_media_type WHERE s.id = src.id;
+  job_id := public.finish_upload(src.id, p_sha256, p_size, p_request);
+  source_id := src.id;
 END $$;
 
 -- ---- notes. The lock order is the same as for files: user_lock, notebook, job, note.
@@ -405,6 +483,9 @@ BEGIN
     RAISE EXCEPTION 'not fully ingested' USING ERRCODE = 'YN006';
   END IF;
   UPDATE public.source SET status = 'ready' WHERE id = p_source AND status = 'processing';
+  DELETE FROM public.chunk WHERE source_id IN (
+    SELECT earlier.id FROM public.source done JOIN public.source earlier ON earlier.link_id = done.link_id
+    WHERE done.id = p_source AND earlier.created_at < done.created_at);
 END $$;
 
 -- A note version may be empty. Only the current version is searched, so no other keeps passages,
@@ -453,6 +534,16 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $
     AND NOT EXISTS (SELECT 1 FROM public.citation c WHERE c.note_version_id = v.id)
 $$;
 
+-- Copies of a link that no saved answer cites, some days after a later one replaced them.
+CREATE FUNCTION sweep_copies(p_days integer) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+  DELETE FROM public.source s
+  WHERE EXISTS (SELECT 1 FROM public.source later WHERE later.link_id = s.link_id
+                AND later.status = 'ready' AND later.created_at > s.created_at
+                AND later.created_at < now() - make_interval(days => p_days))
+    AND NOT EXISTS (SELECT 1 FROM public.citation c WHERE c.source_id = s.id)
+$$;
+
 -- Uploads with no activity for a while, accounts deleted long enough ago, expired sessions and
 -- old usage records. How long is in settings.
 CREATE FUNCTION sweep() RETURNS void
@@ -467,6 +558,7 @@ BEGIN
   DELETE FROM public.session WHERE expires_at < now();
   DELETE FROM public.shared_usage WHERE used_at < now() - make_interval(days => cfg.usage_keep_days);
   PERFORM public.sweep_versions(cfg.note_version_keep_days);
+  PERFORM public.sweep_copies(cfg.note_version_keep_days);
 END $$;
 
 -- Jobs whose queue message may have been lost.
@@ -480,6 +572,7 @@ GRANT EXECUTE ON FUNCTION caller() TO api, worker, gateway;
 GRANT EXECUTE ON FUNCTION storage_used() TO admin;
 GRANT EXECUTE ON FUNCTION start_upload(uuid, text, text),
   finish_upload(uuid, bytea, bigint, text), delete_source(uuid), delete_notebook(uuid),
+  start_link(uuid, text, text), start_refresh(uuid), finish_link(uuid, text, bytea, bigint, text),
   create_note(uuid, text, text, text), save_note(uuid, text, text, text), delete_note(uuid) TO api;
 GRANT EXECUTE ON FUNCTION claim_job(), hold_lease(), renew_lease(), release_job(text),
   ingest_start(), ingest_publish(), ingest_fail(text), sweep(), waiting_jobs() TO worker;

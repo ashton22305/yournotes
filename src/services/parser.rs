@@ -134,6 +134,7 @@ pub fn read(media_type: &str, bytes: &[u8], rules: &Rules) -> std::result::Resul
     let parsed = match media_type {
         media::PDF => return read_pdf(bytes, rules.max_pages, rules.max_text_bytes, rules.flags),
         media::TEXT | media::MARKDOWN => read_text(media_type, bytes, rules)?,
+        media::HTML => crate::html::read(bytes)?,
         office_type if media::is_office(office_type) => office::read(bytes, rules.max_text_bytes, rules.office)?,
         _ => return Err("This kind of file can't be read.".to_owned()),
     };

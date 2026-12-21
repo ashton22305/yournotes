@@ -18,6 +18,7 @@ pub struct Api {
     pub queue: Queue,
     pub embedder: Embedder,
     pub gateway_url: String,
+    pub fetcher_url: String,
     pub http: reqwest::Client,
 }
 
@@ -33,5 +34,5 @@ impl Api {
 
 pub fn router(state: Arc<Api>) -> Router {
     let notes = super::notes::routes(&state.limits);
-    super::content::routes().merge(super::chat::routes()).merge(notes).with_state(state)
+    super::content::routes().merge(super::links::routes()).merge(super::chat::routes()).merge(notes).with_state(state)
 }

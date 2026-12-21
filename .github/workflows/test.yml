@@ -81,12 +81,13 @@ jobs:
             compose.yaml
             compose.override.yaml
             deploy/compose.ci.yaml
-          targets: migrate,parser,fake,web
+          targets: migrate,parser,fetcher,fake,web
           load: true
           set: |
             migrate.cache-from=type=gha,scope=service
             fake.cache-from=type=gha,scope=service
             parser.cache-from=type=gha,scope=service
+            fetcher.cache-from=type=gha,scope=service
             web.cache-from=type=gha,scope=web
             ${{ github.ref == 'refs/heads/main' && 'migrate.cache-to=type=gha,scope=service,mode=max' || '' }}
             ${{ github.ref == 'refs/heads/main' && 'web.cache-to=type=gha,scope=web,mode=max' || '' }}

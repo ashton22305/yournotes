@@ -62,6 +62,8 @@ fn known_code(code: &str, message: &str) -> Option<Error> {
         "YN007" => Error::not_found(),
         "YN008" => Error::conflict("Wait for your other uploads to finish."),
         "YN011" => Error::invalid("That file is empty."),
+        "YN012" => Error::conflict("That link is already in this notebook."),
+        "YN013" => Error::conflict("That link is still being read."),
         "42501" if message == "no live credential" => Error::unauthenticated(),
         _ => return None,
     })

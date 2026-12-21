@@ -43,6 +43,12 @@ default_model_url = "https://openrouter.ai/api/v1"
 default_model_id = "z-ai/glm-5.3:free"
 default_model_context = 10000
 default_model_reasoning = true
+# Links: the longest address, how long one fetch may take with its redirects, and how many redirects
+# are followed. Each redirect's address is checked like the first. What is fetched is held to the
+# same size limits as an upload, a web page to the text file's.
+max_url_chars = 2000
+fetch_seconds = 60
+fetch_max_redirects = 5
 # Uploads: the file goes to the file store in blocks of this size. One that sends nothing for
 # upload_stall_seconds is dropped; one with no activity for upload_abandon_seconds is swept away.
 upload_block_mb = 4

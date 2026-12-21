@@ -11,6 +11,9 @@ export type SourceFile = {
   status: 'uploading' | 'queued' | 'processing' | 'ready' | 'failed';
   progress: { parsed: boolean; chunks_total: number; chunks_embedded: number };
   error: string | null;
+  /** For a saved copy of a link: where from, and whether a later copy has been saved. */
+  link: { id: string; url: string; newer: boolean } | null;
+  created: string;
 };
 export type Conversation = { id: string; title: string | null; created: string };
 export type Location =

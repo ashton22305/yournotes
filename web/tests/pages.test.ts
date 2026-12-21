@@ -62,6 +62,21 @@ describe('the viewer', () => {
     expect(reveal).toHaveBeenCalled();
   });
 
+  it('says where a saved copy of a link came from', async () => {
+    const link = { id: 'l', url: 'https://x.example/a', newer: true };
+    const file = { type: 'text/html', link, created: '2026-12-01T10:00:00Z' };
+    page('/viewer?file=f');
+    const s = server({ 'GET /api/sources/f/text': { title: 'x', units: [] }, 'GET /api/sources/f': file });
+    render(Viewer);
+    await shown('A newer copy of this link exists.');
+    await shown(/^Saved from a link /);
+    await shown('Images on web pages are not read.');
+    expect(screen.getByRole('link', { name: 'Original page' }).getAttribute('href')).toBe(link.url);
+    s.routes['GET /api/sources/f'] = { ...file, type: 'application/pdf', link: { ...link, newer: false } };
+    render(Viewer);
+    await shown('This is the latest copy.');
+  });
+
   it('shows the version of a note that was cited', async () => {
     page('/viewer?note=n&version=v');
     const version = { title: 'Mine', units: [units[1]], created: '2026-01-02T00:00:00Z', newer: true };

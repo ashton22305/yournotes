@@ -31,6 +31,7 @@ pub enum Dependency {
     Gateway,
     FileStore,
     SignIn,
+    Fetcher,
 }
 
 #[derive(Clone, Debug, thiserror::Error, Serialize, Deserialize)]

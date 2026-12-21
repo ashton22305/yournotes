@@ -765,6 +765,7 @@ async fn no_table_shows_one_user_another_users_rows() {
     let (lease, _) = claim(&w).await.unwrap();
     make_ready(&w, &b, source, &lease).await;
     create_note(&w, &b, "b's").await.unwrap();
+    add_link(&w, &b, "https://b.example/").await.unwrap();
     let mut tx = w.owner.begin().await.unwrap();
     exec_tx(&mut tx, "SET LOCAL session_replication_role = replica").await;
     for sql in [
@@ -800,7 +801,7 @@ async fn no_table_shows_one_user_another_users_rows() {
     .await
     .unwrap();
     assert!(tables.len() >= 12, "found only {tables:?}");
-    for table in ["note", "note_version"] {
+    for table in ["note", "note_version", "link"] {
         assert_eq!(seen(&w.api, &b.token, table).await, 1, "B has a row in {table}");
     }
     // `session` is for the auth service alone and `user_lock` for no one: they have no policy,
@@ -1015,4 +1016,151 @@ async fn development_starts_with_a_shared_model_and_keeps_an_admins_choice() {
         start_shared_model(&w.owner, &limits, &vault, &start(key)).await.unwrap();
         assert_eq!(saved().await.1, "https://models.example/v1");
     }
+}
+
+// ---- links
+
+/// A new link and the upload for its first copy.
+async fn add_link(w: &World, u: &User, url: &str) -> yournotes::error::Result<Uuid> {
+    let mut tx = db::as_session(&w.api, &u.token).await?;
+    let (source,): (Uuid,) =
+        sqlx::query_as("SELECT start_link($1, $2, 't')").bind(u.notebook).bind(url).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(source)
+}
+
+/// The job, if the content is new, and the copy that is now the latest.
+async fn finish_link(w: &World, u: &User, source: Uuid, hash: u8) -> yournotes::error::Result<(Option<Uuid>, Uuid)> {
+    let mut tx = db::as_session(&w.api, &u.token).await?;
+    let done = sqlx::query_as("SELECT job_id, source_id FROM finish_link($1, 'application/pdf', $2, 10, 'req')")
+        .bind(source)
+        .bind(vec![hash; 32])
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(done)
+}
+
+async fn refresh(w: &World, u: &User, link: Uuid) -> yournotes::error::Result<Uuid> {
+    let mut tx = db::as_session(&w.api, &u.token).await?;
+    let (source,): (Uuid,) = sqlx::query_as("SELECT start_refresh($1)").bind(link).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(source)
+}
+
+async fn link_of(w: &World, source: Uuid) -> Uuid {
+    let find = "SELECT link_id FROM source WHERE id = $1";
+    sqlx::query_as::<_, (Uuid,)>(find).bind(source).fetch_one(&w.owner).await.unwrap().0
+}
+
+/// The next job, read and published.
+async fn read_next(w: &World, u: &User, source: Uuid) {
+    let (lease, _) = claim(w).await.unwrap();
+    make_ready(w, u, source, &lease).await;
+}
+
+async fn chunks_of(w: &World, source: Uuid) -> i64 {
+    count(w, &format!("SELECT count(*) FROM chunk WHERE source_id = '{source}'")).await
+}
+
+#[tokio::test]
+async fn one_user_never_reaches_anothers_links() {
+    let w = world().await;
+    let (a, b) = (user(&w, "a").await, user(&w, "b").await);
+    let uploading = add_link(&w, &b, "https://b.example/").await.unwrap();
+    let link = link_of(&w, uploading).await;
+    assert_eq!((seen(&w.api, &a.token, "link").await, seen(&w.api, &b.token, "link").await), (0, 1));
+    assert_eq!(finish_link(&w, &a, uploading, 1).await.unwrap_err().code, Code::NotFound);
+    finish_link(&w, &b, uploading, 1).await.unwrap();
+    assert_eq!(refresh(&w, &a, link).await.unwrap_err().code, Code::NotFound);
+    let gone = call(&w, &a, "SELECT delete_source($1)", uploading).await;
+    assert_eq!(gone.unwrap_err().code, Code::NotFound);
+    let into = User { notebook: b.notebook, token: a.token.clone(), id: a.id };
+    assert_eq!(add_link(&w, &into, "https://a.example/").await.unwrap_err().code, Code::NotFound);
+    assert_eq!(count(&w, "SELECT count(*) FROM link").await, 1);
+    // Nobody writes a link except through the functions.
+    let mut tx = db::as_session(&w.api, &b.token).await.unwrap();
+    for sql in ["UPDATE link SET url = 'x'", "DELETE FROM link"] {
+        assert!(sqlx::query(sql).execute(&mut *tx).await.is_err(), "{sql}");
+        tx = db::as_session(&w.api, &b.token).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_link_keeps_one_searchable_copy_and_those_that_were_cited() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    let first = add_link(&w, &a, "https://x.example/").await.unwrap();
+    let link = link_of(&w, first).await;
+    assert_eq!(add_link(&w, &a, "https://x.example/").await.unwrap_err().code, Code::Conflict);
+    assert_eq!(refresh(&w, &a, link).await.unwrap_err().code, Code::Conflict, "while fetching");
+    assert!(finish_link(&w, &a, first, 1).await.unwrap().0.is_some());
+    assert_eq!(refresh(&w, &a, link).await.unwrap_err().code, Code::Conflict, "while waiting");
+    read_next(&w, &a, first).await;
+
+    // The same content again is no new copy.
+    let again = refresh(&w, &a, link).await.unwrap();
+    assert_eq!(finish_link(&w, &a, again, 1).await.unwrap(), (None, first));
+    assert_eq!(count(&w, "SELECT count(*) FROM source").await, 1);
+
+    // A new copy is searched in place of the old one, once it has been read.
+    let second = refresh(&w, &a, link).await.unwrap();
+    finish_link(&w, &a, second, 2).await.unwrap();
+    assert_eq!(chunks_of(&w, first).await, 1, "searched until the new one is ready");
+    read_next(&w, &a, second).await;
+    assert_eq!((chunks_of(&w, first).await, chunks_of(&w, second).await), (0, 1));
+    // Content that came back is a new copy, not a duplicate; the old one is still cited.
+    let message = an_answer(&w, &a).await;
+    let cite = format!(
+        "INSERT INTO citation (account_id, notebook_id, message_id, number, source_id, source_title, location)
+         VALUES ('{}', '{}', '{message}', 1, '{first}', 't', '{{\"page\":1}}')",
+        a.id, a.notebook
+    );
+    let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
+    exec_tx(&mut tx, &cite).await;
+    tx.commit().await.unwrap();
+    let third = refresh(&w, &a, link).await.unwrap();
+    finish_link(&w, &a, third, 1).await.unwrap();
+    read_next(&w, &a, third).await;
+
+    // Old copies go some days after they were replaced, unless an answer cites them.
+    let sweep = async || sqlx::query("SELECT sweep()").execute(&w.worker).await.unwrap();
+    sweep().await;
+    assert_eq!(count(&w, "SELECT count(*) FROM source").await, 3);
+    exec(&w.owner, "UPDATE source SET created_at = created_at - interval '60 days'").await;
+    sweep().await;
+    let left: Vec<(Uuid,)> =
+        sqlx::query_as("SELECT id FROM source ORDER BY created_at").fetch_all(&w.owner).await.unwrap();
+    assert_eq!(left, [(first,), (third,)]);
+}
+
+#[tokio::test]
+async fn a_link_goes_with_its_last_copy_and_a_duplicate_rule_spares_copies() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    // A first fetch that failed leaves no link.
+    let failed = add_link(&w, &a, "https://x.example/").await.unwrap();
+    let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
+    sqlx::query("DELETE FROM source WHERE id = $1").bind(failed).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(count(&w, "SELECT count(*) FROM link").await, 0);
+
+    // The same content as a link and as an upload, and as two links, is allowed.
+    upload(&w, &a, 1).await.unwrap();
+    for url in ["https://x.example/", "https://y.example/"] {
+        let source = add_link(&w, &a, url).await.unwrap();
+        finish_link(&w, &a, source, 1).await.unwrap();
+    }
+    assert_eq!(upload(&w, &a, 1).await.unwrap_err().code, Code::Conflict);
+    // A copy that could not be read is replaced by the next fetch.
+    let z = add_link(&w, &a, "https://z.example/").await.unwrap();
+    finish_link(&w, &a, z, 9).await.unwrap();
+    let link = link_of(&w, z).await;
+    exec(&w.owner, &format!("UPDATE source SET status = 'failed', error = 'x' WHERE id = '{z}'")).await;
+    let next = refresh(&w, &a, link).await.unwrap();
+    finish_link(&w, &a, next, 9).await.unwrap();
+    assert_eq!(count(&w, &format!("SELECT count(*) FROM source WHERE link_id = '{link}'")).await, 1);
+    // Deleting the notebook takes the links with it.
+    call(&w, &a, "SELECT delete_notebook($1)", a.notebook).await.unwrap();
+    assert_eq!(count(&w, "SELECT count(*) FROM link").await, 0);
 }

@@ -38,6 +38,11 @@ COPY scripts/fetch-pdfium /usr/local/bin/
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
  && PDFIUM_ARCH=$([ "$TARGETARCH" = arm64 ] && echo arm64 || echo x64) fetch-pdfium /pdfium
 
+# The fetcher, which faces the internet, holds no other service's program either.
+FROM base AS fetcher
+COPY --from=build /out/fetcher /usr/local/bin/
+CMD ["fetcher"]
+
 # The parser image holds no other service's program.
 FROM base AS parser
 COPY --from=pdfium /pdfium/lib/libpdfium.so /usr/local/lib/

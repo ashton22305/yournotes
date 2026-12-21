@@ -48,12 +48,12 @@ DECLARE t text;
 BEGIN
   FOREACH t IN ARRAY ARRAY['notebook', 'source', 'segment', 'chunk', 'conversation', 'message',
                            'citation', 'job', 'shared_usage', 'private_grant', 'endpoint',
-                           'note', 'note_version']
+                           'note', 'note_version', 'link']
   LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
   END LOOP;
   FOREACH t IN ARRAY ARRAY['notebook', 'source', 'segment', 'chunk', 'conversation', 'message',
-                           'citation', 'job', 'shared_usage', 'note', 'note_version']
+                           'citation', 'job', 'shared_usage', 'note', 'note_version', 'link']
   LOOP
     EXECUTE format('CREATE POLICY own ON %I USING (account_id = (SELECT current_account()))', t);
   END LOOP;
@@ -104,7 +104,8 @@ GRANT SELECT (source_id, parsed, chunks_total, chunks_embedded, error) ON job TO
 GRANT DELETE ON source TO api;
 CREATE POLICY only_uploads ON source AS RESTRICTIVE FOR DELETE TO api USING (status = 'uploading');
 GRANT SELECT ON segment, chunk TO api;
--- Notes are written through functions below.
+-- Links and notes are written through functions below.
+GRANT SELECT ON link TO api;
 GRANT SELECT ON note, note_version TO api;
 GRANT SELECT ON note_version TO worker;
 GRANT SELECT, INSERT (account_id, notebook_id, title), UPDATE (title, next_seq), DELETE
