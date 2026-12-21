@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Message } from '../lib/api';
+  import { locationName } from '../lib/location';
   import CitationLink from './CitationLink.svelte';
 
   let { answer }: { answer: Message } = $props();

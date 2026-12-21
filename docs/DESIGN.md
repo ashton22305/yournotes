@@ -851,6 +851,10 @@ code enqueues the job. The model has no tools.
 
 The student ticks ready files and notes (all are ticked to begin with) and says how many questions.
 
+A quiz is made from the material's own words. What was read from pictures is left out: a description
+is never quoted, and the checking call below is shown no pictures to hold a transcription against. So
+a file that is only pictures, such as a scan, cannot yet be quizzed on.
+
 1. The questions are divided between the files and notes: at least one for each while there are
    questions enough, the rest in proportion to their length. Each file or note's passages are cut into
    consecutive parts, one per model call, 5 questions at most to a call. With fewer questions than
