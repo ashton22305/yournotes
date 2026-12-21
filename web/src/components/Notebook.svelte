@@ -36,6 +36,8 @@
   let pageError = $state('');
   let uploading = $state<string[]>([]);
   let pollSeconds = $state<number | null>(null);
+  /** A question asked before the conversations are in would be put in one of its own, then lost. */
+  let loaded = $state(false);
 
   const states = { uploading: 'Uploading', queued: 'Waiting', processing: 'Reading', ready: 'Ready', failed: '' };
   const busy = $derived(notes.processing || files.some((f) => f.status === 'queued' || f.status === 'processing'));
@@ -53,6 +55,7 @@
       const models = await api<Models>('GET', '/api/endpoints');
       usable = models.choice === 'shared' ? models.shared !== null : models.choice !== null;
       if (conversations[0]) await open(conversations[0].id);
+      loaded = true;
     } catch (e) {
       pageError = message(e);
     }
@@ -137,7 +140,7 @@
 
   async function submit(event?: Event) {
     event?.preventDefault();
-    if (!question.trim() || working || !ready) return;
+    if (!loaded || !question.trim() || working || !ready) return;
     askError = null;
     working = 'Searching your files';
     try {
@@ -243,7 +246,7 @@
                 if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) void submit(e);
               }}></textarea>
           </label>
-          <button class="primary" disabled={!ready || !!working}>Ask</button>
+          <button class="primary" disabled={!loaded || !ready || !!working}>Ask</button>
           {#if !ready}<span class="secondary">Add a file or a note and wait for it to be ready.</span>{/if}
         </form>
       {/if}

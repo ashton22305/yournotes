@@ -43,6 +43,8 @@ export default ts.config(
     files: ['**/*.svelte', '**/*.svelte.ts'],
     languageOptions: { parserOptions: { parser: ts.parser } },
   },
+  // A scenario reads top to bottom, as a person would do it; the same is allowed in Rust tests.
+  { files: ['tests/**'], rules: { 'max-lines-per-function': 'off' } },
   { files: ['scripts/**', '*.config.js', '*.config.mjs'], languageOptions: { globals: globals.node } },
   { files: ['**/*.js', '**/*.mjs'], ...ts.configs.disableTypeChecked },
 );

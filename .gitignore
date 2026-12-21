@@ -4,6 +4,7 @@
 node_modules/
 web/dist/
 web/.astro/
+web/coverage/
 __pycache__/
 /changes.diff
 /mutants.out*/

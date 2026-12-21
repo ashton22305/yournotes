@@ -101,7 +101,7 @@ scripts/dev cargo clippy --all-features --all-targets
 scripts/dev cargo fmt --check
 python3 scripts/checks/limits.py          # no limit in code; config, struct and docs agree
 python3 scripts/checks/contracts.py       # routes and error codes match docs/contracts.md
-scripts/dev npm ci && scripts/dev npm run check && scripts/dev npm run build
+scripts/dev npm ci && scripts/dev npm run check && scripts/dev npm test && scripts/dev npm run build
 echo COMPOSE_FILE=compose.yaml:compose.override.yaml:deploy/compose.ci.yaml >> .env   # as CI runs it
 docker compose up -d --build              # the test provider also embeds, so no key may be in .env
 tests/e2e/run.py                          # against that stack
