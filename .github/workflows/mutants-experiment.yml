@@ -1,0 +1,77 @@
+# Temporary: times mutation testing with and without mold and nextest. Never merged.
+name: mutants experiment
+on:
+  push:
+    branches: [ci-mutants-experiment]
+
+jobs:
+  time:
+    name: ${{ matrix.variant }} (${{ matrix.repeat }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [cargo, cargo-mold, nextest, nextest-mold]
+        repeat: [1, 2]
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
+      TEST_STORAGE_HOST: localhost
+      PDFIUM_DIR: ${{ github.workspace }}/pdfium/lib
+    steps:
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+      - uses: actions/checkout@v4
+      - run: |
+          docker run -d --name azurite -p 10000:10000 -p 10001:10001 mcr.microsoft.com/azure-storage/azurite \
+            azurite --blobHost 0.0.0.0 --queueHost 0.0.0.0 --skipApiVersionCheck --disableTelemetry
+      - run: scripts/fetch-pdfium pdfium
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants,cargo-nextest
+      - if: contains(matrix.variant, 'mold')
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q mold
+          echo 'RUSTFLAGS=-Clink-arg=-fuse-ld=mold' >> "$GITHUB_ENV"
+      - name: which linker is in use
+        run: |
+          echo 'fn main() {}' > "$RUNNER_TEMP/h.rs"
+          rustc $RUSTFLAGS "$RUNNER_TEMP/h.rs" -o "$RUNNER_TEMP/h"
+          readelf -p .comment "$RUNNER_TEMP/h"
+          nproc
+      - name: the same sample of mutants in every variant
+        run: |
+          total=$(cargo mutants --list | wc -l)
+          shards=$((total / 24))
+          echo "$total mutants; taking shard 0 of $shards"
+          tool=cargo
+          case "${{ matrix.variant }}" in nextest*) tool=nextest ;; esac
+          cargo mutants --shard "0/$shards" --sharding round-robin --test-tool="$tool" \
+            --no-shuffle --output . --jobs 1 --cap-lints=true || echo "cargo mutants exited $?"
+      - name: times
+        if: always()
+        run: |
+          python3 -I - <<'PY'
+          import json
+          outcomes = json.load(open('mutants.out/outcomes.json'))['outcomes']
+          build = test = 0.0
+          count = 0
+          for o in outcomes:
+              name = o['scenario'] if isinstance(o['scenario'], str) else o['scenario']['Mutant']['name']
+              times = {p['phase']: p['duration'] for p in o['phase_results']}
+              b, t = times.get('Build', 0), times.get('Test', 0)
+              print(f"ROW {o['summary']:14} build {b:6.1f} test {t:6.1f}  {name}")
+              if name != 'Baseline':
+                  build += b; test += t; count += 1
+          print(f"TOTAL mutants {count} build {build:.0f} test {test:.0f}")
+          PY
+      - if: failure()
+        run: cat mutants.out/log/baseline.log | tail -150

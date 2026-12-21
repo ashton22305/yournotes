@@ -1,7 +1,7 @@
 //! Shared by the database and service tests: a fresh database, migrated, with a pool for each role.
 #![allow(dead_code, reason = "each test binary uses some of this")]
 
-use sqlx::{AssertSqlSafe, PgPool};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use std::time::Duration;
 use uuid::Uuid;
 use yournotes::config::Limits;
@@ -21,8 +21,17 @@ pub struct World {
     pub gateway: PgPool,
 }
 
-/// Roles are shared by the whole server, so migrations run one at a time.
-pub static MIGRATING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Roles are shared by the whole server, so migrations run one at a time until the guard is dropped:
+/// within a test process by a mutex, and between processes (nextest runs one for each test) by a lock
+/// in Postgres, which goes with its connection.
+pub async fn migrating() -> (tokio::sync::MutexGuard<'static, ()>, PgConnection) {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let one = ONE.lock().await;
+    let base = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
+    let mut held = PgConnection::connect(&base).await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(1)").execute(&mut held).await.unwrap();
+    (one, held)
+}
 
 /// The connection string for one user of one database on the test server.
 pub fn database_url(name: &str, user: &str, password: &str) -> String {
@@ -58,7 +67,7 @@ pub async fn terminate(mut child: tokio::process::Child) -> std::process::ExitSt
 
 /// A fresh database per test.
 pub async fn world() -> World {
-    let _one = MIGRATING.lock().await;
+    let _one = migrating().await;
     let name = empty_database().await;
     let url = |user: &str, password: &str| pool_as(&name, user, password);
     let owner = url("postgres", "test");

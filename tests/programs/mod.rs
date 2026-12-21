@@ -4,7 +4,7 @@
 
 use super::common::terminate;
 use super::common::{
-    MIGRATING, config_with, database_url, empty_database, image_stream, parser_process, pdf_of, pool_as,
+    config_with, database_url, empty_database, image_stream, migrating, parser_process, pdf_of, pool_as,
 };
 use super::{ORIGIN, Person, STORAGE_ACCOUNT, STORAGE_KEY, base64_32, free_port, id, lecture};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
@@ -227,7 +227,7 @@ impl Install {
 /// A database that `migrate` has prepared, with the test provider running.
 async fn installed() -> (Install, Child) {
     let (provider, url) = fake().await;
-    let _one = MIGRATING.lock().await;
+    let _one = migrating().await;
     let install = Install { database: empty_database().await, fake: url };
     succeeds(MIGRATE, &[], &install.migrate()).await;
     (install, provider)
@@ -377,7 +377,7 @@ async fn migrate_grants_a_private_address_and_refuses_what_it_does_not_know() {
 /// Without the gateway's keys, as outside development, no model is set.
 #[tokio::test]
 async fn migrate_sets_no_shared_model_without_the_gateways_keys() {
-    let _one = MIGRATING.lock().await;
+    let _one = migrating().await;
     let install = Install { database: empty_database().await, fake: "http://127.0.0.1:1".into() };
     let mut env = install.migrate();
     env.retain(|(name, _)| *name != "GATEWAY_KEYS");
