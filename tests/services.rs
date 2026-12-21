@@ -15,7 +15,7 @@ mod common;
 mod programs;
 
 use axum::Router;
-use common::{World, parser_process, pdf, world};
+use common::{World, image_stream, parser_process, pdf, pdf_of, text_stream, world};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -73,10 +73,15 @@ async fn start_on(port: u16) -> Option<Provider2> {
         if child.try_wait().unwrap().is_some() {
             return None;
         }
-        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+        let answers = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok();
+        // The answer may be another test's server, on a port this provider then fails to get.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if child.try_wait().unwrap().is_some() {
+            return None;
+        }
+        if answers {
             return Some(Provider2 { port, child });
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     None
 }
@@ -202,17 +207,20 @@ impl Parts<'_> {
 }
 
 async fn stack() -> Stack {
-    stack_with(Limits::defaults().unwrap()).await
+    stack_with(&[], |_| {}).await
 }
 
-async fn stack_with(limits: Limits) -> Stack {
+/// The same, with some limits changed: the parser's lines of configuration, and the others' limits.
+async fn stack_with(parser: &[(&str, &str)], change: impl FnOnce(&mut Limits)) -> Stack {
     let w = world().await;
+    let mut limits = Limits::defaults().unwrap();
+    change(&mut limits);
     let fake = fake_provider().await;
     let fake_url = format!("http://127.0.0.1:{}", fake.port);
     let files = storage().await;
     let embedder = Embedder::new(&format!("{fake_url}/v1"), None, "fake-embedding");
     let (ports, internal) = Parts { w: &w, limits: &limits, fake_url: &fake_url }.start(&files, &embedder).await;
-    let (parser_child, parser) = parser_process(&[]).await;
+    let (parser_child, parser) = parser_process(parser).await;
     let mut worker = a_worker(&w, &limits, files.clone(), embedder, parser);
     worker.gateway_url = format!("http://127.0.0.1:{internal}");
     Stack { w, limits, _fake: fake, _parser: parser_child, fake_url, ports, worker, blobs: files.0, queue: files.1 }
@@ -990,7 +998,7 @@ async fn a_quiz_that_cannot_be_made_says_why() {
 #[tokio::test]
 async fn a_quiz_whose_calls_time_out_is_counted_and_finished_with_what_it_had() {
     let limits = Limits { job_model_call_seconds: 1, ..Limits::defaults().unwrap() };
-    let s = stack_with(limits).await;
+    let s = stack_with(&[], |l| *l = limits).await;
     let c = cast(&s).await;
     let student = &c.student;
     let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
@@ -1065,4 +1073,349 @@ async fn a_draining_worker_leaves_nothing_queued_behind_a_quiz() {
     let (file, ()) = tokio::join!(uploaded, working);
     let seen = student.ok("GET", &format!("/api/sources/{file}"), None, 200).await;
     assert_eq!(seen["status"], "ready", "{seen}");
+}
+
+/// The shared model, now one that reads images.
+async fn with_vision(c: &Cast) {
+    let mut model = c.model.clone();
+    model["vision"] = json!(true);
+    c.admin.ok("PUT", "/api/endpoints/shared", Some(model), 200).await;
+}
+
+/// A PNG that the test provider reads as saying this.
+fn drawing(transcription: &str, description: &str) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(4, 4).write_to(&mut out, image::ImageFormat::Png).unwrap();
+    let mut bytes = out.into_inner();
+    bytes.extend(format!("yn-picture:{transcription}|{description}:end").as_bytes());
+    bytes
+}
+
+/// A notebook holding one processed file, and a conversation in it.
+async fn holding(s: &Stack, student: &Person, name: &str, data: &[u8]) -> (String, String) {
+    let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": name})), 201).await);
+    let reply = student.upload(&notebook, name, data).await;
+    assert_eq!(reply.status, 202, "{}", String::from_utf8_lossy(&reply.body));
+    process(s).await;
+    let path = format!("/api/notebooks/{notebook}/conversations");
+    (id(&reply.json()), id(&student.ok("POST", &path, None, 201).await))
+}
+
+#[tokio::test]
+async fn an_image_is_read_cited_as_a_picture_and_removed_with_its_file() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    with_vision(&c).await;
+    let student = &c.student;
+    let bytes = drawing("Glycolysis splits glucose in the cytoplasm.", "A flowchart of cellular respiration.");
+    let (file, conversation) = holding(&s, student, "board.png", &bytes).await;
+    assert_eq!(student.ok("GET", &format!("/api/sources/{file}"), None, 200).await["status"], "ready");
+
+    // Its words are quoted like any text, and the citation opens the picture.
+    let cited = ask_for_citation(student, &conversation, "What splits glucose in the cytoplasm?").await;
+    assert_eq!((&cited["file"], &cited["location"]), (&json!(file), &json!({"page": 1})), "{cited}");
+    let picture = format!("/api/pictures/{}", cited["picture"].as_str().unwrap());
+    let shown = student.call("GET", &picture, None).await;
+    assert_eq!((shown.status, &shown.body), (200, &bytes));
+    assert_eq!(shown.headers["content-type"], "image/png");
+    // A figure with no words is found by its description, and only the picture is cited.
+    let bytes_of_figure = drawing("", "A flowchart of cellular respiration.");
+    let (figure, asking) = holding(&s, student, "figure.png", &bytes_of_figure).await;
+    let cited = ask_for_citation(student, &asking, "Show the flowchart picture of cellular respiration").await;
+    assert_eq!((&cited["file"], cited["picture"].is_string()), (&json!(figure), true), "{cited}");
+
+    let other = Person::new(&s);
+    c.admin.ok("POST", "/api/admin/accounts", Some(json!({"email": "other@example.com"})), 201).await;
+    assert_eq!(other.sign_in("other@example.com").await, 303);
+    other.ok("GET", &picture, None, 404).await;
+
+    student.ok("DELETE", &format!("/api/sources/{file}"), None, 204).await;
+    student.ok("GET", &picture, None, 404).await;
+    let stored = picture.rsplit('/').next().unwrap();
+    assert!(s.blobs.get(stored).await.is_ok(), "still stored until maintenance runs");
+    yournotes::services::maintenance::run(&s.w.worker, &s.blobs, &s.queue).await.unwrap();
+    assert!(s.blobs.get(stored).await.is_err());
+}
+
+#[tokio::test]
+async fn a_quiz_does_not_ask_about_what_was_only_read_from_a_picture() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    with_vision(&c).await;
+    let notebook = id(&c.student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    let bytes = drawing("Glycolysis splits glucose in the cytoplasm.", "A flowchart of cellular respiration.");
+    let file = id(&c.student.upload(&notebook, "board.png", &bytes).await.json());
+    process(&s).await;
+    let quizzes = format!("/api/notebooks/{notebook}/quizzes");
+    let quiz = id(&c.student.ok("POST", &quizzes, asked(&[&file], &[], 1), 202).await);
+    process(&s).await;
+    let seen = c.student.ok("GET", &format!("/api/quizzes/{quiz}"), None, 200).await;
+    assert!(seen["status"] == "failed" && seen["error"].as_str().unwrap().contains("from pictures"), "{seen}");
+}
+
+#[tokio::test]
+async fn a_scanned_page_is_read_and_its_words_answer_a_question() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    with_vision(&c).await;
+    let scan = pdf_of(&[image_stream(500)]);
+    let (file, conversation) = holding(&s, &c.student, "scan.pdf", &scan).await;
+    assert_eq!(c.student.ok("GET", &format!("/api/sources/{file}"), None, 200).await["status"], "ready");
+    let cited = ask_for_citation(&c.student, &conversation, "What moves water across a membrane?").await;
+    assert!(cited["picture"].is_string() && cited["location"] == json!({"page": 1}), "{cited}");
+}
+
+#[tokio::test]
+async fn text_is_searchable_while_pictures_wait_for_the_students_limit() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    with_vision(&c).await;
+    let spend = "INSERT INTO shared_usage (account_id, tokens) SELECT id, $1 FROM account WHERE email = $2";
+    let used = s.limits.shared_tokens_per_5h;
+    sqlx::query(spend).bind(used).bind(&c.email).execute(&s.w.owner).await.unwrap();
+    let figure =
+        format!("{} {}", text_stream(&["Enzymes lower the activation energy of a reaction."]), image_stream(400));
+    let (file, _) = holding(&s, &c.student, "enzymes.pdf", &pdf_of(&[figure])).await;
+    let source = format!("/api/sources/{file}");
+    assert_eq!(c.student.ok("GET", &source, None, 200).await["status"], "ready");
+    let states = "SELECT j.state, p.state FROM job j JOIN picture p USING (source_id)";
+    let state = async || -> (String, String) { sqlx::query_as(states).fetch_one(&s.w.owner).await.unwrap() };
+    assert_eq!(state().await, ("queued".to_owned(), "pending".to_owned()));
+
+    sqlx::query("DELETE FROM shared_usage").execute(&s.w.owner).await.unwrap();
+    sqlx::query("UPDATE job SET run_after = now()").execute(&s.w.owner).await.unwrap();
+    process(&s).await;
+    assert_eq!(state().await, ("done".to_owned(), "read".to_owned()));
+}
+
+#[tokio::test]
+async fn a_model_that_reads_no_images_answers_from_text_and_says_what_it_left_out() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let figure = format!(
+        "{} {}",
+        text_stream(&["The mitochondrion is the main site of aerobic respiration."]),
+        image_stream(400)
+    );
+    let (file, conversation) = holding(&s, student, "figures.pdf", &pdf_of(&[figure])).await;
+    assert_eq!(student.ok("GET", &format!("/api/sources/{file}"), None, 200).await["status"], "ready");
+    let (kind, result) = student.ask(&conversation, "Where does aerobic respiration happen?").await;
+    let answer = &result["messages"][1];
+    assert_eq!((kind.as_str(), &answer["outcome"]), ("result", &json!("answered")), "{result}");
+    assert_eq!(answer["citations"][0]["picture"], Value::Null);
+    assert_eq!(answer["unread"], json!([{"title": "figures.pdf", "location": {"page": 1}}]));
+
+    // A file that is nothing but a picture cannot be read at all.
+    let (image, _) = holding(&s, student, "photo.png", &drawing("words", "a photo")).await;
+    let failed = student.ok("GET", &format!("/api/sources/{image}"), None, 200).await;
+    assert_eq!(failed["status"], "failed");
+    assert!(failed["error"].as_str().unwrap().contains("can't read images"), "{failed}");
+}
+
+async fn run_one(s: &Stack) {
+    let stop = web::Shutdown::listen().unwrap();
+    assert!(s.worker.run_one(&stop).await.unwrap(), "nothing to do");
+}
+
+async fn due(s: &Stack) {
+    sqlx::query("UPDATE job SET run_after = now()").execute(&s.w.owner).await.unwrap();
+}
+
+/// One text value from the database, as the operator sees it.
+async fn value(s: &Stack, sql: &'static str) -> String {
+    let found: (Option<String>,) = sqlx::query_as(sql).fetch_one(&s.w.owner).await.unwrap();
+    found.0.unwrap_or_default()
+}
+
+const PICTURES: &str = "SELECT string_agg(state, ',' ORDER BY unit) FROM picture";
+
+/// A page with a sentence and a figure.
+fn figured(sentence: &str) -> String {
+    format!("{} {}", text_stream(&[sentence]), image_stream(400))
+}
+
+/// A notebook with one file waiting to be processed. Gives the file's address.
+async fn waiting(student: &Person, name: &str, data: &[u8]) -> String {
+    let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": name})), 201).await);
+    let reply = student.upload(&notebook, name, data).await;
+    assert_eq!(reply.status, 202, "{}", String::from_utf8_lossy(&reply.body));
+    format!("/api/sources/{}", id(&reply.json()))
+}
+
+#[tokio::test]
+async fn many_pictures_are_read_in_turns_up_to_the_cap_and_the_pages_words_only_once() {
+    let s = stack_with(&[("max_pictures_per_file", "2")], |l| l.pictures_per_claim = 1).await;
+    let c = cast(&s).await;
+    with_vision(&c).await;
+    let page = figured("Osmosis moves water across a membrane.");
+    let source = waiting(&c.student, "osmosis.pdf", &pdf_of(&[page.clone(), page.clone(), page])).await;
+    run_one(&s).await;
+    assert_eq!(value(&s, PICTURES).await, "read,pending,unread");
+    assert_eq!(value(&s, "SELECT state || failures || waits FROM job").await, "queued00");
+    process(&s).await;
+    assert_eq!(value(&s, PICTURES).await, "read,read,unread");
+    let file = c.student.ok("GET", &source, None, 200).await;
+    assert_eq!((&file["status"], &file["notice"]), (&json!("ready"), &json!("1 picture in this file wasn't read.")));
+    // What the page's own text holds is not stored again from its picture.
+    let kinds = "SELECT string_agg(kind, ',' ORDER BY kind) FROM chunk";
+    assert_eq!(value(&s, kinds).await, "description,description,text,text,text");
+}
+
+#[tokio::test]
+async fn a_rejected_key_leaves_pictures_waiting_and_says_why() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    with_vision(&c).await;
+    let figure = figured("Enzymes lower the activation energy of a reaction.");
+    let source = waiting(&c.student, "enzymes.pdf", &pdf_of(&[figure])).await;
+    let rename = |model| format!("UPDATE endpoint SET model = '{model}'");
+    sqlx::query(sqlx::AssertSqlSafe(rename("fake-locked"))).execute(&s.w.owner).await.unwrap();
+    run_one(&s).await;
+    assert_eq!(value(&s, PICTURES).await, "pending");
+    assert_eq!(value(&s, "SELECT state || failures FROM job").await, "queued0");
+    let file = c.student.ok("GET", &source, None, 200).await;
+    assert!(file["status"] == "ready" && file["notice"].as_str().unwrap().contains("rejected the key"), "{file}");
+
+    sqlx::query(sqlx::AssertSqlSafe(rename("fake"))).execute(&s.w.owner).await.unwrap();
+    due(&s).await;
+    process(&s).await;
+    assert_eq!(value(&s, PICTURES).await, "read");
+    assert_eq!(c.student.ok("GET", &source, None, 200).await["notice"], Value::Null);
+}
+
+#[tokio::test]
+async fn refusals_before_anything_is_read_hold_the_file_instead_of_using_it_up() {
+    let s = stack_with(&[], |l| (l.pictures_per_claim, l.picture_failure_run) = (1, 2)).await;
+    let c = cast(&s).await;
+    with_vision(&c).await;
+    let page = figured("Osmosis moves water across a membrane.");
+    let source = waiting(&c.student, "osmosis.pdf", &pdf_of(&[page.clone(), page.clone(), page])).await;
+    // A bad key told as a refused request, and a bad balance told inside a 200.
+    for (model, said) in [("fake-refuses", "several pictures"), ("fake-broke", "aren't read yet")] {
+        let rename = format!("UPDATE endpoint SET model = '{model}'");
+        sqlx::query(sqlx::AssertSqlSafe(rename)).execute(&s.w.owner).await.unwrap();
+        due(&s).await;
+        run_one(&s).await;
+        assert_eq!(value(&s, PICTURES).await, "pending,pending,pending", "{model}");
+        assert!(value(&s, "SELECT notice FROM source").await.contains(said), "{model}");
+    }
+    assert_eq!(value(&s, "SELECT state || failures || waits FROM job").await, "queued02");
+
+    sqlx::query("UPDATE endpoint SET model = 'fake'").execute(&s.w.owner).await.unwrap();
+    due(&s).await;
+    run_one(&s).await;
+    assert_eq!(value(&s, PICTURES).await, "read,pending,pending");
+    // Getting somewhere, the job starts its waits afresh.
+    assert_eq!(value(&s, "SELECT state || waits FROM job").await, "queued0");
+    process(&s).await;
+    let file = c.student.ok("GET", &source, None, 200).await;
+    assert_eq!((&file["pictures_pending"], &file["notice"]), (&json!(0), &Value::Null), "{file}");
+}
+
+#[tokio::test]
+async fn a_model_that_never_answers_usably_is_not_retried_forever() {
+    let s = stack_with(&[], |l| (l.picture_failure_run, l.picture_refusals) = (2, 3)).await;
+    let c = cast(&s).await;
+    with_vision(&c).await;
+    let page = figured("Osmosis moves water across a membrane.");
+    let source = waiting(&c.student, "osmosis.pdf", &pdf_of(&[page.clone(), page.clone(), page])).await;
+    sqlx::query("UPDATE endpoint SET model = 'fake-garbled'").execute(&s.w.owner).await.unwrap();
+    for _ in 0..2 {
+        due(&s).await;
+        run_one(&s).await;
+        assert_eq!(value(&s, PICTURES).await, "pending,pending,pending");
+    }
+    due(&s).await;
+    run_one(&s).await;
+    assert_eq!(value(&s, PICTURES).await, "unread,unread,unread");
+    assert_eq!(value(&s, "SELECT state FROM job").await, "done");
+    let refusals = "SELECT string_agg(refusals::text, ',' ORDER BY unit) FROM picture";
+    assert_eq!(value(&s, refusals).await, "3,2,0");
+    let file = c.student.ok("GET", &source, None, 200).await;
+    assert!(file["status"] == "ready" && file["notice"].as_str().unwrap().contains("unusable answers"), "{file}");
+}
+
+#[tokio::test]
+async fn a_model_too_slow_for_every_picture_is_not_paid_for_them_all() {
+    let s = stack_with(&[], |l| {
+        (l.job_model_call_seconds, l.picture_timeouts, l.picture_failure_run) = (1, 1, 2);
+    })
+    .await;
+    let c = cast(&s).await;
+    with_vision(&c).await;
+    let slow = figured("Enzymes lower the activation energy of a reaction.");
+    let source = waiting(&c.student, "slow.pdf", &pdf_of(&[slow.clone(), slow.clone(), slow])).await;
+    let rename = "UPDATE endpoint SET model = 'fake-slow'";
+    sqlx::query(rename).execute(&s.w.owner).await.unwrap();
+    process(&s).await;
+    assert_eq!(value(&s, PICTURES).await, "unread,unread,unread");
+    // Only two were ever tried.
+    assert_eq!(value(&s, "SELECT string_agg(timeouts::text, ',' ORDER BY unit) FROM picture").await, "1,1,0");
+    let file = c.student.ok("GET", &source, None, 200).await;
+    assert!(file["status"] == "ready" && file["notice"].as_str().unwrap().contains("took too long"), "{file}");
+}
+
+#[tokio::test]
+async fn a_picture_that_keeps_timing_out_is_given_up() {
+    let s = stack_with(&[], |l| (l.job_model_call_seconds, l.picture_timeouts) = (1, 2)).await;
+    let c = cast(&s).await;
+    with_vision(&c).await;
+    let source = waiting(&c.student, "slow.png", &drawing("slow-read", "A photograph.")).await;
+    run_one(&s).await;
+    assert_eq!(value(&s, PICTURES).await, "pending");
+    assert!(value(&s, "SELECT notice FROM source").await.contains("took too long"));
+    due(&s).await;
+    run_one(&s).await;
+    assert_eq!(value(&s, PICTURES).await, "unread");
+    let file = c.student.ok("GET", &source, None, 200).await;
+    assert_eq!((&file["status"], &file["error"]), (&json!("failed"), &json!("Nothing could be read from this file.")));
+}
+
+#[tokio::test]
+async fn pictures_stored_but_never_recorded_are_removed_later() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    with_vision(&c).await;
+    let refuse = "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+        $$ BEGIN RAISE EXCEPTION 'no'; END $$;
+        CREATE TRIGGER refuse BEFORE INSERT ON picture FOR EACH ROW EXECUTE FUNCTION refuse()";
+    sqlx::raw_sql(refuse).execute(&s.w.owner).await.unwrap();
+    let source = waiting(&c.student, "board.png", &drawing("words", "A board.")).await;
+    run_one(&s).await;
+    let stored = value(&s, "SELECT source_id::text FROM file_cleanup").await;
+    // Even deleting the file meanwhile does not lose track of them.
+    c.student.ok("DELETE", &source, None, 204).await;
+    let remove = || yournotes::services::maintenance::run(&s.w.worker, &s.blobs, &s.queue);
+    remove().await.unwrap();
+    assert!(s.blobs.get(&stored).await.is_ok(), "kept while they may still be being stored");
+    sqlx::query("UPDATE file_cleanup SET queued_at = now()").execute(&s.w.owner).await.unwrap();
+    remove().await.unwrap();
+    assert!(s.blobs.get(&stored).await.is_err());
+}
+
+#[tokio::test]
+async fn a_question_takes_a_persons_own_model_from_the_job_reading_their_pictures() {
+    let s = stack_with(&[], |l| l.model_wait_seconds = 2).await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let port: u16 = s.fake_url.rsplit(':').next().unwrap().parse().unwrap();
+    yournotes::setup::grant(&s.w.owner, &c.email, "127.0.0.1", port).await.unwrap();
+    let mut mine = c.model.clone();
+    (mine["name"], mine["vision"]) = (json!("mine"), json!(true));
+    let own = id(&student.ok("POST", "/api/endpoints", Some(mine), 201).await);
+    student.ok("PUT", "/api/endpoints/choice", Some(json!({"choice": own})), 204).await;
+    let (_, conversation) = holding(&s, student, "lecture.pdf", &lecture()).await;
+    waiting(student, "slow.png", &drawing("slow-read", "A photograph.")).await;
+    let question = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        student.ask(&conversation, "What is the mitochondrion?").await
+    };
+    let (_, (kind, result)) = tokio::join!(run_one(&s), question);
+    assert_eq!((kind.as_str(), &result["messages"][1]["outcome"]), ("result", &json!("answered")), "{result}");
+    assert_eq!(value(&s, PICTURES).await, "pending");
+    // Making way is not an outage: nothing to tell, no longer wait, and back shortly.
+    let soon = "SELECT concat(j.state, j.waits, s.notice, j.run_after < now() + interval '1 minute')
+        FROM job j JOIN source s ON s.id = j.source_id WHERE j.state = 'queued'";
+    assert_eq!(value(&s, soon).await, "queued0t");
 }

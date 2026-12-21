@@ -5,12 +5,14 @@ use super::model_client::GatewayModel;
 use crate::config::Limits;
 use crate::db;
 use crate::error::{Code, Error, Result};
-use crate::llm::{Embedder, TIMED_OUT, vector_text};
+use crate::llm::{Embedder, GAVE_WAY, TIMED_OUT, vector_text};
 use crate::location::{Location, Unit};
 use crate::log::{job as log_job, job_error as log_error};
 use crate::parsing;
 use crate::storage::{Blobs, Queue};
 use crate::web::Shutdown;
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use bytes::Bytes;
 use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
@@ -26,9 +28,9 @@ pub struct Worker {
     pub limits: Limits,
 }
 
-/// How long the worker waits for the parser: a little longer than the parser runs.
+/// How long the worker waits for the parser: a little longer than it reads and then draws.
 pub fn parse_timeout(limits: &Limits) -> Duration {
-    Duration::from_secs(limits.parse_seconds + limits.parser_grace_seconds)
+    Duration::from_secs(limits.parse_seconds + limits.render_seconds + limits.parser_grace_seconds)
 }
 
 /// How long the worker waits for the gateway: for a free slot, then the model call itself.
@@ -168,6 +170,8 @@ impl Worker {
             // A call that was sent and ran out of time may have been paid for, so it is counted:
             // material a model cannot get through in time is not tried for ever.
             Code::Unavailable if outcome.message == TIMED_OUT => self.call(lease, "SELECT release_job('failed')").await,
+            // Back soon, and no longer a wait each time.
+            Code::Unavailable if outcome.message == GAVE_WAY => self.call(lease, "SELECT release_job('yield')").await,
             // An offline dependency never fails the job, nor does its owner's limit running out, which
             // is not asked about again before the time it gave.
             Code::RateLimited if outcome.retry_at.is_some() => self.wait_until(lease, outcome).await,
@@ -185,7 +189,7 @@ impl Worker {
         Ok(())
     }
 
-    async fn call(&self, lease: &str, sql: &'static str) -> Result<()> {
+    pub(super) async fn call(&self, lease: &str, sql: &'static str) -> Result<()> {
         let mut tx = db::as_lease(&self.db, lease).await?;
         sqlx::query(sql).execute(&mut *tx).await?;
         tx.commit().await?;
@@ -208,9 +212,14 @@ impl Worker {
         // Parsing is redone only if its result was not saved.
         if !parsed {
             let units = self.read(lease, subject).await?;
-            self.save(lease, subject, &units).await?;
+            let pictures = self.store_pictures(lease, &units).await?;
+            self.save(lease, subject, &units, &pictures).await?;
         }
         self.embed_remaining(lease, subject.id).await?;
+        if !subject.note && !self.read_pictures(lease, subject.id).await? {
+            // A share of a file's pictures is read in each turn, so other jobs are not kept waiting.
+            return self.call(lease, "SELECT release_job('turn')").await;
+        }
         self.call(lease, "SELECT ingest_publish()").await
     }
 
@@ -225,7 +234,12 @@ impl Worker {
         let mut tx = db::as_lease(&self.db, lease).await?;
         let find = "SELECT body FROM note_version WHERE id = $1";
         let (body,): (String,) = sqlx::query_as(find).bind(version).fetch_one(&mut *tx).await?;
-        Ok(parsing::Parsed { producer: "note".into(), units: crate::units::markdown(&body), media_type: None })
+        Ok(parsing::Parsed {
+            producer: "note".into(),
+            units: crate::units::markdown(&body),
+            media_type: None,
+            pictures: vec![],
+        })
     }
 
     async fn read_file(&self, lease: &str, source: Uuid) -> Result<parsing::Parsed> {
@@ -237,18 +251,40 @@ impl Worker {
         let file = stored.bytes().await.map_err(|_| Error::unavailable(crate::error::Dependency::FileStore))?;
         let timeout = parse_timeout(&self.limits);
         let parsed = parsing::parse(&self.http, &self.parser_url, &media_type, file.to_vec(), timeout).await?;
-        if parsed.units.iter().all(|u| u.text.trim().is_empty()) {
-            return Err(Error::invalid("No text was found in this file. Scans and images aren't supported yet."));
+        if parsed.pictures.is_empty() && parsed.units.iter().all(|u| u.text.trim().is_empty()) {
+            return Err(Error::invalid("No text was found in this file."));
         }
         Ok(parsed)
     }
 
-    async fn save(&self, lease: &str, subject: Subject, parsed: &parsing::Parsed) -> Result<()> {
+    /// Each drawn picture goes to the file store under a new id, queued for removal until the
+    /// transaction that records it.
+    async fn store_pictures(&self, lease: &str, parsed: &parsing::Parsed) -> Result<Vec<Stored>> {
+        let stored: Vec<Stored> = parsed.pictures.iter().map(Stored::new).collect::<Result<_>>()?;
+        let ids = uploaded(&stored);
+        if ids.is_empty() {
+            return Ok(stored);
+        }
+        let mut tx = db::as_lease(&self.db, lease).await?;
+        let queue = sqlx::query("SELECT queue_pictures($1, $2)").bind(&ids).bind(self.limits.picture_store_seconds);
+        queue.execute(&mut *tx).await?;
+        tx.commit().await?;
+        for one in &stored {
+            if let Some(bytes) = &one.bytes {
+                self.blobs.put(&one.id.to_string(), bytes.clone()).await?;
+            }
+        }
+        Ok(stored)
+    }
+
+    async fn save(&self, lease: &str, subject: Subject, parsed: &parsing::Parsed, pictures: &[Stored]) -> Result<()> {
         let mut tx = db::as_lease(&self.db, lease).await?;
         sqlx::query("SELECT hold_lease()").execute(&mut *tx).await?;
         let owner = find_owner(&mut tx, subject).await?;
         clear(&mut tx, subject.id).await?;
         let chunks = self.save_units(&mut tx, &owner, parsed).await?;
+        insert_pictures(&mut tx, &owner, parsed, pictures).await?;
+        keep_stored(&mut tx, pictures).await?;
         if !subject.note {
             let count = "UPDATE source SET pages = $2, media_type = coalesce($3, media_type) WHERE id = $1";
             let query = sqlx::query(count).bind(subject.id).bind(parsed.units.len() as i32);
@@ -286,7 +322,7 @@ impl Worker {
     }
 
     /// Only the chunks that have no vector, so a restart resumes where it stopped.
-    async fn embed_remaining(&self, lease: &str, source: Uuid) -> Result<()> {
+    pub(super) async fn embed_remaining(&self, lease: &str, source: Uuid) -> Result<()> {
         loop {
             let batch = self.next_batch(lease, source).await?;
             if batch.is_empty() {
@@ -388,10 +424,58 @@ impl Worker {
     }
 }
 
+/// A picture to be recorded: its bytes, if it was drawn, are in the file store under its id.
+struct Stored {
+    id: Uuid,
+    unit: u32,
+    bytes: Option<Bytes>,
+}
+
+impl Stored {
+    fn new(picture: &parsing::Picture) -> Result<Self> {
+        let bytes = BASE64.decode(&picture.data).map_err(|_| Error::internal("unreadable picture"))?;
+        let bytes = (!bytes.is_empty()).then(|| Bytes::from(bytes));
+        Ok(Self { id: Uuid::new_v4(), unit: picture.unit, bytes })
+    }
+}
+
+fn uploaded(stored: &[Stored]) -> Vec<Uuid> {
+    stored.iter().filter(|s| s.bytes.is_some()).map(|s| s.id).collect()
+}
+
+/// Takes the pictures now recorded off the removal queue. One already taken for removal was stored
+/// too slowly: the attempt fails, and another stores them again.
+async fn keep_stored(tx: &mut db::Tx, pictures: &[Stored]) -> Result<()> {
+    let ids = uploaded(pictures);
+    let unqueue = "DELETE FROM file_cleanup WHERE source_id = ANY($1)";
+    let kept = sqlx::query(unqueue).bind(&ids).execute(&mut **tx).await?.rows_affected();
+    if kept == ids.len() as u64 { Ok(()) } else { Err(Error::internal("storing pictures took too long")) }
+}
+
+const INSERT_PICTURE: &str = "INSERT INTO picture
+    (id, account_id, notebook_id, source_id, unit, location, media_type, size_bytes, state)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)";
+
+/// `pictures` are those of `parsed`, in its order. One that was never drawn is recorded as unread.
+async fn insert_pictures(tx: &mut db::Tx, o: &Owner, parsed: &parsing::Parsed, pictures: &[Stored]) -> Result<()> {
+    for (stored, picture) in pictures.iter().zip(&parsed.pictures) {
+        let at = (stored.unit as usize).checked_sub(1).and_then(|n| parsed.units.get(n));
+        let unit = at.ok_or_else(|| Error::internal("a picture of no unit"))?;
+        let size = stored.bytes.as_ref().map(|b| b.len() as i64);
+        let media_type = size.map(|_| &picture.media_type);
+        let state = if size.is_some() { "pending" } else { "unread" };
+        let query = sqlx::query(INSERT_PICTURE).bind(stored.id).bind(o.account).bind(o.notebook).bind(o.subject.id);
+        let query = query.bind(stored.unit as i32).bind(sqlx::types::Json(&unit.location));
+        query.bind(media_type).bind(size).bind(state).execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
 /// What an earlier attempt saved.
 async fn clear(tx: &mut db::Tx, subject: Uuid) -> Result<()> {
     for sql in [
         "DELETE FROM segment WHERE source_id = $1",
+        "DELETE FROM picture WHERE source_id = $1",
         "DELETE FROM chunk WHERE coalesce(source_id, note_version_id) = $1",
     ] {
         sqlx::query(sql).bind(subject).execute(&mut **tx).await?;
@@ -428,8 +512,11 @@ mod tests {
     fn the_worker_waits_for_the_parser_a_little_longer_than_the_parser_runs() {
         let limits = Limits::defaults().unwrap();
         let parse = parse_timeout(&limits);
-        assert_eq!(parse, Duration::from_secs(limits.parse_seconds + limits.parser_grace_seconds));
-        assert!(parse > Duration::from_secs(limits.parse_seconds));
+        assert_eq!(
+            parse,
+            Duration::from_secs(limits.parse_seconds + limits.render_seconds + limits.parser_grace_seconds)
+        );
+        assert!(parse > Duration::from_secs(limits.parse_seconds + limits.render_seconds));
         assert_eq!(renew_every(&limits), Duration::from_secs(limits.job_renew_seconds));
         let call = limits.job_model_call_seconds + limits.model_wait_seconds;
         assert_eq!(job_call_timeout(&limits), Duration::from_secs(call));

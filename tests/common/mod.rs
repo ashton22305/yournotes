@@ -69,11 +69,9 @@ pub async fn world() -> World {
 }
 
 /// The page objects of a text PDF, after the catalog, page tree and font: a stream and a page each.
-fn page_objects(pages: &[&[&str]], objects: &mut Vec<Vec<u8>>) -> Vec<String> {
+fn page_objects(streams: &[String], objects: &mut Vec<Vec<u8>>) -> Vec<String> {
     let mut kids = vec![];
-    for lines in pages {
-        let shown: String = lines.iter().map(|l| format!("({l}) Tj T* ")).collect();
-        let text = format!("BT /F1 12 Tf 72 720 Td 16 TL {shown}ET");
+    for text in streams {
         objects.push(format!("<< /Length {} >>\nstream\n{text}\nendstream", text.len()).into_bytes());
         let content = objects.len();
         let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >>";
@@ -103,11 +101,28 @@ fn assemble(objects: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
+/// What shows lines of text on a page.
+pub fn text_stream(lines: &[&str]) -> String {
+    let shown: String = lines.iter().map(|l| format!("({l}) Tj T* ")).collect();
+    format!("BT /F1 12 Tf 72 720 Td 16 TL {shown}ET")
+}
+
+/// What draws an image over a square of the page this many points wide.
+pub fn image_stream(points: u32) -> String {
+    format!("q {points} 0 0 {points} 100 100 cm BI /W 1 /H 1 /CS /G /BPC 8 ID x EI Q")
+}
+
 /// A minimal text PDF, one list of lines per page.
 pub fn pdf(pages: &[&[&str]]) -> Vec<u8> {
+    let streams: Vec<String> = pages.iter().map(|lines| text_stream(lines)).collect();
+    pdf_of(&streams)
+}
+
+/// A minimal PDF, one content stream per page.
+pub fn pdf_of(streams: &[String]) -> Vec<u8> {
     let font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec();
     let mut objects: Vec<Vec<u8>> = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), vec![], font];
-    let kids = page_objects(pages, &mut objects);
+    let kids = page_objects(streams, &mut objects);
     objects[1] = format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), kids.len()).into_bytes();
     assemble(&objects)
 }

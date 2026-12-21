@@ -108,6 +108,19 @@ describe('a notebook: files', () => {
     await press('Delete', 0);
     await shown('Busy.');
   });
+
+  it('keeps looking while a ready file has pictures to read, so its notice comes and goes', async () => {
+    const lists = [{ pictures_pending: 1 }, { pictures_pending: 1, notice: 'Not read yet.' }, { pictures_pending: 0 }];
+    let asked = 0;
+    open({ [SOURCES]: () => json([file('a', lists[Math.min(asked++, 2)])]) });
+    await shown('Not read yet.');
+    await vi.waitFor(() => expect(gone('Not read yet.')).toBe(true));
+  });
+
+  it('says why a usable file has pictures that were not read', async () => {
+    open({ [SOURCES]: [file('a', { notice: "2 pictures in this file weren't read." })] });
+    await shown("2 pictures in this file weren't read.");
+  });
 });
 
 describe('a notebook: questions', () => {
@@ -136,6 +149,21 @@ describe('a notebook: questions', () => {
     await shown('Your material only covers part of this.');
     await shown("Some of the answer couldn't be verified and was left out.");
     await shown('step one');
+  });
+
+  it('labels what was read from a picture, and says which pictures were not shown', async () => {
+    const pictured = {
+      ...answer,
+      citations: [{ ...cited, picture: 'p1' }],
+      unread: [
+        { title: 'b.png', location: { page: 1 } },
+        { title: 'c.pdf', location: { page: 4 } },
+      ],
+    };
+    open({ 'GET /api/conversations/c/messages': [asked, pictured] });
+    await shown('(read from a picture)');
+    expect(screen.getByRole('link', { name: 'a.pdf, page 2' }).getAttribute('href')).toBe('/api/pictures/p1');
+    await shown(/not shown the pictures of\s+b\.png, page 1; c\.pdf, page 4\./);
   });
 
   it('starts a conversation with the first question, on Enter', async () => {

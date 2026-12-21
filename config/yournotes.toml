@@ -159,6 +159,40 @@ quote_word_letters = 6
 # A longer quote is refused, and so is one with fewer letters and digits than this.
 quote_max_chars = 8000
 quote_min_alphanumeric = 3
+# Pictures. A PDF page is also read as a picture when it is flagged for little readable text, when an
+# image covers more than this percent of it, or when it has at least this many drawn shapes.
+picture_image_percent = 5
+picture_min_shapes = 25
+# The longest side of a rendered page, in pixels, its JPEG quality, and how many pages of one file
+# are pictured at most (each is one call to the model).
+picture_side_px = 1600
+picture_jpeg_quality = 80
+max_pictures_per_file = 200
+# Drawing a file's pictures has a time limit of its own and a limit on their total size in MB; what is
+# not drawn when either runs out is recorded as not read, and the file's text is kept.
+render_seconds = 120
+picture_total_mb = 60
+# Pictures a job reads before it goes to the back of the queue, the calls that may time out before a
+# picture is given up, the pictures of a file that may be refused or run out of time in a row before
+# any is read, the times a picture may be refused before such a held file is given up, and how long
+# pictures being stored are safe from the removal of orphans.
+pictures_per_claim = 5
+picture_timeouts = 3
+picture_failure_run = 3
+picture_refusals = 8
+picture_store_seconds = 3600
+# An uploaded PNG or JPEG: its size, and its longest side in pixels.
+max_image_mb = 5
+max_image_side_px = 12000
+# The reply allowed when a picture is read, the time limit of a model call that carries pictures,
+# and the tokens one picture is counted as.
+picture_read_max_tokens = 2000
+picture_call_seconds = 60
+picture_tokens = 1500
+# Pictures shown with one question, and their total size in MB (they travel in one request, which
+# must fit internal_body_mb).
+answer_pictures = 4
+answer_pictures_mb = 10
 # Put before the text when embedding. These are what nomic-embed-text-v1.5 expects.
 embed_query_prefix = "search_query: "
 embed_document_prefix = "search_document: "

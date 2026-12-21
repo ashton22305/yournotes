@@ -2,10 +2,12 @@
 //! model. Two listeners: `management` behind the proxy, `internal` for the api only.
 
 use super::caller::Caller;
+use super::lanes::{Lane, Slot};
 use super::model_client::ModelInfo;
 use crate::db::{self, Tx};
 use crate::error::{Code, Dependency, Error, Result};
-use crate::llm::{ChatMessage, ChatReply, ChatRequest, TIMED_OUT, estimate_tokens};
+use crate::llm::{ChatMessage, ChatReply, ChatRequest, Image, estimate_tokens};
+use crate::llm::{GAVE_WAY, REFUSED, REPLY_TOO_LARGE, TIMED_OUT, UNREADABLE_REPLY};
 use crate::netguard::{self, Range};
 use crate::vault::Vault;
 use crate::vault::model_key_binding;
@@ -19,10 +21,8 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-const REFUSED: &str = "The model refused the request.";
 const RATE_LIMITED: &str = "The model is rate limited. Try again.";
 
 pub struct Gateway {
@@ -31,7 +31,7 @@ pub struct Gateway {
     pub blocked: Vec<Range>,
     pub limits: crate::config::Limits,
     /// Calls in progress per model (one gateway replica).
-    queues: Mutex<HashMap<Uuid, Arc<Semaphore>>>,
+    queues: Mutex<HashMap<Uuid, Arc<Lane>>>,
 }
 
 impl Gateway {
@@ -47,11 +47,14 @@ impl Gateway {
         })
     }
 
-    /// A person waits for an answer; a job can give a model longer.
-    fn call_timeout(&self, caller: &Caller) -> Duration {
+    /// A person waits for an answer; a job can give a model longer. Pictures take a model longer
+    /// than text.
+    fn call_timeout(&self, caller: &Caller, request: &ChatRequest) -> Duration {
+        let pictures = request.messages.iter().any(|m| !m.images.is_empty());
         let seconds = match caller {
-            Caller::Session(_) => self.limits.model_call_seconds,
             Caller::Lease(_) => self.limits.job_model_call_seconds,
+            Caller::Session(_) if pictures => self.limits.picture_call_seconds,
+            Caller::Session(_) => self.limits.model_call_seconds,
         };
         Duration::from_secs(seconds)
     }
@@ -208,6 +211,13 @@ fn timed_out() -> Error {
     error
 }
 
+/// A job's turn at the model has not come: not an outage.
+fn gave_way() -> Error {
+    let mut error = down();
+    error.message = GAVE_WAY.into();
+    error
+}
+
 fn unusable(message: &str) -> Error {
     Error::upstream(Dependency::ChatModel, message)
 }
@@ -237,6 +247,7 @@ fn refusal_for(status: u16) -> Option<Error> {
         404 => Some(unusable("No model was found at that URL with that name.")),
         429 | 500..=599 => Some(busy(status)),
         400 | 422 => Some(unusable(REFUSED)),
+        s if s == StatusCode::PAYLOAD_TOO_LARGE.as_u16() => Some(unusable(REFUSED)),
         _ => Some(unusable("The model returned an unexpected response.")),
     }
 }
@@ -246,7 +257,7 @@ async fn read_bounded(mut response: reqwest::Response, max_reply: usize) -> std:
     while let Some(part) = response.chunk().await.map_err(|_| paid(timed_out()))? {
         bytes.extend_from_slice(&part);
         if bytes.len() > max_reply {
-            return Err(paid(unusable("The model's reply was too large.")));
+            return Err(paid(unusable(REPLY_TOO_LARGE)));
         }
     }
     Ok(bytes)
@@ -280,7 +291,12 @@ async fn post_model(
         return Err(unpaid(error));
     }
     let bytes = read_bounded(response, bounds.max_reply).await?;
-    serde_json::from_slice(&bytes).map_err(|_| paid(unusable("The model's reply couldn't be read.")))
+    let reply: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| paid(unusable(UNREADABLE_REPLY)))?;
+    // Some providers report a bad key, model or balance inside a 200.
+    if reply.get("error").is_some_and(|e| !e.is_null()) {
+        return Err(unpaid(unusable("The model reported an error.")));
+    }
+    Ok(reply)
 }
 
 /// A rate limited call is made once more after a short wait. Both tries and the wait fit within the
@@ -321,14 +337,31 @@ fn allowance(request: &ChatRequest, reasoning: bool, headroom: u32, context: usi
     (request.max_tokens + headroom).min(free).max(request.max_tokens)
 }
 
-fn prompt_tokens(request: &ChatRequest) -> usize {
-    request.messages.iter().map(|m| estimate_tokens(&m.content)).sum()
+fn prompt_tokens(request: &ChatRequest, per_picture: usize) -> usize {
+    request.messages.iter().map(|m| estimate_tokens(&m.content) + m.images.len() * per_picture).sum()
+}
+
+/// A message as OpenAI-compatible models take it: text alone, or text and then each picture after
+/// its label.
+fn message_body(message: &ChatMessage) -> serde_json::Value {
+    if message.images.is_empty() {
+        return serde_json::json!({"role": message.role, "content": message.content});
+    }
+    let text = |text: &str| serde_json::json!({"type": "text", "text": text});
+    let picture = |i: &Image| {
+        let url = format!("data:{};base64,{}", i.media_type, i.data);
+        serde_json::json!({"type": "image_url", "image_url": {"url": url}})
+    };
+    let mut parts = vec![text(&message.content)];
+    parts.extend(message.images.iter().flat_map(|i| [text(&i.label), picture(i)]));
+    serde_json::json!({"role": message.role, "content": parts})
 }
 
 /// The one request format: OpenAI-compatible chat completions. Every model is assumed to take a
 /// JSON schema. A reasoning model takes the newer name for the reply cap and no temperature.
 fn request_body(model: &str, request: &ChatRequest, reasoning: bool, cap: u32) -> serde_json::Value {
-    let mut body = serde_json::json!({"model": model, "messages": request.messages});
+    let messages: Vec<_> = request.messages.iter().map(message_body).collect();
+    let mut body = serde_json::json!({"model": model, "messages": messages});
     if reasoning {
         body["max_completion_tokens"] = cap.into();
     } else {
@@ -349,6 +382,7 @@ struct Target<'a> {
     model: &'a str,
     context: usize,
     reasoning: bool,
+    picture_tokens: usize,
 }
 
 /// Sends the request, again if rate limited. Also gives the tokens spent.
@@ -358,7 +392,7 @@ async fn complete(
     headroom: u32,
     bounds: Bounds,
 ) -> (Result<serde_json::Value>, u64) {
-    let prompt = prompt_tokens(request);
+    let prompt = prompt_tokens(request, to.picture_tokens);
     let cap = allowance(request, to.reasoning, headroom, to.context, prompt);
     let body = request_body(to.model, request, to.reasoning, cap);
     match post_retrying(to.client, to.base_url, to.key, &body, bounds).await {
@@ -378,7 +412,7 @@ async fn complete(
 /// A test call with synthetic input: is there a chat model there, and does the key work?
 async fn probe(to: &Target<'_>, limits: &crate::config::Limits) -> Result<()> {
     let request = ChatRequest {
-        messages: vec![ChatMessage { role: "user".into(), content: "Reply with OK.".into() }],
+        messages: vec![ChatMessage::new("user", "Reply with OK.")],
         max_tokens: limits.model_probe_tokens,
         temperature: 0.0,
         schema: None,
@@ -453,7 +487,8 @@ async fn try_out(app: &Gateway, token: &str, c: &Candidate, new: &Settings) -> R
     let client = netguard::client(&c.url, allowed, &app.blocked).await?;
     let context = usize::try_from(new.context_size).unwrap_or_default();
     let (base_url, model) = (&c.base_url, &c.model);
-    let target = Target { client: &client, base_url, key: c.key.as_deref(), model, context, reasoning: new.reasoning };
+    let (key, reasoning, picture_tokens) = (c.key.as_deref(), new.reasoning, app.limits.picture_tokens);
+    let target = Target { client: &client, base_url, key, model, context, reasoning, picture_tokens };
     probe(&target, &app.limits).await
 }
 
@@ -685,18 +720,25 @@ async fn route_to(tx: &mut Tx, endpoint: &Endpoint) -> Result<Route> {
     Ok(Route { base_url, url, allowed })
 }
 
-fn queue_for(app: &Gateway, endpoint: &Endpoint) -> Arc<Semaphore> {
+fn lane_for(app: &Gateway, endpoint: &Endpoint) -> Arc<Lane> {
     let shared = endpoint.account_id.is_none();
     let slots = if shared { app.limits.shared_model_concurrency } else { app.limits.own_model_concurrency };
     // The lock is held only to look up or add an entry, so a poisoned one still holds a good map.
-    let mut queues = app.queues.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    queues.entry(endpoint.id).or_insert_with(|| Arc::new(Semaphore::new(slots.max(1)))).clone()
+    let mut lanes = app.queues.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    lanes.entry(endpoint.id).or_insert_with(|| Arc::new(Lane::new(slots))).clone()
 }
 
-async fn wait_for_slot(app: &Gateway, endpoint: &Endpoint) -> Result<tokio::sync::OwnedSemaphorePermit> {
+async fn wait_for_slot(app: &Gateway, lane: &Lane, caller: &Caller) -> Result<Slot> {
     let wait = Duration::from_secs(app.limits.model_wait_seconds);
-    let slot = tokio::time::timeout(wait, queue_for(app, endpoint).acquire_owned()).await;
-    slot.map_err(|_| Error::unavailable(Dependency::ChatModel))?.map_err(Error::internal)
+    let slot = async {
+        match caller {
+            Caller::Session(_) => lane.question().await,
+            Caller::Lease(_) => lane.job().await,
+        }
+    };
+    let late = || if matches!(caller, Caller::Lease(_)) { gave_way() } else { down() };
+    let slot = tokio::time::timeout(wait, slot).await.map_err(|_| late())?;
+    slot.ok_or_else(|| Error::internal("a model's queue closed"))
 }
 
 /// One call to a person's chosen model, which runs to the end once it starts.
@@ -707,6 +749,7 @@ struct Chatting {
     endpoint: Endpoint,
     route: Route,
     request: ChatRequest,
+    lane: Arc<Lane>,
 }
 
 impl Chatting {
@@ -725,7 +768,7 @@ impl Chatting {
             return Ok(None);
         }
         let headroom = self.app.limits.reasoning_headroom_tokens;
-        let prompt = prompt_tokens(&self.request);
+        let prompt = prompt_tokens(&self.request, self.app.limits.picture_tokens);
         let room = allowance(&self.request, self.endpoint.reasoning, headroom, context, prompt);
         Ok(Some(reserve_usage(&self.app, &self.caller, prompt as u64 + u64::from(room)).await?))
     }
@@ -756,15 +799,31 @@ impl Chatting {
         context: usize,
     ) -> (Result<serde_json::Value>, u64) {
         let (base_url, model) = (&self.route.base_url, &self.endpoint.model);
-        let target = Target { client, base_url, key, model, context, reasoning: self.endpoint.reasoning };
-        let limits = &self.app.limits;
+        let (limits, reasoning) = (&self.app.limits, self.endpoint.reasoning);
+        let target = Target { client, base_url, key, model, context, reasoning, picture_tokens: limits.picture_tokens };
         let retry_wait = Duration::from_secs(limits.model_retry_seconds);
         let bounds = Bounds {
-            timeout: self.app.call_timeout(&self.caller),
+            timeout: self.app.call_timeout(&self.caller, &self.request),
             max_reply: limits.model_reply_max_bytes(),
             retry_wait,
         };
         complete(&target, &self.request, limits.reasoning_headroom_tokens, bounds).await
+    }
+
+    /// A job's call to a person's own model with one slot is dropped when their question waits.
+    /// Not the shared model's, where a dropped call would still be paid for.
+    async fn call_in_turn(
+        &self,
+        client: &reqwest::Client,
+        key: Option<&str>,
+        context: usize,
+    ) -> (Result<serde_json::Value>, u64) {
+        let call = self.call_model(client, key, context);
+        let own = self.endpoint.account_id.is_some();
+        if !(own && self.lane.gives_way() && matches!(self.caller, Caller::Lease(_))) {
+            return call.await;
+        }
+        self.lane.unless_asked(call).await.unwrap_or_else(|| (Err(gave_way()), 0))
     }
 
     async fn send(self) -> Result<ChatReply> {
@@ -773,10 +832,10 @@ impl Chatting {
         let context = usize::try_from(self.endpoint.context_tokens).unwrap_or_default();
         let reservation = self.reserve(context).await?;
         let started = Instant::now();
-        let (result, spent) = self.call_model(&client, key.as_deref(), context).await;
+        let (result, spent) = self.call_in_turn(&client, key.as_deref(), context).await;
         self.log(started, &result);
         self.settle(reservation, spent).await?;
-        content(&result?).ok_or_else(|| unusable("The model's reply couldn't be read."))
+        content(&result?).ok_or_else(|| unusable(UNREADABLE_REPLY))
     }
 }
 
@@ -791,10 +850,11 @@ async fn chat(
     }
     let route = route_to(&mut tx, &endpoint).await?;
     drop(tx);
-    let slot = wait_for_slot(&app, &endpoint).await?;
+    let lane = lane_for(&app, &endpoint);
+    let slot = wait_for_slot(&app, &lane, &caller).await?;
     // Once sent, the call runs to the end even if the caller goes away, so its use is counted.
     let request_id = crate::log::REQUEST_ID.try_with(Clone::clone).unwrap_or_default();
-    let call = Chatting { app, caller, me, endpoint, route, request };
+    let call = Chatting { app, caller, me, endpoint, route, request, lane };
     let work = async move {
         let _slot = slot;
         call.send().await
@@ -864,8 +924,9 @@ mod tests {
         let at = serve(Router::new().route("/v1/chat/completions", answer)).await;
         let base = format!("http://{at}/v1");
         let client = netguard::client(&netguard::normalize(&base).unwrap().1, true, &[]).await.unwrap();
+        let (base_url, key) = (&base, Some("k"));
         let target =
-            Target { client: &client, base_url: &base, key: Some("k"), model: "m", context: 128_000, reasoning };
+            Target { client: &client, base_url, key, model: "m", context: 128_000, reasoning, picture_tokens: 1 };
         let result = probe(&target, &crate::config::Limits::defaults().unwrap()).await;
         (result, SEEN.lock().unwrap().take().unwrap())
     }
@@ -890,6 +951,19 @@ mod tests {
 mod refusals {
     use super::*;
     use crate::error::Code;
+
+    #[test]
+    fn a_message_with_a_picture_is_text_then_each_picture_after_its_label() {
+        let image = Image { label: "Picture of E1:".into(), media_type: "image/png".into(), data: "AAAA".into() };
+        let mut message = ChatMessage::new("user", "q");
+        assert_eq!(message_body(&message), serde_json::json!({"role": "user", "content": "q"}));
+        message.images = vec![image];
+        let parts = serde_json::json!([{"type": "text", "text": "q"}, {"type": "text", "text": "Picture of E1:"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]);
+        assert_eq!(message_body(&message), serde_json::json!({"role": "user", "content": parts}));
+        let request = ChatRequest { messages: vec![message], max_tokens: 1, temperature: 0.0, schema: None };
+        assert_eq!(prompt_tokens(&request, 100), 101);
+    }
 
     #[test]
     fn a_models_status_says_whose_fault_it_is() {
@@ -967,8 +1041,9 @@ mod rate_limits {
     async fn saving_a_rate_limited_model_says_it_is_rate_limited() {
         let (base, hits) = limiting(usize::MAX).await;
         let client = netguard::client(&netguard::normalize(&base).unwrap().1, true, &[]).await.unwrap();
+        let (base_url, reasoning) = (&base, false);
         let target =
-            Target { client: &client, base_url: &base, key: None, model: "m", context: 8000, reasoning: false };
+            Target { client: &client, base_url, key: None, model: "m", context: 8000, reasoning, picture_tokens: 1 };
         let mut limits = crate::config::Limits::defaults().unwrap();
         limits.model_retry_seconds = 0;
         let error = probe(&target, &limits).await.unwrap_err();

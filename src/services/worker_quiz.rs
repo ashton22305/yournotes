@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const PASSAGES: &str = "SELECT doc, note, title, location, body FROM quiz_passages()";
-const NOTHING_TO_READ: &str = "None of the chosen files and notes has text to ask about.";
+const NOTHING_TO_READ: &str =
+    "None of the chosen files and notes has text to ask about. Quizzes don't use what is read from pictures yet.";
 const NONE_PASSED: &str = "No question from that material passed checking. Try other files or notes.";
 const TOO_LATE: &str = "This quiz took too long to make. Try again later.";
 const SAVE: &str = "SELECT quiz_save($1, $2)";
@@ -24,7 +25,8 @@ type Progress = (i32, i64, Option<sqlx::types::Json<State>>);
 
 fn passage((doc, note, title, location, text): Row) -> Passage {
     let doc = if note { Doc::Note(doc) } else { Doc::File(doc) };
-    Passage { doc, title, location: location.0, text }
+    // A quiz's passages are the material's own words, checked without pictures.
+    Passage { doc, title, location: location.0, text, picture: None, transcribed: false }
 }
 
 /// A citation as `quiz_publish` takes it.

@@ -7,7 +7,10 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::traits::PublicKeyParts;
@@ -276,7 +279,9 @@ fn reply_to(input: &Value) -> Value {
     } else if input.get("failed_claims").is_some() {
         json!({"answerable": "full", "claims": []})
     } else if let Some(passages) = input["passages"].as_array() {
-        draft_from(passages, input["question"].as_str().unwrap_or_default())
+        let question = input["question"].as_str().unwrap_or_default();
+        let pictured = question.contains("picture").then(|| pictured_draft(passages)).flatten();
+        pictured.unwrap_or_else(|| draft_from(passages, question))
     } else {
         json!("OK")
     }
@@ -288,22 +293,75 @@ fn locked_out(headers: &HeaderMap, body: &Value) -> bool {
     body["model"] == "fake-locked" && sent != Some("Bearer sk-test-key")
 }
 
+/// The text of the last message, and its pictures as their data URLs.
+fn last_message(body: &Value) -> (String, Vec<String>) {
+    let content = body["messages"].as_array().and_then(|m| m.last()).map(|m| &m["content"]);
+    let Some(parts) = content.and_then(Value::as_array) else {
+        return (content.and_then(Value::as_str).unwrap_or_default().to_owned(), vec![]);
+    };
+    let text = parts.first().and_then(|p| p["text"].as_str()).unwrap_or_default().to_owned();
+    let pictures = parts.iter().filter_map(|p| p["image_url"]["url"].as_str().map(str::to_owned)).collect();
+    (text, pictures)
+}
+
+/// Says what a picture holds. A test writes it into the file, after `yn-picture:`; a picture
+/// without that, such as a rendered page, is read as a page about osmosis.
+fn reading_of(pictures: &[String]) -> Value {
+    let data = pictures.first().and_then(|url| url.split_once(',')).map(|(_, data)| data);
+    let bytes = data.and_then(|data| STANDARD.decode(data).ok()).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    let marked = text.split_once("yn-picture:").and_then(|(_, rest)| rest.split_once(":end"));
+    let (transcription, description) = match marked.and_then(|(said, _)| said.split_once('|')) {
+        Some((transcription, description)) => (transcription, description),
+        None => ("Osmosis moves water across a membrane.", "A diagram of a cell taking in water."),
+    };
+    json!({"transcription": transcription, "description": description})
+}
+
+/// A draft that cites what a picture shows: the first passage that is only its picture.
+fn pictured_draft(passages: &[Value]) -> Option<Value> {
+    let only = |p: &&Value| p["picture"] == "attached" && p["text"] == "";
+    let id = passages.iter().find(only).map(|p| p["id"].clone())?;
+    Some(json!({"answerable": "full", "claims": [{"id": "c1", "text": "The picture shows it.",
+        "kind": "stated", "steps": [], "citations": [{"evidence": id, "quote": ""}]}]}))
+}
+
+/// The ways a model named for it fails, whatever it is asked.
+async fn faulty(body: &Value) -> Option<Response> {
+    // A provider may say that the key, the model or the balance is wrong without saying so.
+    if body["model"] == "fake-broke" {
+        return Some(Json(json!({"error": {"message": "insufficient balance"}})).into_response());
+    }
+    if body["model"] == "fake-slow" {
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    }
+    if body["model"] == "fake-garbled" {
+        return Some("this is not JSON".into_response());
+    }
+    let refused = body["model"] == "fake-refuses" || reasoning_refuses(body);
+    refused.then(|| StatusCode::BAD_REQUEST.into_response())
+}
+
 /// Recognises our prompts by their input. A draft quotes the line that shares the most words
 /// with the question.
 async fn chat(headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if locked_out(&headers, &body) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if reasoning_refuses(&body) {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    let messages = body["messages"].as_array();
-    let last = messages.and_then(|m| m.last()).and_then(|m| m["content"].as_str()).unwrap_or_default();
-    if let Some(response) = scripted(&body, last).await {
+    if let Some(response) = faulty(&body).await {
         return response;
     }
-    let input: Value = serde_json::from_str(last).unwrap_or_default();
-    let content = reply_to(&input).to_string();
+    let (last, pictures) = last_message(&body);
+    if let Some(response) = scripted(&body, &last).await {
+        return response;
+    }
+    let input: Value = serde_json::from_str(&last).unwrap_or_default();
+    let reply = if input["task"] == "read_picture" { reading_of(&pictures) } else { reply_to(&input) };
+    // A picture that says this takes long to read.
+    if reply["transcription"] == "slow-read" {
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    }
+    let content = reply.to_string();
     Json(json!({"choices": [{"message": {"content": content}, "finish_reason": "stop"}], "usage": {"total_tokens": 100}}))
         .into_response()
 }

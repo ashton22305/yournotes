@@ -2,8 +2,12 @@
 //! environment, and stopped with SIGTERM. This is what shows that a service is wired to the settings
 //! it names; `src/bin` has no other tests.
 
-use super::common::{MIGRATING, config_with, database_url, empty_database, parser_process, pool_as, terminate};
+use super::common::terminate;
+use super::common::{
+    MIGRATING, config_with, database_url, empty_database, image_stream, parser_process, pdf_of, pool_as,
+};
 use super::{ORIGIN, Person, STORAGE_ACCOUNT, STORAGE_KEY, base64_32, free_port, id, lecture};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::process::{Output, Stdio};
@@ -13,6 +17,7 @@ use tokio::process::{Child, Command};
 use yournotes::config::Limits;
 use yournotes::services::office::OfficeLimits;
 use yournotes::services::parser::{Flags, Rules};
+use yournotes::services::render::PictureRules;
 
 const API: &str = env!("CARGO_BIN_EXE_api");
 const AUTH: &str = env!("CARGO_BIN_EXE_auth");
@@ -396,7 +401,16 @@ fn rules() -> Rules {
         max_unpacked_bytes: 1_000_000,
         max_ratio: limits.office_max_ratio,
     };
-    Rules { max_pages: 2, max_text_bytes: 100, text_unit_lines: 2, flags, office }
+    let pictures = PictureRules {
+        image_percent: 5.0,
+        min_shapes: 25,
+        side_px: 100,
+        jpeg_quality: 80,
+        max_per_file: 1,
+        max_image_side_px: 100,
+        max_total_bytes: 1_000_000,
+    };
+    Rules { max_pages: 2, max_text_bytes: 100, text_unit_lines: 2, flags, office, pictures }
 }
 
 /// The parser reads each file in a child of itself, which is given no environment to speak of, so it
@@ -416,6 +430,22 @@ async fn the_parsers_child_reads_a_file_from_its_input() {
     assert!(fails(PARSER, &["child"], &Env::new()).await.contains("the child needs a type and its rules"));
 }
 
+/// Pages are drawn by another such child, which writes a line for each.
+#[tokio::test]
+async fn the_parsers_child_draws_the_pages_it_is_given() {
+    let rules = serde_json::to_string(&rules().pictures).unwrap();
+    let mut command = program(PARSER, &Env::new());
+    command.args(["draw", &rules, "[1]"]).stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&pdf_of(&[image_stream(400)])).await.unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await;
+    let out = done.expect("the child did not end").unwrap();
+    assert!(out.status.success());
+    let drawn: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((&drawn["unit"], &drawn["media_type"]), (&json!(1), &json!("image/jpeg")), "{drawn}");
+    assert!(fails(PARSER, &["draw"], &Env::new()).await.contains("drawing needs its rules and pages"));
+}
+
 async fn post(provider: &str, path: &str, body: Value) -> (u16, String) {
     let reply = reqwest::Client::new().post(format!("{provider}{path}")).json(&body).send().await.unwrap();
     (reply.status().as_u16(), reply.text().await.unwrap())
@@ -425,6 +455,30 @@ async fn chat(provider: &str, model: &str, last: &str, extra: Value) -> (u16, St
     let mut body = json!({"model": model, "messages": [{"role": "user", "content": last}]});
     body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     post(provider, "/v1/chat/completions", body).await
+}
+
+/// Reading pictures, and the ways a model named for it fails at anything.
+async fn pictures_are_played(url: &str) {
+    let plain = json!({});
+    let failed = chat(url, "fake-broke", "hi", plain.clone()).await;
+    assert!(failed.0 == 200 && failed.1.contains("\"error\""), "{failed:?}");
+    assert_eq!(chat(url, "fake-refuses", "hi", plain.clone()).await.0, 400);
+    assert_eq!(chat(url, "fake-garbled", "hi", plain.clone()).await.1, "this is not JSON");
+    let slow = chat(url, "fake-slow", "hi", plain.clone());
+    assert!(tokio::time::timeout(Duration::from_secs(1), slow).await.is_err());
+
+    // A picture says what the test wrote into it; one with nothing written is a page about osmosis.
+    for (bytes, said) in [("yn-picture:Words|A figure.:end", "A figure."), ("plain", "Osmosis")] {
+        let picture = format!("data:image/png;base64,{}", BASE64.encode(bytes));
+        let parts = json!([{"type": "text", "text": json!({"task": "read_picture"}).to_string()},
+            {"type": "image_url", "image_url": {"url": picture}}]);
+        let body = json!({"model": "fake", "messages": [{"role": "user", "content": parts}]});
+        let reading = post(url, "/v1/chat/completions", body).await.1;
+        assert!(reading.contains(said), "{reading}");
+    }
+    let asked = json!({"question": "Which picture?", "passages": [{"id": "E1", "text": "", "picture": "attached"}]});
+    let draft = chat(url, "fake", &asked.to_string(), plain).await.1;
+    assert!(draft.contains("The picture shows it."), "{draft}");
 }
 
 /// The end-to-end tests rely on these, so they are held to here too.
@@ -447,6 +501,7 @@ async fn the_test_provider_plays_the_awkward_models() {
     assert!(verdicts.contains("supported"), "{verdicts}");
     let again = chat(&url, "fake", r#"{"failed_claims": []}"#, plain).await.1;
     assert!(again.contains("answerable"), "{again}");
+    pictures_are_played(&url).await;
     let form = reqwest::get(format!("{url}/authorize?state=%22x%3C")).await.unwrap().text().await.unwrap();
     assert!(form.contains("value=\"&quot;x&lt;\""), "{form}");
     let slow = post(&url, "/v1/embeddings", json!({"input": ["slow-embed"]}));

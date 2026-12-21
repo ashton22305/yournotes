@@ -60,6 +60,27 @@ END $$;
 CREATE TRIGGER source_deleted AFTER DELETE ON source
   FOR EACH ROW EXECUTE FUNCTION source_deleted();
 
+-- A picture is stored under its own id, and queued for removal the same way, however it goes.
+CREATE FUNCTION picture_deleted() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  INSERT INTO public.file_cleanup (source_id) VALUES (OLD.id) ON CONFLICT DO NOTHING;
+  RETURN OLD;
+END $$;
+CREATE TRIGGER picture_deleted AFTER DELETE ON picture
+  FOR EACH ROW EXECUTE FUNCTION picture_deleted();
+
+-- Pictures about to be stored for the leased job are queued for removal first, to be taken off the
+-- queue by the transaction that records them: bytes stored and never recorded are then removed,
+-- whatever became of the job. The delay keeps removal away while they are being stored.
+CREATE FUNCTION queue_pictures(p_ids uuid[], p_seconds integer) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  PERFORM public.hold_lease();
+  INSERT INTO public.file_cleanup (source_id, queued_at)
+  SELECT id, now() + make_interval(secs => p_seconds) FROM unnest(p_ids) AS id;
+END $$;
+
 CREATE FUNCTION quota_of(p_account uuid) RETURNS bigint
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
   SELECT coalesce(a.quota_bytes, s.default_quota_bytes)
@@ -253,6 +274,8 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $
                 AND public.location_within(c.location, g.location)
                 AND coalesce((c.location ->> 'paragraph')::int
                   < (g.location ->> 'paragraph')::int + public.line_count(g.body), true))
+    AND (c.picture_id IS NULL
+         OR EXISTS (SELECT 1 FROM public.picture p WHERE p.id = c.picture_id AND p.source_id = s.id))
   FOR KEY SHARE OF s
 $$;
 
@@ -310,6 +333,11 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $
   UPDATE public.source SET status = 'failed', error = p_reason
   WHERE id = (SELECT source_id FROM public.job WHERE id = p_job)
     AND status IN ('queued', 'processing');
+  -- A file whose text is already searchable stays so; only its pictures are lost.
+  UPDATE public.source SET notice = 'Some of this file''s pictures couldn''t be read.'
+  WHERE id = (SELECT source_id FROM public.job WHERE id = p_job) AND status = 'ready';
+  UPDATE public.picture SET state = 'unread'
+  WHERE source_id = (SELECT source_id FROM public.job WHERE id = p_job) AND state = 'pending';
   UPDATE public.note_version SET error = CASE p_reason
     WHEN public.failed_wording() THEN 'This note couldn''t be processed. Change its text and save it again.'
     ELSE p_reason END
@@ -394,6 +422,8 @@ BEGIN
 END $$;
 
 -- 'waiting': a dependency is offline, never fails the job. 'failed': counts. 'shutdown': free.
+-- 'turn': the job did a share of its work and goes to the back of the queue.
+-- 'yield': someone else's call went first; back shortly, and not counted as a wait.
 CREATE FUNCTION release_job(p_why text) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE j public.job := public.hold_lease();
@@ -404,10 +434,11 @@ BEGIN
   END IF;
   UPDATE public.job SET state = 'queued', lease_hash = NULL, lease_until = NULL,
     failures = failures + (p_why = 'failed')::int,
-    waits = waits + (p_why = 'waiting')::int,
+    waits = CASE WHEN p_why = 'turn' THEN 0 ELSE waits + (p_why = 'waiting')::int END,
     run_after = clock_timestamp() + CASE p_why
       WHEN 'waiting' THEN public.backoff(j.waits)
       WHEN 'failed' THEN public.backoff(j.failures)
+      WHEN 'yield' THEN public.backoff(0)
       ELSE interval '0' END
   WHERE id = j.id;
 END $$;
@@ -444,6 +475,16 @@ BEGIN
     RAISE EXCEPTION 'not fully ingested' USING ERRCODE = 'YN006';
   END IF;
   UPDATE public.source SET status = 'ready' WHERE id = p_source AND status = 'processing';
+END $$;
+
+-- A file's text is searchable while its pictures are still being read. One with no text waits.
+CREATE FUNCTION ingest_publish_text() RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE j public.job := public.hold_lease();
+BEGIN
+  IF EXISTS (SELECT 1 FROM public.chunk WHERE source_id = j.source_id) THEN
+    PERFORM public.publish_file(j.source_id);
+  END IF;
 END $$;
 
 -- A note version may be empty. Only the current version is searched, so no other keeps passages,
@@ -521,8 +562,9 @@ GRANT EXECUTE ON FUNCTION storage_used() TO admin;
 GRANT EXECUTE ON FUNCTION start_upload(uuid, text, text),
   finish_upload(uuid, bytea, bigint, text), delete_source(uuid), delete_notebook(uuid),
   create_note(uuid, text, text, text), save_note(uuid, text, text, text), delete_note(uuid) TO api;
-GRANT EXECUTE ON FUNCTION claim_job(boolean), hold_lease(), renew_lease(), release_job(text), release_until(timestamptz, bigint),
-  ingest_start(), ingest_publish(), ingest_fail(text), sweep(), waiting_jobs() TO worker;
+GRANT EXECUTE ON FUNCTION claim_job(boolean), hold_lease(), renew_lease(), release_job(text),
+  release_until(timestamptz, bigint), ingest_start(), ingest_publish(), ingest_publish_text(), ingest_fail(text),
+  sweep(), waiting_jobs(), queue_pictures(uuid[], integer) TO worker;
 
 RESET ROLE;
 
@@ -594,7 +636,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_te
 $$;
 
 -- The passages of the leased quiz's material, in order: all a quiz job can read. Only ready files
--- and the current version of each note.
+-- and the current version of each note, and only their own text: a description of a picture is never
+-- quoted, and the quiz's checker sees no pictures to hold words read from one against.
 CREATE FUNCTION quiz_passages()
 RETURNS TABLE (doc uuid, note boolean, title text, location jsonb, body text)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
@@ -606,6 +649,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_te
   LEFT JOIN public.note_version v ON v.id = n.current_version AND v.ready
   JOIN public.chunk c ON c.source_id = s.id OR c.note_version_id = v.id
   WHERE session_user = 'worker' AND m.quiz_id = (SELECT quiz_id FROM public.live_lease())
+    AND c.kind = 'text'
   ORDER BY coalesce(s.created_at, n.created_at), 1, c.seq
 $$;
 
@@ -636,7 +680,7 @@ BEGIN
   SELECT k.account_id, k.notebook_id, question, k.ordinality, k.source_id, k.note_version_id,
          k.source_title, k.location
   FROM unnest(kept) WITH ORDINALITY AS k(account_id, notebook_id, message_id, number, source_id,
-       note_version_id, source_title, location, ordinality);
+       note_version_id, source_title, location, picture_id, ordinality);
   RETURN true;
 END $$;
 

@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Message } from '../lib/api';
+  import { locationName } from '../lib/location';
   import CitationLink from './CitationLink.svelte';
 
   let { answer }: { answer: Message } = $props();
@@ -27,4 +28,11 @@
       </details>
     {/if}
   {/each}
+{/if}
+{#if answer.unread?.length}
+  <p class="secondary">
+    The model was not shown the pictures of {answer.unread
+      .map((u) => `${u.title}, ${locationName(u.location)}`)
+      .join('; ')}.
+  </p>
 {/if}

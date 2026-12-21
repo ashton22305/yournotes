@@ -11,6 +11,9 @@ export type SourceFile = {
   status: 'uploading' | 'queued' | 'processing' | 'ready' | 'failed';
   progress: { parsed: boolean; chunks_total: number; chunks_embedded: number };
   error: string | null;
+  /** What to know of a usable file, such as pictures not read. */
+  notice?: string | null;
+  pictures_pending?: number;
 };
 export type Conversation = { id: string; title: string | null; created: string };
 export type Location =
@@ -22,7 +25,11 @@ export type Citation = {
   note: { id: string; version: string } | null;
   title: string;
   location: Location;
+  /** Set when a picture is cited, or text read from one. */
+  picture?: string | null;
 };
+/** A picture the model was not shown. */
+export type Unread = { title: string; location: Location };
 export type Note = {
   id: string;
   title: string;
@@ -41,6 +48,7 @@ export type Message = {
   claims: Claim[];
   citations: Citation[];
   incomplete: boolean;
+  unread?: Unread[];
 };
 export type Model = {
   id: string;

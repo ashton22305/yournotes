@@ -20,7 +20,7 @@ The MVP adds the rest:
 | PowerPoint, `.pptx` and `.ppt` (built): read directly, original kept for download | slide |
 | Plain text, Markdown (built) | lines, or heading and paragraph |
 | Notes (built), versioned | heading and paragraph, in the version cited |
-| Images, scans, handwriting (needs a model that reads images) | image or page |
+| Images (PNG, JPEG) and scanned PDF pages (built; need a model that reads images) | image or page, shown as its picture |
 | Spreadsheets | sheet and rows |
 
 Audio and video are out of scope.
@@ -254,11 +254,11 @@ The api never holds a model key, creates a session or claims a job.
 - **Does:** started by a queue message; claims a job, holds a lease on it, and processes one file
   or note version.
 - **Steps:** load the original; parse; save pages and chunks; embed the chunks in batches; mark the
-  file ready.
+  file ready. Then, for a file with pictures, read them with the job's chat model.
 - **Resumes:** after a restart it embeds only the chunks that have no vector. Parsing is redone only
   if its result was not saved.
-- **Calls:** the database, the parser and the embedding API. It needs no chat model until scans are
-  supported; then it calls the gateway with its lease.
+- **Calls:** the database, the parser, the embedding API and, to read pictures, the gateway with its
+  lease. A file without pictures needs no chat model.
 - **Reaches:** only the file or note version named by the job it holds.
 - **Two ways to run:** locally it runs all the time, waiting on the queue. On Azure it is a Container
   Apps job started by a queue message: it works through what is waiting, then exits, so it costs
@@ -275,13 +275,14 @@ The only service that reads model keys or connects to a model. It has two listen
   chosen model is used; the worker sends its lease, and the job fixes the model: the one its owner had
   chosen when the job was queued. If that model is deleted the job's calls are refused. The shared
   model's limits count a job's calls as they count questions, and a job waits when they run out.
-- **Keeps:** one queue per model, chat ahead of jobs.
+- **Keeps:** one queue per model, chat ahead of jobs (section 8, calls).
 - **Never sees:** the content tables. It gets prompts as they pass through and stores none.
 
 ### parser
 
 - **Does:** takes file bytes, returns text for each unit (page, slide, section or block of lines) with
-  its location, and marks pages it could not read well.
+  its location, and marks pages it could not read well. It draws a picture of each PDF page that
+  needs one.
 - **Isolation:** no credentials, database or network route out; each file in a child process with
   time and memory limits.
 
@@ -454,7 +455,7 @@ take a JSON schema.
 
 | Setting | Meaning |
 |---|---|
-| Reads images | The model can read page images. Until vision is built it only records the choice |
+| Reads images | The model is sent pictures of pages and images, at upload and with questions |
 | Reasoning model | The model thinks before it answers: calls use `max_completion_tokens`, send no temperature, and get extra reply room (`reasoning_headroom_tokens`, never past the context size) |
 
 A wrong setting shows up as the model refusing the request, which is reported plainly. The gateway
@@ -485,10 +486,14 @@ have size and time limits. Upstream error bodies are not logged, because they ca
 
 - The adapter supports one format: OpenAI-compatible chat completions, with a JSON schema on every
   call that has one. The answering code validates what comes back and retries once.
-- Without vision, pages that need it are flagged and text pages still work.
+- A model that reads no images is never sent one: text pages still work (section 11).
 - Each endpoint has a concurrency limit, both set in the limits file: for a person's own model
-  (default 1) and for the shared one (default 4). Chat goes ahead of jobs. This assumes one
-  gateway replica.
+  (default 1) and for the shared one (default 4). This assumes one gateway replica.
+- Chat goes ahead of jobs: a job does not queue while a question waits, and jobs never hold the last
+  of several slots. On a person's own model with one slot, a waiting question ends the job's call,
+  and the job tries again later.
+- A call that was sent and not answered in time is told apart from one that never reached the model,
+  since it may be paid for.
 - A deleted endpoint makes its jobs fail visibly. An offline one makes them wait.
 
 ## 9. Data model
@@ -506,6 +511,7 @@ account
   +-- notebook
         +-- source                    one uploaded file
         |     +-- segment             text of one unit: page, slide, section or lines
+        |     +-- picture             a picture of one page, or the uploaded image
         |     +-- chunk               a searchable passage, with its vector
         |     +-- job                 processing of this file
         +-- quiz                      its material, questions and citations; has a job
@@ -548,7 +554,8 @@ Answers draw on sources and notes. Links are not built.
 | `source` | title, label, type, size, hash, file store key, status, error, pages, last activity (while uploading) |
 | `file_cleanup` | keys of stored files waiting to be deleted |
 | `segment` | order in the file, location, how it was read (`text` or `flagged`), by which version, text |
-| `chunk` | a file or a note version, position, location, text, search index, vector, embedding model |
+| `chunk` | a file or a note version, position, location, text, kind (`text`, `transcription` or `description`), search index, vector, embedding model |
+| `picture` | file, unit, location, media type, size, state (`pending`, `read`, `unread`); the bytes are in the file store under its id |
 | `note`, `note_version` | title and current version; number, body, whether it is searchable, error |
 
 A file never changes after upload. A file's status goes `uploading` -> `queued` -> `processing` ->
@@ -569,7 +576,7 @@ removed after 30 days.
 |---|---|
 | `conversation` | notebook, title (the first question until renamed) |
 | `message` | number, role, outcome, body |
-| `citation` | answer, number, file or note version, title, location |
+| `citation` | answer, number, file or note version, title, location, picture when one is cited |
 
 - A notebook has any number of conversations.
 - A question is message `2n` and its answer `2n+1`.
@@ -612,6 +619,9 @@ Flashcards and study guides have no tables yet.
 Deleting from two places is not one step. The record is removed and the file's key is added to
 `file_cleanup` in one transaction; the stored file is deleted afterwards, and maintenance retries
 until it is gone. Only the api and maintenance can reach stored files for deletion.
+
+A picture's bytes are stored before its record is, so its key is added to `file_cleanup` first, not
+to be removed for an hour, and taken off by the transaction that records it.
 
 Claim text in a past answer may repeat facts from a deleted file. That is accepted.
 
@@ -695,22 +705,41 @@ parse ----------------- worker -> parser
   after checks on the archive's size and entry count. Nothing is converted to PDF. Text inside images
   and charts is not read (SmartArt text is), and reading order may differ from what a person sees.
   Hidden slides are read and counted, so slide numbers match the file.
-- **Vision triggers (MVP):** under 50 characters, over 5% unreadable characters, or any page with a
-  figure. Transcriptions are labelled in the UI.
-- **Figures (MVP):** read at upload, after the file's text is already searchable. The calls count
-  against the user's shared-model limit and wait when it runs out.
+- **Pictures:** an uploaded PNG or JPEG is one. A PDF page gets one when it has little readable text,
+  an image over a set share of the page, or many drawn shapes; blank pages get none. The thresholds,
+  the size drawn and the most per file are limits. Pictures are drawn by a second child process,
+  after the text is read, with a time and size budget of its own: running out, or crashing, costs
+  only pictures. One that was wanted and not drawn is recorded as unread, and the file says how many
+  weren't read. Word and PowerPoint files have none yet: drawing
+  their pages needs a renderer that passes the dependency checks, and there is no fallback that
+  uses the pictures embedded in them.
+- **Reading pictures:** after the file's text is searchable the worker publishes it, then asks the
+  job's model for each picture's words and a description of the whole of it. The words become
+  passages that can be quoted. The description is searched, never quoted and never shown to a model
+  as text: what it finds is the picture itself. A transcription is not stored again when the page's own
+  text already holds every line of it. A job reads a few pictures and goes to the back of the queue, so one large file does
+  not keep others waiting.
+- **When reading fails:** a picture is given up only if the model refuses that request, gives an
+  unusable reply, or has run out of time on it several times. Until one picture of a file has been read, several
+  refusals in a row are held as a fault of the model and not of the pictures, a
+  limited number of times since each reply may be paid for, and several pictures
+  given up for time end the reading of that file. Anything else (the key, the address,
+  the model's name, credit, a limit, an outage) leaves it waiting, never fails the job, and is shown
+  on the file. With a model that reads no images the pictures are left unread; a file with no text at
+  all then fails, saying why. A picture left unread is not read later if the model changes: delete
+  the file and add it again.
 - **Large uploads (MVP):** the browser sends a file to the api in pieces, so that no one request
   has to finish within Azure's 240 seconds. The file never goes to the file store directly.
 - **Links (MVP):** a new `fetcher` service fetches the page. It reaches the internet and holds no
   database access or keys. A copy is saved, answers cite that copy, and it changes only when the
   user asks for a refresh.
 - **Chunks:** target 350 tokens, maximum 500, no overlap. Never cross a slide, and never split a
-  table row or equation. Neighbors are fetched at answer time. A chunk is embedded as its text alone, with the model's
+  table row or equation. Neighbors are fetched at answer time, from the file's own text only, not what was read from pictures. A chunk is embedded as its text alone, with the model's
   prefix.
 - **Local embedder:** nomic-embed-text-v1.5, 146 MB as Q8 GGUF, on llama.cpp. Baked into
   the image because the container has no internet. Use its `search_document:` and `search_query:`
   prefixes. Changing the embedding model requires re-indexing; changing the chat model does not.
-- **Until vision exists:** a flagged page keeps and indexes whatever text it has. A file with no text at all fails.
+- **Flagged pages** keep and index whatever text they have, besides their picture.
 - **Re-upload:** uploading a file again replaces a failed or cancelled copy of it. Any other
   duplicate in the same notebook is rejected.
 - **Limits:** 100 MB and 1,000 pages per file, plus a decompressed-size limit and a per-user quota
@@ -753,6 +782,12 @@ save, then show: answered | partial | not in your material
   | Every claim failed checking | "Couldn't produce an answer I could verify." | no, retryable |
   | No file or note is ready | An error saying so | no |
 
+- **Pictures:** a passage from a pictured page brings the picture, to a model that reads images,
+  within a count, size and context budget from the limits. The draft and the verifier are both shown
+  it. A citation of what a picture shows has no quote, and is accepted only for a picture the model
+  was shown; quotes are still checked against text word for word. Such a citation opens the picture,
+  as does one of words read from it, labelled so. A model that reads no images gets text alone, and
+  the answer names the pictures it was not shown.
 - **Search:** exact pgvector cosine search within the notebook, so no approximate index yet.
   Keyword terms are OR-joined, because requiring every word of a question loses good matches.
   Combine with reciprocal rank fusion, `sum(1 / (60 + rank))`.
@@ -815,6 +850,10 @@ code enqueues the job. The model has no tools.
 ### Quizzes
 
 The student ticks ready files and notes (all are ticked to begin with) and says how many questions.
+
+A quiz is made from the material's own words. What was read from pictures is left out: a description
+is never quoted, and the checking call below is shown no pictures to hold a transcription against. So
+a file that is only pictures, such as a scan, cannot yet be quizzed on.
 
 1. The questions are divided between the files and notes: at least one for each while there are
    questions enough, the rest in proportion to their length. Each file or note's passages are cut into
@@ -879,7 +918,7 @@ that does not exist.
 | Reading another user's data | Token-derived RLS, composite foreign keys |
 | Using another user's endpoint or local model | Owner lookup, pinned jobs, per-user private grants |
 | Probing the internal network through a URL | Gateway address checks, pinned IP, no redirects |
-| Instructions inside a document | No tools, fixed steps, validated output, verifier |
+| Instructions inside a document or a picture | No tools, fixed steps, validated output, verifier |
 | Data leaking through rendered output | No raw HTML or remote images, strict CSP (the build fails on inline scripts or styles), system fonts |
 | Malicious upload | Isolated parser, child-process limits, `nosniff` on downloads |
 
@@ -1059,8 +1098,8 @@ To verify on Azure:
 
 For the MVP:
 
-- **Figures.** What counts as one, and how the UI shows a file that is searchable while its figures
-  are still being read.
+- **Figures.** Whether the thresholds for a pictured page suit real course material, and how the UI
+  shows a file that is searchable while its pictures are still being read.
 
 ## References
 

@@ -13,8 +13,10 @@ export function locationName(at: Location): string {
   return at.heading ? `${at.heading}, ${paragraph}` : paragraph;
 }
 
-/** Where a citation leads, or nothing once what it cites is deleted. A PDF opens at its page. */
-export function citationHref({ file, note, location }: Citation): string | null {
+/** Where a citation leads, or nothing once what it cites is deleted. A PDF opens at its page, and
+ *  a picture, or text read from one, opens the picture. */
+export function citationHref({ file, note, location, picture }: Citation): string | null {
+  if (picture) return `/api/pictures/${picture}`;
   const at = JSON.stringify(location);
   if (note) return `/viewer?${new URLSearchParams({ note: note.id, version: note.version, at }).toString()}`;
   if (!file) return null;
