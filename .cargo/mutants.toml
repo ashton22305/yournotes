@@ -1,4 +1,4 @@
-# `cargo mutants --in-diff changes.diff` changes each changed line a little (flips a comparison,
+# `cargo mutants --workspace --in-diff changes.diff` changes each changed line a little (flips a comparison,
 # returns a default, deletes a statement), runs the tests, and reports a change the tests did not
 # notice. CI does this for the lines a pull request changes (.github/workflows/checks.yml).
 
