@@ -70,12 +70,20 @@ export class Notes {
     // What was sent is what counts as saved: typing may go on while it is on its way.
     const sent = { title: draft.title, body: draft.body };
     this.saving = true;
-    await this.#run('saveError', async () => {
-      draft.id = (await this.#send(draft.id, sent)).id;
-      this.#saved = sent;
-      await this.load();
-    });
+    this.saveError = '';
+    try {
+      await this.#store(draft, sent);
+    } catch (e) {
+      if (this.draft === draft) this.saveError = message(e);
+    }
     this.saving = false;
+  }
+
+  /** Another note may have been opened while this one was on its way: its state is left alone. */
+  async #store(draft: Draft, sent: { title: string; body: string }) {
+    draft.id = (await this.#send(draft.id, sent)).id;
+    if (this.draft === draft) this.#saved = sent;
+    await this.load();
   }
 
   async remove(note: Note) {

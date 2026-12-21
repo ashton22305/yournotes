@@ -55,6 +55,25 @@ pub fn of_upload(name: &str, start: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// The name a download is offered under: the title, with the type's extension if it was renamed
+/// without it.
+pub fn download_name(title: &str, media_type: &str) -> String {
+    let fitting: &[&str] = match media_type {
+        PDF => &["pdf"],
+        DOCX => &["docx"],
+        PPTX => &["pptx"],
+        DOC => &["doc"],
+        PPT => &["ppt"],
+        TEXT => &["txt"],
+        MARKDOWN => &["md", "markdown"],
+        _ => &[],
+    };
+    match fitting.first() {
+        Some(usual) if !fitting.contains(&extension(title).as_str()) => format!("{title}.{usual}"),
+        _ => title.to_owned(),
+    }
+}
+
 pub fn is_text(media_type: &str) -> bool {
     [TEXT, MARKDOWN].contains(&media_type)
 }
@@ -87,6 +106,15 @@ mod tests {
         for (name, start, expected) in told {
             assert_eq!(of_upload(name, start), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn a_download_keeps_an_extension_that_opens_it() {
+        assert_eq!(download_name("essay.DOCX", DOCX), "essay.DOCX");
+        assert_eq!(download_name("Essay draft", DOCX), "Essay draft.docx");
+        assert_eq!(download_name("notes.markdown", MARKDOWN), "notes.markdown");
+        assert_eq!(download_name("v1.2", PDF), "v1.2.pdf");
+        assert_eq!(download_name("odd", ZIP), "odd");
     }
 
     #[test]

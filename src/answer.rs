@@ -238,5 +238,9 @@ pub async fn answer<C: Chat>(
     progress(Stage::Checking, Some(draft.claims.len()));
     // The verbatim question is the only source of given values.
     let material = Material { question: question.text, passages: &passages };
-    grounding::ground(model, &rules, &material, draft, |n| progress(Stage::Repairing, Some(n))).await
+    let repairing = |n| progress(Stage::Repairing, Some(n));
+    let answer = grounding::ground(model, &rules, &material, draft, repairing).await?;
+    let (quotes, found) = answer.quotes();
+    crate::log::info("quotes_checked", json!({"quotes": quotes, "found": found}));
+    Ok(answer)
 }

@@ -193,6 +193,9 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp 
 DECLARE uid uuid := public.caller(); old text;
 BEGIN
   PERFORM 1 FROM public.user_lock WHERE account_id = uid FOR UPDATE;
+  PERFORM 1 FROM public.job WHERE account_id = uid
+    AND note_version_id IN (SELECT id FROM public.note_version WHERE note_id = p_note)
+  ORDER BY id FOR UPDATE;
   UPDATE public.note SET title = p_title, updated_at = now() WHERE id = p_note AND account_id = uid;
   IF NOT FOUND THEN RAISE EXCEPTION 'no such note' USING ERRCODE = 'YN007'; END IF;
   SELECT v.body INTO old FROM public.note_version v JOIN public.note n ON n.current_version = v.id
@@ -220,9 +223,23 @@ CREATE FUNCTION location_within(cited jsonb, unit jsonb) RETURNS boolean LANGUAG
   SELECT CASE
     WHEN cited ? 'lines' THEN coalesce((cited -> 'lines' -> 0) >= (unit -> 'lines' -> 0)
       AND (cited -> 'lines' -> 1) <= (unit -> 'lines' -> 1), false)
-    WHEN cited ? 'heading' THEN coalesce(cited -> 'heading' = unit -> 'heading', false)
+    WHEN cited ? 'heading' THEN coalesce(cited -> 'heading' = unit -> 'heading'
+      AND (cited -> 'paragraph') >= (unit -> 'paragraph'), false)
     ELSE cited = unit
   END
+$$;
+
+-- No text has more paragraphs than lines.
+CREATE FUNCTION line_count(body text) RETURNS integer LANGUAGE sql IMMUTABLE AS
+  $$ SELECT length(body) - length(replace(body, E'\n', '')) + 1 $$;
+
+-- A note's text has no units stored, so a section is looked for in the text itself.
+CREATE FUNCTION in_note(cited jsonb, body text) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+  SELECT coalesce((cited ->> 'paragraph')::int <= line_count(body) AND (
+    cited -> 'heading' = 'null'::jsonb OR EXISTS (
+      SELECT 1 FROM regexp_split_to_table(body, E'\n') AS line
+      WHERE cited ->> 'heading' IN (regexp_replace(line, '^\s+|\s+$', '', 'g'),
+                                    regexp_replace(line, '^#+\s+|\s+$', '', 'g')))), false)
 $$;
 
 CREATE FUNCTION cited_file(c citation) RETURNS text
@@ -231,7 +248,9 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $
   WHERE s.id = c.source_id AND s.notebook_id = c.notebook_id AND s.account_id = c.account_id
     AND s.status = 'ready'
     AND EXISTS (SELECT 1 FROM public.segment g WHERE g.source_id = s.id
-                AND public.location_within(c.location, g.location))
+                AND public.location_within(c.location, g.location)
+                AND coalesce((c.location ->> 'paragraph')::int
+                  < (g.location ->> 'paragraph')::int + public.line_count(g.body), true))
   FOR KEY SHARE OF s
 $$;
 
@@ -239,7 +258,7 @@ CREATE FUNCTION cited_note(c citation) RETURNS text
 LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
   SELECT n.title FROM public.note_version v JOIN public.note n ON n.id = v.note_id
   WHERE v.id = c.note_version_id AND v.notebook_id = c.notebook_id AND v.account_id = c.account_id
-    AND v.ready
+    AND v.ready AND public.in_note(c.location, v.body)
   FOR KEY SHARE OF v
 $$;
 

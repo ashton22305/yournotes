@@ -29,7 +29,8 @@ docker compose run --rm migrate migrate grant shared fake 8080
 
 Open <https://localhost:8443>, accept the local certificate and sign in as `admin@example.com`. On the
 Admin page choose "Set shared model", open "Model and provider" and enter URL `http://fake:8080/v1`,
-any name and model, context 16000.
+any name and model, context 16000,
+and any text as the key (the form asks for one; the test provider ignores it).
 
 You should see the model saved; then, in a new notebook, an added file becomes ready and a question
 using its words is answered with a citation.

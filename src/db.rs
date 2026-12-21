@@ -56,9 +56,9 @@ fn known_code(code: &str, message: &str) -> Option<Error> {
     Some(match code {
         "YN001" => Error::lease_lost(),
         "YN002" => Error::too_large(),
-        "YN003" => Error::conflict("You're out of storage. Delete a file to make room."),
+        "YN003" => Error::conflict("You're out of storage. Delete a file or note to make room."),
         "YN004" => Error::conflict("That file is already in this notebook."),
-        "YN005" => Error::conflict("A file this answer used was just deleted. Ask again."),
+        "YN005" => Error::conflict("A file or note this answer used was just deleted or changed. Ask again."),
         "YN007" => Error::not_found(),
         "YN008" => Error::conflict("Wait for your other uploads to finish."),
         "YN011" => Error::invalid("That file is empty."),

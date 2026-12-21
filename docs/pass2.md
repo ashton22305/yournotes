@@ -155,7 +155,7 @@ on 20 Dec 2026: version 0.1.17, first published April 2026, last release Novembe
 A file is untrusted input, so the crate runs only inside the parser, which already has no network,
 a 1,024 MB memory limit and a time limit. We add our own checks before calling it: size, and a
 look at the zip's entry count, total uncompressed size and ratio from its directory. The pinned
-version is checked with `cargo deny` and `cargo audit` like any other.
+version is checked with `cargo deny` like any other.
 
 **Where it runs.** In the parser service, which today takes PDFs. It gains a second route (or a
 type field) for Office files, and returns the same kind of result as for a PDF: units with text and

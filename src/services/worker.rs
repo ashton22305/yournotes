@@ -46,8 +46,17 @@ struct Owner {
     subject: Subject,
 }
 
-fn log_job(event: &str, source: Uuid, job: Uuid, code: Option<Code>) {
-    crate::log::info(event, serde_json::json!({"file_id": source, "job_id": job, "error_code": code}));
+fn log_job(event: &str, subject: Subject, job: Uuid, code: Option<Code>) {
+    let id_as = |note: bool| (subject.note == note).then_some(subject.id);
+    let fields =
+        serde_json::json!({"file_id": id_as(false), "note_version_id": id_as(true), "job_id": job, "error_code": code});
+    crate::log::info(event, fields);
+}
+
+fn log_error(subject: Subject, detail: &str) {
+    let id_as = |note: bool| (subject.note == note).then_some(subject.id);
+    let fields = serde_json::json!({"file_id": id_as(false), "note_version_id": id_as(true), "detail": detail});
+    crate::log::error("job_error", fields);
 }
 
 const FIND_JOB: &str =
@@ -82,19 +91,18 @@ impl Worker {
     }
 
     async fn run(&self, lease: &str, job: Uuid, subject: Subject, stop: &Shutdown) {
-        let source = subject.id;
-        log_job("job_started", source, job, None);
+        log_job("job_started", subject, job, None);
         let Some(result) = self.supervised(lease, subject, stop).await else {
-            return log_job("job_released", source, job, None);
+            return log_job("job_released", subject, job, None);
         };
         match result {
-            Ok(()) => log_job("job_done", source, job, None),
+            Ok(()) => log_job("job_done", subject, job, None),
             Err(outcome) => {
                 if !outcome.detail.is_empty() {
-                    crate::log::error("job_error", serde_json::json!({"file_id": source, "detail": outcome.detail}));
+                    log_error(subject, &outcome.detail);
                 }
                 let code = self.settle(lease, &outcome).await;
-                log_job("job_stopped", source, job, Some(code));
+                log_job("job_stopped", subject, job, Some(code));
             }
         }
     }
@@ -175,7 +183,7 @@ impl Worker {
         let mut tx = db::as_lease(&self.db, lease).await?;
         let find = "SELECT body FROM note_version WHERE id = $1";
         let (body,): (String,) = sqlx::query_as(find).bind(version).fetch_one(&mut *tx).await?;
-        Ok(parsing::Parsed { producer: "note".into(), units: crate::units::markdown(&body) })
+        Ok(parsing::Parsed { producer: "note".into(), units: crate::units::markdown(&body), media_type: None })
     }
 
     async fn read_file(&self, lease: &str, source: Uuid) -> Result<parsing::Parsed> {
@@ -200,8 +208,9 @@ impl Worker {
         clear(&mut tx, subject.id).await?;
         let chunks = self.save_units(&mut tx, &owner, parsed).await?;
         if !subject.note {
-            let count = "UPDATE source SET pages = $2 WHERE id = $1";
-            sqlx::query(count).bind(subject.id).bind(parsed.units.len() as i32).execute(&mut *tx).await?;
+            let count = "UPDATE source SET pages = $2, media_type = coalesce($3, media_type) WHERE id = $1";
+            let query = sqlx::query(count).bind(subject.id).bind(parsed.units.len() as i32);
+            query.bind(&parsed.media_type).execute(&mut *tx).await?;
         }
         let done = "UPDATE job SET parsed = true, chunks_total = $2, chunks_embedded = 0
             WHERE coalesce(source_id, note_version_id) = $1";

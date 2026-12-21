@@ -747,6 +747,27 @@ async fn text_and_office_files_are_read_and_their_text_shown() {
 }
 
 #[tokio::test]
+async fn an_answer_from_a_word_or_powerpoint_file_cites_the_heading_or_slide() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let word = include_bytes!("fixtures/cells.docx").as_slice();
+    let slides = include_bytes!("fixtures/cells.pptx").as_slice();
+    for (name, data, location) in [
+        ("cells.docx", word, json!({"heading": "Respiration", "paragraph": 1})),
+        ("cells.pptx", slides, json!({"slide": 2})),
+    ] {
+        let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": name})), 201).await);
+        let file = id(&student.upload(&notebook, name, data).await.json());
+        process(&s).await;
+        let path = format!("/api/notebooks/{notebook}/conversations");
+        let conversation = id(&student.ok("POST", &path, None, 201).await);
+        let cited = ask_for_citation(student, &conversation, "Where does aerobic respiration happen?").await;
+        assert_eq!((&cited["file"], &cited["location"]), (&json!(file), &location), "{name}");
+    }
+}
+
+#[tokio::test]
 async fn after_the_embedding_model_changes_a_file_is_embedded_again_and_answers() {
     let mut s = stack().await;
     let c = cast(&s).await;

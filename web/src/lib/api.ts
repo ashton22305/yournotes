@@ -19,7 +19,7 @@ export type Unit = { location: Location; text: string };
 export type Citation = {
   number: number;
   file: string | null;
-  note: { id: string; version: number } | null;
+  note: { id: string; version: string } | null;
   title: string;
   location: Location;
 };

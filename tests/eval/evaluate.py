@@ -57,7 +57,17 @@ def sign_in():
     account = admin.call("POST", "/api/admin/accounts", {"email": email}, expect=201)["id"]
     person = Person()
     check(person.sign_in(email) == 303, "evaluation sign-in")
-    return admin, person, account, shared["model"]
+    return person, account, shared["model"]
+
+
+def remove_account(account):
+    """Signed in again: a long run outlasts how recent an admin's sign-in must be. A failure here
+    does not stop the report."""
+    admin = Person()
+    admin.sign_in("admin@example.com")
+    status = admin.raw("DELETE", f"/api/admin/accounts/{account}")[0]
+    if status != 204:
+        print(f"warning: the run's account {account} was not deleted: {status}")
 
 
 def upload(person, notebook, path):
@@ -93,11 +103,11 @@ def add_corpus(person, asked):
     return notebook, files
 
 
-def found_chunks(account, since):
-    """The passages search ranked best for the last question, or None if it did not say."""
+def logged(account, since, event):
+    """What the api last logged of one kind about this account's question, or None."""
     logs = compose("logs", "--no-color", "--no-log-prefix", "--since", since, "api").stdout
-    events = [json.loads(line) for line in logs.splitlines() if '"passages_found"' in line]
-    mine = [e["chunks"] for e in events if e.get("account_id") == account]
+    events = [json.loads(line) for line in logs.splitlines() if f'"{event}"' in line]
+    mine = [e for e in events if e.get("account_id") == account]
     return mine[-1] if mine else None
 
 
@@ -128,9 +138,13 @@ def one(person, account, notebook, files, q):
     since = datetime.datetime.now(datetime.timezone.utc).isoformat()
     kind, body, limited = ask(person, conversation, q["question"])
     outcome, error, claims = answer_of(kind, body)
-    ids = found_chunks(account, since) if q["doc"] else None
+    searched = logged(account, since, "passages_found") if q["doc"] else None
+    ids = None if searched is None else searched["chunks"]
+    checked = logged(account, since, "quotes_checked")
+    quotes = None if checked is None else {"quotes": checked["quotes"], "found": checked["found"]}
     found = None if ids is None else holds(chunk_texts(ids, files[q["doc"]]), q["passage"])
-    return {**q, "outcome": outcome, "error": error, "found": found, "claims": claims}, limited
+    record = {**q, "outcome": outcome, "error": error, "found": found, "quotes": quotes, "claims": claims}
+    return record, limited
 
 
 def save(path, run):
@@ -140,7 +154,7 @@ def save(path, run):
 
 def evaluate(held_out):
     asked = questions(held_out)
-    admin, person, account, model = sign_in()
+    person, account, model = sign_in()
     now = datetime.datetime.now()
     split = "held-out" if held_out else "tune"
     path = HERE / "results" / f"{now:%Y-%m-%d-%H%M%S}-{split}.json"
@@ -154,7 +168,7 @@ def evaluate(held_out):
             save(path, run)  # after every question, so a stopped run keeps what it has
             print(f"{q['id']:>2} {q['kind']:<10} {record['outcome']}", flush=True)
     finally:
-        admin.call("DELETE", f"/api/admin/accounts/{account}", expect=204)
+        remove_account(account)
     print(f"\nModel: {model}, {split} questions\n{report(run['records'], run['rate_limited'])}\nResults: {path}")
 
 

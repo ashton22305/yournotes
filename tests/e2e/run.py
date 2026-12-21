@@ -179,7 +179,7 @@ def notes(student, other, notebook):
     second = {"title": "Plant notes", "body": "# Stomata\n\nGuard cells swell with water, so the stomata open.\n"}
     student.call("PATCH", f"/api/notes/{note}", second, expect=200)
     changed = wait_for_note(student, note)
-    check(changed["version"] > version and changed["body"] == second["body"], f"edit: {changed}")
+    check(changed["version"] != version and changed["body"] == second["body"], f"edit: {changed}")
     old = student.call("GET", f"/api/notes/{note}/versions/{version}", expect=200)
     check(old["newer"] and old["created"] and "open and close" in old["units"][0]["text"], f"old version: {old}")
     check(not student.call("GET", f"/api/notes/{note}/versions/{changed['version']}", expect=200)["newer"],

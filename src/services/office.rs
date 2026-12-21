@@ -1,8 +1,8 @@
 //! Word and PowerPoint, old and new, to units of reading. Runs in the parser's child. The file is
 //! untrusted: what it is and how far it unpacks are checked before the reader is given it.
 
-use crate::location::{Location, Unit};
-use crate::media::{OLE_MAGIC, ZIP_MAGIC};
+use crate::location::{Location, Unit, number_on};
+use crate::media::{self, OLE_MAGIC, ZIP_MAGIC};
 use crate::parsing::Parsed;
 use office_oxide::cfb::CfbReader;
 use office_oxide::doc::DocError;
@@ -89,14 +89,28 @@ fn why(error: OfficeError) -> &'static str {
     }
 }
 
+/// Text inside charts is not read, so the parts that hold it are dropped before the reader sees
+/// the file. It does without a part that is missing.
+fn without_charts(bytes: &[u8]) -> Reading<Vec<u8>> {
+    let mut from = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| DAMAGED)?;
+    let mut to = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..from.len() {
+        let entry = from.by_index_raw(index).map_err(|_| DAMAGED)?;
+        if !entry.name().map_err(|_| DAMAGED)?.contains("/charts/") {
+            to.raw_copy_file(entry).map_err(|_| DAMAGED)?;
+        }
+    }
+    Ok(to.finish().map_err(|_| DAMAGED)?.into_inner())
+}
+
 /// The reader holds itself to the same sizes, as it unpacks.
-fn open(bytes: &[u8], format: DocumentFormat, max_text_bytes: u64, limits: OfficeLimits) -> Reading<Document> {
+fn open(bytes: Vec<u8>, format: DocumentFormat, max_text_bytes: u64, limits: OfficeLimits) -> Reading<Document> {
     let mut options = ParseOptions::default();
     options.limits.package_entries = limits.max_entries;
     options.limits.package_bytes = limits.max_unpacked_bytes;
     options.limits.part_bytes = limits.max_unpacked_bytes;
     options.limits.text_chars = usize::try_from(max_text_bytes).unwrap_or(usize::MAX);
-    Document::from_reader_with(Cursor::new(bytes.to_vec()), format, &options).map_err(why)
+    Document::from_reader_with(Cursor::new(bytes), format, &options).map_err(why)
 }
 
 /// One block of text, without blank lines inside it: a blank line is what parts two paragraphs.
@@ -172,10 +186,25 @@ impl Part {
     }
 }
 
+/// The reader puts every footnote and endnote at the end, wherever it was referred to, so they are
+/// not the last heading's.
+fn footnotes<'a>(elements: impl Iterator<Item = &'a Element>) -> Option<Unit> {
+    let mut blocks = vec![];
+    elements.filter(|e| is_note(e)).for_each(|e| add(&mut blocks, e));
+    let heading = Some("Footnotes".to_owned());
+    let headed = (!blocks.is_empty()).then(|| [vec!["# Footnotes".to_owned()], blocks].concat());
+    Part { heading, blocks: headed.unwrap_or_default() }.unit()
+}
+
+fn is_note(element: &Element) -> bool {
+    matches!(element, Element::Footnote(_) | Element::Endnote(_))
+}
+
 /// Each heading starts a unit.
 fn word(document: &DocumentIR) -> Vec<Unit> {
     let (mut units, mut part) = (vec![], Part::default());
-    for element in document.sections.iter().flat_map(|s| &s.elements) {
+    let elements = || document.sections.iter().flat_map(|s| &s.elements);
+    for element in elements().filter(|e| !is_note(e)) {
         let next = match element {
             Element::Heading(h) => Part::headed(h),
             _ => None,
@@ -186,11 +215,13 @@ fn word(document: &DocumentIR) -> Vec<Unit> {
         }
     }
     units.extend(part.unit());
+    units.extend(footnotes(elements()));
+    number_on(&mut units);
     units
 }
 
 fn slide(number: u32, section: &Section) -> Unit {
-    let shown = section.elements.iter().filter(|e| !matches!(e, Element::Footnote(_) | Element::Endnote(_)));
+    let shown = section.elements.iter().filter(|e| !is_note(e));
     let mut blocks = vec![];
     shown.for_each(|e| add(&mut blocks, e));
     let notes = blocks_of(section.speaker_notes.as_deref().unwrap_or_default());
@@ -208,15 +239,26 @@ fn presentation(document: &Document) -> Vec<Unit> {
     (1..).zip(sections.iter().take(count.unwrap_or_default())).map(|(n, s)| slide(n, s)).collect()
 }
 
+fn media_type(format: DocumentFormat) -> &'static str {
+    match format {
+        DocumentFormat::Docx => media::DOCX,
+        DocumentFormat::Pptx => media::PPTX,
+        DocumentFormat::Ppt => media::PPT,
+        _ => media::DOC,
+    }
+}
+
 /// Runs in the child. `Err` is a reason about the file, in a student's words.
 pub fn read(bytes: &[u8], max_text_bytes: u64, limits: OfficeLimits) -> std::result::Result<Parsed, String> {
     let format = format_of(bytes, limits)?;
+    let zipped = matches!(format, DocumentFormat::Docx | DocumentFormat::Pptx);
+    let bytes = if zipped { without_charts(bytes)? } else { bytes.to_vec() };
     let document = open(bytes, format, max_text_bytes, limits)?;
     let units = match format {
         DocumentFormat::Pptx | DocumentFormat::Ppt => presentation(&document),
         _ => word(&document.to_ir()),
     };
-    Ok(Parsed { producer: "office_oxide".into(), units })
+    Ok(Parsed { producer: "office_oxide".into(), units, media_type: Some(media_type(format).into()) })
 }
 
 #[cfg(test)]
@@ -262,6 +304,13 @@ mod tests {
     }
 
     #[test]
+    fn the_parts_that_hold_charts_are_dropped() {
+        let docx = zipped(&[("word/document.xml", b"x"), ("word/charts/chart1.xml", b"secret")]);
+        let kept = zip::ZipArchive::new(Cursor::new(without_charts(&docx).unwrap())).unwrap();
+        assert_eq!(kept.file_names().map(Result::unwrap).collect::<Vec<_>>(), ["word/document.xml"]);
+    }
+
+    #[test]
     fn a_truncated_or_unreadable_file_is_called_damaged() {
         let docx = zipped(&[("[Content_Types].xml", b"x"), ("word/document.xml", b"x")]);
         assert_eq!(refusal(&docx[..docx.len() / 2]), DAMAGED);
@@ -295,5 +344,8 @@ mod tests {
             paragraph(" "),
         ];
         assert_eq!(blocks_of(&elements), ["a | b\na | b", "item", "source", "one\ntwo"]);
+        let noted = footnotes(elements.iter()).unwrap();
+        assert_eq!(noted.text, "# Footnotes\n\nsource");
+        assert!(footnotes([paragraph("no note")].iter()).is_none());
     }
 }

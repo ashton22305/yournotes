@@ -118,7 +118,7 @@ fn read_text(media_type: &str, bytes: &[u8], rules: &Rules) -> std::result::Resu
     let text = units::decode(bytes).ok_or("This file isn't plain text. Save it as UTF-8 and try again.")?;
     let units =
         if media_type == media::MARKDOWN { units::markdown(&text) } else { units::plain(&text, rules.text_unit_lines) };
-    Ok(Parsed { producer: "text".into(), units })
+    Ok(Parsed { producer: "text".into(), units, media_type: None })
 }
 
 fn within_text(parsed: Parsed, max_text_bytes: u64) -> std::result::Result<Parsed, String> {
@@ -192,7 +192,7 @@ pub fn read_pdf(
         }
         units.push(page);
     }
-    Ok(Parsed { producer: "pdfium".into(), units })
+    Ok(Parsed { producer: "pdfium".into(), units, media_type: None })
 }
 
 #[cfg(test)]
@@ -257,7 +257,12 @@ mod tests {
 
     #[test]
     fn the_childs_answer_is_read_or_blamed_on_the_file() {
-        let good = serde_json::to_string(&Ok::<_, String>(Parsed { producer: "p".into(), units: Vec::new() })).unwrap();
+        let good = serde_json::to_string(&Ok::<_, String>(Parsed {
+            producer: "p".into(),
+            units: Vec::new(),
+            media_type: None,
+        }))
+        .unwrap();
         assert_eq!(answer_of(&output(0, &good)).unwrap().producer, "p");
         let reason = serde_json::to_string(&Err::<Parsed, _>("too many pages".to_owned())).unwrap();
         assert_eq!(answer_of(&output(0, &reason)).err().unwrap().code, Code::Invalid);

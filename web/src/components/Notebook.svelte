@@ -14,6 +14,7 @@
   } from '../lib/api';
   import { Notes } from '../lib/notes.svelte';
   import Answer from './Answer.svelte';
+  import { isOffice, OFFICE_FACT } from '../lib/office';
   import NoteEditor from './NoteEditor.svelte';
   import NoteList from './NoteList.svelte';
 
@@ -173,6 +174,7 @@
             <a href={`/api/sources/${f.id}/original`} target="_blank" rel="noopener">{f.title}</a>
             {#if f.label}<span class="secondary">{f.label}</span>{/if}
             <br />
+            {#if isOffice(f.type)}<span class="secondary">{OFFICE_FACT}</span><br />{/if}
             {#if f.status === 'failed'}
               <span class="error">{f.error}</span>
             {:else}

@@ -73,7 +73,7 @@ worker segment INSERT (account_id, body, location, method, notebook_id, producer
 worker segment SELECT (account_id, body, location, method, notebook_id, producer, source_id, unit)
 worker settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
 worker source SELECT (account_id, created_at, error, id, label, media_type, notebook_id, pages, sha256, size_bytes, status, title, touched_at)
-worker source UPDATE (pages)
+worker source UPDATE (media_type, pages)
 
 # policies: table, name, kind, roles, command, using, with check
 account all_rows PERMISSIVE [admin, auth] ALL using(true) check()
@@ -181,6 +181,7 @@ ingest_start() definer=true [worker]
 inner_product(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
 inner_product(sparsevec,sparsevec) definer=false [admin, api, auth, gateway, worker]
 inner_product(vector,vector) definer=false [admin, api, auth, gateway, worker]
+in_note(jsonb,text) definer=false []
 is_count(jsonb) definer=false [api, worker]
 is_location(jsonb) definer=false [api, worker]
 is_recent_admin() definer=true [admin, api, auth, gateway, worker]
@@ -199,6 +200,7 @@ l2_normalize(sparsevec) definer=false [admin, api, auth, gateway, worker]
 l2_normalize(vector) definer=false [admin, api, auth, gateway, worker]
 l2_norm(halfvec) definer=false [admin, api, auth, gateway, worker]
 l2_norm(sparsevec) definer=false [admin, api, auth, gateway, worker]
+line_count(text) definer=false []
 live_lease() definer=true [worker]
 live_session() definer=true [admin, api, auth, gateway, worker]
 location_within(jsonb,jsonb) definer=false []

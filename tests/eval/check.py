@@ -67,12 +67,12 @@ def check_scoring():
     outcome, _, claims = answer_of(kind, body)
     claims[0]["supported"] = True
     records = [
-        {"kind": "answerable", "outcome": outcome, "found": True, "claims": claims},
+        {"kind": "answerable", "outcome": outcome, "found": True, "claims": claims, "quotes": {"quotes": 2, "found": 2}},
         {"kind": "answerable", "outcome": "not_in_material", "found": False, "claims": []},
         {"kind": "absent", "outcome": "not_in_material", "found": None, "claims": []},
         {"kind": "absent", "outcome": "error", "found": None, "claims": []},
     ]
-    assert measures(records) == {"retrieval": (1, 2), "refused": (1, 1), "wrongly_refused": (1, 2), "supported": (1, 1)}
+    assert measures(records) == {"retrieval": (1, 2), "refused": (1, 1), "wrongly_refused": (1, 2), "supported": (1, 1), "quotes": (2, 2)}
     said = report(records, 8)
     assert "50% (1/2), target <= 10%, MISSED" in said and "429): 8" in said, said
     print("scoring and retrying: ok")

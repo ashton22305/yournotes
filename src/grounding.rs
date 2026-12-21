@@ -168,6 +168,8 @@ pub struct VerifiedAnswer {
     incomplete: bool,
     claims: Vec<Claim>,
     citations: Vec<Place>,
+    /// Quotes of the claims shown, and how many of them are in the passage they cite.
+    quotes: (usize, usize),
 }
 
 impl VerifiedAnswer {
@@ -179,7 +181,11 @@ impl VerifiedAnswer {
             incomplete: false,
             claims: vec![],
             citations: vec![],
+            quotes: (0, 0),
         }
+    }
+    pub fn quotes(&self) -> (usize, usize) {
+        self.quotes
     }
     pub fn refusal(&self) -> Option<Refusal> {
         self.refusal
@@ -402,14 +408,24 @@ fn number_citations(claim: DraftClaim, material: &[Passage], rules: &Rules, cita
     Claim { id: claim.id, text: claim.text, kind: claim.kind, steps: claim.steps, citations: numbers }
 }
 
+/// Counted again from what is shown, for the evaluation.
+fn count_quotes(passed: &[DraftClaim], passages: &[Passage], rules: &Rules) -> (usize, usize) {
+    let all = || passed.iter().flat_map(|c| &c.citations);
+    let found = |c: &&DraftCitation| {
+        passage(passages, &c.evidence).is_some_and(|p| crate::quote::found_in(&p.text, &c.quote, rules.quote()))
+    };
+    (all().count(), all().filter(found).count())
+}
+
 fn assemble(passed: Vec<DraftClaim>, grounder: &Material<'_>, rules: &Rules, draft: &Draft) -> VerifiedAnswer {
     let (total, answerable) = (draft.claims.len(), draft.answerable);
     let incomplete = passed.len() < total;
+    let quotes = count_quotes(&passed, grounder.passages, rules);
     let mut citations: Vec<Place> = vec![];
     let one = |claim| number_citations(claim, grounder.passages, rules, &mut citations);
     let claims = passed.into_iter().map(one).collect();
     let outcome = if answerable == Answerable::Partial { Outcome::Partial } else { Outcome::Answered };
-    VerifiedAnswer { outcome, refusal: None, incomplete, claims, citations }
+    VerifiedAnswer { outcome, refusal: None, incomplete, claims, citations, quotes }
 }
 
 fn unverified() -> Error {

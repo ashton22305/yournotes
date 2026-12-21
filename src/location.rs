@@ -2,6 +2,7 @@
 //! page, a slide, a section, a block of lines) has one, and a passage or citation narrows it.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -34,11 +35,47 @@ pub fn heading_of(line: &str) -> Option<&str> {
     rest.strip_prefix(' ').map(str::trim)
 }
 
-/// The paragraphs of a section: runs of lines between blank lines and headings.
+/// A line that makes the line of text above it a heading: all `=` or all `-`.
+fn underlines(line: &str) -> bool {
+    let line = line.trim_end();
+    !line.is_empty() && (line.chars().all(|c| c == '=') || line.chars().all(|c| c == '-'))
+}
+
+/// The text of a line that can be underlined into a heading: not a list, quote, table or code.
+fn titled(line: &str) -> Option<&str> {
+    let text = line.trim();
+    let other = text.starts_with(['-', '*', '+', '>', '|', '#', '`', '~']) || line.starts_with("    ");
+    (!text.is_empty() && !other && !underlines(text)).then_some(text)
+}
+
+/// The heading that begins at `first`, the line before `second`, and how many lines it takes.
+pub fn heading_at<'a>(first: &'a str, second: &str) -> Option<(&'a str, usize)> {
+    if let Some(title) = heading_of(first.trim_end()) {
+        return Some((title, 1));
+    }
+    titled(first).filter(|_| underlines(second)).map(|title| (title, 2))
+}
+
+/// Sections that share a heading go on numbering their paragraphs, so that a location names one.
+pub fn number_on(units: &mut [Unit]) {
+    let mut next: HashMap<Option<String>, u32> = HashMap::new();
+    for unit in units {
+        let Location::Section { heading, paragraph } = &mut unit.location else { continue };
+        let from = next.entry(heading.clone()).or_insert(1);
+        *paragraph = *from;
+        *from += paragraphs(&unit.text).len().max(1) as u32;
+    }
+}
+
+/// The paragraphs of a section: runs of lines between blank lines. Only the first lines can be the
+/// section's heading; a `#` further down is code or a table.
 pub fn paragraphs(text: &str) -> Vec<String> {
     let (mut out, mut open) = (Vec::<String>::new(), false);
-    for line in text.lines() {
-        if line.trim().is_empty() || heading_of(line).is_some() {
+    let mut lines = text.lines();
+    let (first, second) = (lines.next().unwrap_or_default(), lines.next().unwrap_or_default());
+    let headed = heading_at(first, second).map_or(0, |(_, taken)| taken);
+    for line in text.lines().skip(headed) {
+        if line.trim().is_empty() {
             open = false;
             continue;
         }
@@ -89,7 +126,7 @@ impl Location {
 mod tests {
     use super::*;
 
-    const TEXT: &str = "# Cells\n\nFirst one\nstill first\n\nSecond one\n\n## Sub\nThird one\n";
+    const TEXT: &str = "# Cells\n\nFirst one\nstill first\n\nSecond one\n\n# set y\nThird one\n";
 
     fn section(paragraph: u32) -> Location {
         Location::Section { heading: Some("Cells".into()), paragraph }
@@ -124,8 +161,33 @@ mod tests {
     }
 
     #[test]
-    fn paragraphs_are_split_at_blank_lines_and_headings() {
-        assert_eq!(paragraphs(TEXT), ["First one\nstill first", "Second one", "Third one"]);
+    fn paragraphs_are_split_at_blank_lines_and_the_heading_is_not_one() {
+        assert_eq!(paragraphs(TEXT), ["First one\nstill first", "Second one", "# set y\nThird one"]);
+    }
+
+    #[test]
+    fn a_line_underlined_is_a_heading_too() {
+        assert_eq!(heading_at("Title\n", "===\n"), Some(("Title", 2)));
+        assert_eq!(heading_at("Title", "--- "), Some(("Title", 2)));
+        assert_eq!(heading_at("# One", "text"), Some(("One", 1)));
+        for (first, second) in
+            [("- item", "---"), ("| a |", "---"), ("", "---"), ("===", "==="), ("Title", "-=-"), ("Title", "")]
+        {
+            assert_eq!(heading_at(first, second), None, "{first:?} over {second:?}");
+        }
+        assert_eq!(paragraphs("Title\n=====\nbody\n"), ["body"]);
+    }
+
+    #[test]
+    fn sections_of_the_same_name_are_numbered_on() {
+        let unit = |heading: &str, text: &str| {
+            Unit::new(Location::Section { heading: Some(heading.into()), paragraph: 1 }, text)
+        };
+        let mut units = [unit("a", "one\n\ntwo"), unit("b", "x"), unit("a", "# a\n"), unit("a", "three")];
+        number_on(&mut units);
+        let numbers: Vec<_> =
+            units.iter().map(|u| serde_json::to_value(&u.location).unwrap()["paragraph"].clone()).collect();
+        assert_eq!(numbers, [1, 1, 3, 4]);
     }
 
     #[test]

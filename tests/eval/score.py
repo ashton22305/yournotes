@@ -9,10 +9,6 @@ TARGETS = [
     ("supported", "Displayed claims supported (judged by hand)", 95, "at least"),
     ("quotes", "Drafted quotes present in cited passage, for claims shown", 100, "at least"),
 ]
-# The runner cannot see quotes: the API does not return them.
-UNSEEN = {"quotes": "not measured here: the code shows a claim only after its quotes are found (src/quote.rs)"}
-
-
 def plain(text):
     """Letters and digits only: extraction differs in spacing, hyphens, quote marks and line ends."""
     return re.sub(r"[\W_]+", "", text.lower())
@@ -31,6 +27,12 @@ def share(items, good):
     return sum(1 for item in items if good(item)), len(items)
 
 
+def quote_share(records):
+    """(quotes found, quotes of claims shown), from what the api logged for each answer."""
+    counts = [r["quotes"] for r in records if r.get("quotes")]
+    return sum(c["found"] for c in counts), sum(c["quotes"] for c in counts)
+
+
 def measures(records):
     """Each measure as (count, total). Questions that ended in an error are left out of all of them."""
     done = [r for r in records if r["outcome"] != "error"]
@@ -41,13 +43,12 @@ def measures(records):
         "refused": share([r for r in done if r["kind"] == "absent"], refused),
         "wrongly_refused": share([r for r in done if r["kind"] == "answerable"], refused),
         "supported": share(judged, lambda c: c["supported"]),
+        "quotes": quote_share(done),
     }
 
 
-def line(key, name, target, way, counted):
+def line(name, target, way, counted):
     goal = f"target {'>=' if way == 'at least' else '<='} {target}%"
-    if key in UNSEEN:
-        return f"{name}: {UNSEEN[key]} ({goal})"
     count, total = counted
     if not total:
         return f"{name}: not measured ({goal})"
@@ -58,7 +59,7 @@ def line(key, name, target, way, counted):
 
 def report(records, rate_limited):
     counted = measures(records)
-    lines = [line(*row, counted.get(row[0])) for row in TARGETS]
+    lines = [line(*row[1:], counted[row[0]]) for row in TARGETS]
     partial = [r for r in records if r["kind"] == "partial"]
     outcomes = [r["outcome"] for r in partial]
     lines.append("Partial questions: " + ", ".join(f"{outcomes.count(o)} {o}" for o in sorted(set(outcomes))))

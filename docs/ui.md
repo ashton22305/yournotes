@@ -3,12 +3,14 @@
 Simple and quiet. It should look like a tool someone made on purpose: closer to a well-set document
 than to a landing page. When in doubt, remove it.
 
-## Screens (there are only four)
+## Screens (there are only five)
 
 1. **Sign in.** A button that goes to the sign-in provider. Product name in plain text, no tagline.
 2. **Notebooks.** A list of names and dates, and one way to make another.
-3. **Notebook.** Files on the left, conversation on the right. On a phone, two plain tabs.
+3. **Notebook.** Files and notes on the left, conversation on the right; an open note takes the
+   conversation's place. On a phone, two plain tabs.
 4. **Settings.** Which model you use, your own models, sign out. Passwords are handled by the sign-in provider.
+5. **Viewer.** The text read from a file, or a note as a citation used it, at the cited place.
 
 Admins also have **Admin**: a plain list of people with their status and storage, one way to add
 another, and the shared model.
@@ -68,8 +70,7 @@ sentence and a link to Settings.
 
 - The question is a short bold line. The answer is plain paragraphs beneath it, one per claim.
 - Each claim ends in citation links that name the file and location ("Lecture 4.pdf, page 12").
-  A PDF opens at that page; other types open the file and leave the slide or section to the
-  reader. A citation to a deleted file keeps its name and location, without a link.
+  A PDF opens at that page; other types open the viewer at the cited place. A citation to a deleted file keeps its name and location, without a link.
 - A derived claim carries the words "Worked out from your material" and its steps in a `details`.
 - `not_in_material`: "Your material doesn't cover this." in normal text. It is not an error.
 - `partial`: one line before the claims: "Your material only covers part of this."

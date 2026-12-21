@@ -16,7 +16,7 @@ export function locationName(at: Location): string {
 /** Where a citation leads, or nothing once what it cites is deleted. A PDF opens at its page. */
 export function citationHref({ file, note, location }: Citation): string | null {
   const at = JSON.stringify(location);
-  if (note) return `/viewer?${new URLSearchParams({ note: note.id, version: String(note.version), at }).toString()}`;
+  if (note) return `/viewer?${new URLSearchParams({ note: note.id, version: note.version, at }).toString()}`;
   if (!file) return null;
   if ('page' in location) return `/api/sources/${file}/original#page=${location.page}`;
   return `/viewer?${new URLSearchParams({ file, at }).toString()}`;
@@ -44,6 +44,11 @@ function holds(unit: Location, at: Location): boolean {
   return 'lines' in unit && unit.lines[0] <= first && first <= unit.lines[1];
 }
 
+/** Sections of one heading number their paragraphs on: the one that starts nearest before. */
+function startsBy(unit: Location, at: Location): boolean {
+  return !('paragraph' in at) || !('paragraph' in unit) || unit.paragraph <= at.paragraph;
+}
+
 /** The index of the unit that holds the cited location, or -1. */
 export const citedUnit = (units: Unit[], at: Location | null) =>
-  at ? units.findIndex((u) => holds(u.location, at)) : -1;
+  at ? units.reduce((best, u, i) => (holds(u.location, at) && startsBy(u.location, at) ? i : best), -1) : -1;

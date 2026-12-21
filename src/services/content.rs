@@ -361,6 +361,13 @@ async fn begin(app: &Api, name: &str, request: Request) -> Result<(&'static str,
     Ok((media_type, started))
 }
 
+/// Asked before the body is read, so a dead session or another's notebook is told so.
+async fn may_add(app: &Api, token: &str, notebook: Uuid) -> Result<()> {
+    let mut tx = db::as_session(&app.db, token).await?;
+    app.signed_in(&mut tx).await?;
+    find_notebook(&mut tx, notebook).await
+}
+
 /// The body is the file itself. It goes to the file store in blocks; then one transaction applies
 /// the duplicate rule and quota and records the job.
 async fn upload(
@@ -371,6 +378,7 @@ async fn upload(
     request: Request,
 ) -> Result<(StatusCode, Json<FileView>)> {
     let title = clean_line(&q.filename, app.limits.name_chars)?;
+    may_add(&app, &token, notebook).await?;
     let (media_type, started) = begin(&app, &q.filename, request).await?;
     let id = start_upload(&app, &token, notebook, &title, media_type).await?;
     let incoming = Incoming::new(&app, &token, id, max_bytes(&app.limits, media_type));
@@ -503,6 +511,7 @@ impl<'a> Incoming<'a> {
 /// A PDF is shown in the browser; anything else is downloaded. The name is percent-encoded, so
 /// nothing in it can break out of the header.
 fn file_headers(title: &str, media_type: &str) -> [(header::HeaderName, String); 4] {
+    let title = media::download_name(title, media_type);
     let name = url::form_urlencoded::byte_serialize(title.as_bytes()).collect::<String>().replace('+', "%20");
     let shown = if media_type == media::PDF { "inline" } else { "attachment" };
     let charset = if media::is_text(media_type) { "; charset=utf-8" } else { "" };

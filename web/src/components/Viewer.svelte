@@ -1,14 +1,12 @@
 <script lang="ts">
   import { api, message, type NoteVersion, type SourceFile, type Unit } from '../lib/api';
   import { citedUnit, locationName, readLocation } from '../lib/location';
+  import { isOffice, OFFICE_FACT } from '../lib/office';
 
   type Shown = { title: string; units: Unit[]; facts: string[]; download: string | null };
 
   const query = new URLSearchParams(location.search);
   const at = readLocation(query.get('at'));
-  // Word and PowerPoint files, told by their media type.
-  const OFFICE = /word|powerpoint|presentation/;
-  const OFFICE_FACT = 'Text inside images and charts is not read, and the reading order may differ from the file.';
 
   let shown = $state<Shown | null>(null);
   let error = $state('');
@@ -19,7 +17,7 @@
       api<{ title: string; units: Unit[] }>('GET', `/api/sources/${id}/text`),
       api<SourceFile>('GET', `/api/sources/${id}`),
     ]);
-    const facts = OFFICE.test(file.type) ? [OFFICE_FACT] : [];
+    const facts = isOffice(file.type) ? [OFFICE_FACT] : [];
     return { ...text, facts, download: `/api/sources/${id}/original` };
   }
   async function noteText(id: string, version: string): Promise<Shown> {

@@ -116,7 +116,7 @@ GRANT SELECT, INSERT (account_id, notebook_id, message_id, number, source_id, no
   ON citation TO api;
 GRANT SELECT (id, account_id, context_tokens) ON endpoint TO api;
 
-GRANT SELECT, UPDATE (pages) ON source TO worker;
+GRANT SELECT, UPDATE (pages, media_type) ON source TO worker;
 GRANT SELECT, INSERT, DELETE ON segment TO worker;
 GRANT SELECT, DELETE, INSERT (account_id, notebook_id, source_id, note_version_id, seq, location, body),
   UPDATE (embedding, embedding_model) ON chunk TO worker;

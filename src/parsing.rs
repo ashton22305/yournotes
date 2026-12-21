@@ -9,6 +9,9 @@ use std::time::Duration;
 pub struct Parsed {
     pub producer: String,
     pub units: Vec<Unit>,
+    /// What the content turned out to be, where that can differ from what the name said.
+    #[serde(default)]
+    pub media_type: Option<String>,
 }
 
 pub async fn parse(

@@ -184,7 +184,7 @@ queue, says what state a job is in.
 | auth | Who you are | `auth` |
 | admin | The admin dashboard: accounts and storage limits | `admin` |
 | api | Your notebooks, files and questions | `api` |
-| worker | Turns uploaded files into searchable text | `worker` |
+| worker | Turns uploaded files and notes into searchable text | `worker` |
 | gateway | Your models, and every call to them | `gateway` |
 | parser | File to text by page | none |
 | maintenance | Cleans up what failures leave behind | `worker` |
@@ -236,7 +236,7 @@ One process with two areas.
 **Content** (notebooks, files, jobs):
 
 - **Does:** create, rename and delete notebooks; take uploads; list, rename, delete and serve
-  files; report and cancel processing.
+  files and the text read from them; create, save and delete notes; report and cancel processing.
 - **Upload:** checks type and size, streams the file into the file store, then finishes in one
   database transaction: duplicate check, quota and a job. Then it puts a message on the queue.
 
@@ -251,14 +251,15 @@ The api never holds a model key, creates a session or claims a job.
 
 ### worker
 
-- **Does:** started by a queue message; claims a job, holds a lease on it, and processes one file.
+- **Does:** started by a queue message; claims a job, holds a lease on it, and processes one file
+  or note version.
 - **Steps:** load the original; parse; save pages and chunks; embed the chunks in batches; mark the
   file ready.
 - **Resumes:** after a restart it embeds only the chunks that have no vector. Parsing is redone only
   if its result was not saved.
 - **Calls:** the database, the parser and the embedding API. It needs no chat model until scans are
   supported; then it calls the gateway with its lease.
-- **Reaches:** only the file named by the job it holds.
+- **Reaches:** only the file or note version named by the job it holds.
 - **Two ways to run:** locally it runs all the time, waiting on the queue. On Azure it is a Container
   Apps job started by a queue message: it works through what is waiting, then exits, so it costs
   nothing while idle (`WORKER_DRAIN=true`).
@@ -571,14 +572,14 @@ removed after 30 days.
 - An answer lists each citation once; its claims refer to them by number, so claims can share one.
 - A citation says where a claim came from. It holds no text from the file. It links to the file
   while that exists, and keeps the title and location afterwards.
-- Saving a citation checks that the file is ready, is in the conversation's notebook and has that location. The
-  title comes from the database.
+- Saving a citation checks that the file is ready, or the note version searchable and current, is in
+  the conversation's notebook and has that location. The title comes from the database.
 
 ### Jobs
 
 | Table | Holds |
 |---|---|
-| `job` | file, state, progress (parsed, chunks total, chunks embedded), failure and wait counts, next run time, lease, error |
+| `job` | file or note version, state, progress (parsed, chunks total, chunks embedded), failure and wait counts, next run time, lease, error |
 
 Section 10 describes the queue.
 
@@ -589,6 +590,7 @@ Study tools have no tables yet. They are designed with build step 7.
 | Deleted | Goes with it | Stays |
 |---|---|---|
 | File | stored file, pages, chunks, job | past answers; their citations lose the link |
+| Note | every version, chunks, jobs | past answers; their citations lose the link |
 | Notebook | everything in it | nothing |
 | Conversation | its questions, answers and citations | files |
 | Model | its key | answers; a job using it fails |
@@ -606,28 +608,29 @@ Claim text in a past answer may repeat facts from a deleted file. That is accept
   service's login role decides which of the two counts.
 - Every content row carries its owner and notebook. Composite foreign keys stop a row pointing into
   another user's or notebook's data, and row-level security limits reads and writes to your own.
-- A lease reaches its own job's file and nothing else.
+- A lease reaches its own job's file or note version and nothing else.
 - Each role has only the columns and operations its service needs. Saved messages and citations
   cannot be edited by any service.
-- Locks are taken in one order (user_lock, notebook, job, source, conversation, chunk/segment,
-  message, citation) to avoid deadlocks.
+- Locks are taken in one order (user_lock, notebook, job, source or note, note_version,
+  conversation, chunk/segment, message, citation) to avoid deadlocks.
 
 ## 10. Job queue
 
-Jobs are internal: the browser sees only a file's status, progress and error, and stops processing by
-deleting the file. A job is a row in `job`; a queue message only says that one is waiting. A lost or repeated message
+Jobs are internal: the browser sees only a file's or note's status, progress and error, and stops
+processing by deleting it. A job is a row in `job`; a queue message only says that one is waiting. A lost or repeated message
 is harmless: the worker claims from the database, and maintenance sends messages again. State
 changes go through database functions, each callable only by the role shown.
 
 | Function | Role | Behavior |
 |---|---|---|
 | `start_upload`, `finish_upload` | api | Open an upload; finish it: hash, duplicate rule, quota, record the job |
-| `delete_source`, `delete_notebook` | api | Lock jobs before what they reach, then delete |
+| `create_note`, `save_note` | api | Write a note version and its job together |
+| `delete_source`, `delete_note`, `delete_notebook` | api | Lock jobs before what they reach, then delete |
 | `claim_job()` | worker | A new random lease token for one eligible job, or nothing |
 | `renew_lease()` | worker | Extends by 2 minutes; called every 30 seconds |
 | `release_job(why)` | worker | `waiting`, `failed` or `shutdown`, below |
-| `ingest_start`, `ingest_publish`, `ingest_fail` | worker | Source and job states, together |
-| `sweep()` | maintenance | Removes uploads with no activity for a while (a setting, default an hour), accounts deleted long enough ago, expired sessions, old usage records |
+| `ingest_start`, `ingest_publish`, `ingest_fail` | worker | File or note version and job states, together |
+| `sweep()` | maintenance | Removes uploads with no activity for a while (a setting, default an hour), accounts deleted long enough ago, expired sessions, old usage records, replaced note versions no answer cites |
 | `waiting_jobs()` | maintenance | Jobs whose queue message may have been lost |
 
 **Claiming.** Eligible means queued and due, or running with an expired lease, for an enabled user
@@ -672,8 +675,8 @@ parse ----------------- worker -> parser
   file cannot take down the service. A crash or timeout of the reader on a file fails the file. A parser that is busy, slow to answer or down is not the file's fault: the job waits and retries.
 - **Word and PowerPoint:** read directly by the `office_oxide` crate inside the parser's sandbox,
   after checks on the archive's size and entry count. Nothing is converted to PDF. Text inside images
-  and charts is not read, and reading order may differ from what a person sees. To check: that hidden
-  slides don't shift slide numbers.
+  and charts is not read (SmartArt text is), and reading order may differ from what a person sees.
+  Hidden slides are read and counted, so slide numbers match the file.
 - **Vision triggers:** under 50 characters, over 5% unreadable characters, or an image covering
   over half the page. These are starting values. Transcriptions are labelled in the UI.
 - **Chunks:** target 350 tokens, maximum 500, no overlap. Never cross a slide, and never split a
@@ -687,20 +690,23 @@ parse ----------------- worker -> parser
   duplicate in the same notebook is rejected.
 - **Limits:** 100 MB and 1,000 pages per file, plus a decompressed-size limit and a per-user quota
   (2 GB by default, configurable by the admin).
-- **Visibility:** search uses only `ready` sources.
+- **Notes:** saving a note with changed text records a new version and its job; the worker cuts it
+  at its headings and embeds it like a Markdown file. The parser is not involved.
+- **Visibility:** search uses only `ready` sources and each note's current version, once it is
+  searchable.
 
 ## 12. Answering
 
 The api runs this fixed sequence while the user waits, streaming progress.
 
-Answers should be quick. The whole sequence has a limit of 210 seconds, under the 240 seconds after
+Answers should be quick. The whole sequence has a limit of 60 seconds, well under the 240 seconds after
 which Azure closes a request, and each model call has its own shorter limit. Over the limit, the
 user gets a retryable error and nothing is saved. The same limit applies locally.
 
 ```
 question
   |
-  |  1. find the notebook's ready files (others are left out)
+  |  1. find the ready files and notes (others are left out)
   |  2. keyword top 30 + vector top 30, fuse, keep 8
   |     (no relevance gate: the model may say the passages do not answer it)
   |  4. add neighboring passages within context budget
@@ -720,7 +726,7 @@ save, then show: answered | partial | not in your material
   | The material covers part of it | "Your material only covers part of this." | yes |
   | Some claims failed checking | "Some of the answer couldn't be verified and was left out." | yes |
   | Every claim failed checking | "Couldn't produce an answer I could verify." | no, retryable |
-  | No file is ready | An error saying so | no |
+  | No file or note is ready | An error saying so | no |
 
 - **Search:** exact pgvector cosine search within the notebook, so no approximate index yet.
   Keyword terms are OR-joined, because requiring every word of a question loses good matches.
@@ -729,7 +735,7 @@ save, then show: answered | partial | not in your material
   similarity was low and no keyword matched. It refused real questions the embedder could not link
   to the text (an abbreviation such as "YOE"), and the checks do not need it: the draft may say
   "none", and steps 6-7 are the strict checks. The cost is a model call for an off-topic question.
-  Search refuses only when it finds no passage at all (no file is ready).
+  Search refuses only when it finds no passage at all (no file or note is ready).
 - **Draft schema:**
 
   ```json
@@ -792,6 +798,9 @@ code enqueues the job. The model has no tools.
 | `GET PATCH DELETE /api/sources/{id}`, `GET .../original` | api | First pass |
 | `POST /api/notebooks/{id}/conversations` | api | First pass |
 | `POST /api/conversations/{id}/messages` (SSE progress, then result) | api | First pass |
+| `GET /api/sources/{id}/text` | api | Second pass |
+| `GET POST /api/notebooks/{id}/notes` | api | Second pass |
+| `GET PATCH DELETE /api/notes/{id}`, `GET .../versions/{version}` | api | Second pass |
 | `POST /api/notebooks/{id}/study-items` (returns 202) | api | MVP |
 | `POST /api/study-items/{id}/attempts` | api | MVP |
 | `GET /api/study-items/{id}/export.md` | api | MVP |
@@ -903,7 +912,7 @@ CI also runs checks that need no judgement, and each fails the build (`.github/w
 | `cargo deny`, `npm audit` | Advisories, licences, banned crates (a second TLS stack), where crates come from |
 | `hadolint`, `trivy config`, `docker compose config`, `gitleaks` | Dockerfiles, container settings, Compose files, secrets in the history |
 | `cargo llvm-cov --fail-under-lines 85 --fail-under-functions 90` | At least 85% of the Rust lines and 90% of the functions are run by the cargo tests (unit, database and service tests). Left out: the start-up code in `src/bin`, which only runs as a process |
-| `cargo mutants --in-diff` (pull requests, except the first pass, whose whole codebase is new) | Each changed line of Rust is altered a little, and the tests must fail. A test that passes either way proves nothing |
+| `cargo mutants --in-diff` (pull requests, except those of the first pass, whose whole codebase was new, and of the second) | Each changed line of Rust is altered a little, and the tests must fail. A test that passes either way proves nothing |
 
 Mutation testing covers only the lines a pull request changes, so its cost follows the size of the
 change. It runs the unit, database and service tests; the upload loop, which only the end-to-end

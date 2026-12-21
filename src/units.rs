@@ -1,6 +1,6 @@
 //! Text and Markdown cut into units of reading: for uploaded files (in the parser) and for notes.
 
-use crate::location::{Location, Unit, heading_of};
+use crate::location::{Location, Unit, heading_at, number_on};
 
 /// Text as stored: UTF-8 without a byte-order mark or NUL bytes, with `\n` line endings. `None`
 /// for anything else.
@@ -16,20 +16,51 @@ fn section(heading: Option<&str>, lines: &[&str]) -> Option<Unit> {
     (!text.trim().is_empty()).then(|| Unit::new(location, text))
 }
 
-/// Each heading starts a unit; what comes before the first is a unit with no heading. A `#` inside
-/// a fenced block is not a heading.
+/// The mark and length of a line that opens or closes a fenced block, and what follows it.
+fn fence(line: &str) -> Option<(char, usize, &str)> {
+    let line = line.trim();
+    let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let after = line.trim_start_matches(mark);
+    // Three or more; backticks closed again on the same line are inline code.
+    let length = line.len() - after.len();
+    (length > 2 && !(mark == '`' && after.contains('`'))).then_some((mark, length, after))
+}
+
+/// Takes `open`, the fence a block was opened with, past one more line.
+fn follow(open: Option<(char, usize)>, line: &str) -> Option<(char, usize)> {
+    let found = fence(line);
+    let Some((mark, length)) = open else {
+        return found.map(|(mark, length, _)| (mark, length));
+    };
+    let closes = found.is_some_and(|(m, n, after)| m == mark && n >= length && after.is_empty());
+    (!closes).then_some((mark, length))
+}
+
+/// The heading that starts at line `n`. An underlined one must follow a blank line or a heading.
+fn starting<'a>(lines: &[&'a str], n: usize, clear: bool) -> Option<&'a str> {
+    let first = lines.get(n)?;
+    let second = lines.get(n + 1).copied().unwrap_or_default();
+    heading_at(first, second).filter(|(_, taken)| *taken == 1 || clear).map(|(title, _)| title)
+}
+
+/// Each heading starts a unit; what comes before the first is a unit with no heading. A heading
+/// inside a fenced block is not one.
 pub fn markdown(text: &str) -> Vec<Unit> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let (mut out, mut heading, mut open) = (vec![], None, Vec::new());
-    let mut fenced = false;
-    for line in text.split_inclusive('\n') {
-        fenced ^= line.trim_start().starts_with("```");
-        if let Some(next) = heading_of(line.trim_end()).filter(|_| !fenced) {
+    let (mut fenced, mut clear) = (None, true);
+    for (n, line) in lines.iter().enumerate() {
+        fenced = follow(fenced, line);
+        let next = starting(&lines, n, clear).filter(|_| fenced.is_none());
+        if next.is_some() {
             out.extend(section(heading, &open));
-            (heading, open) = (Some(next), Vec::new());
+            (heading, open) = (next, Vec::new());
         }
-        open.push(line);
+        clear = line.trim().is_empty() || next.is_some();
+        open.push(*line);
     }
     out.extend(section(heading, &open));
+    number_on(&mut out);
     out
 }
 
@@ -72,6 +103,31 @@ mod tests {
             ]
         );
         assert!(markdown("\n\n# Only\n").len() == 1, "a blank start is not a unit");
+    }
+
+    #[test]
+    fn underlined_headings_start_units_and_repeated_ones_go_on_counting() {
+        let units = markdown("Cells\n=====\none\n\nmore\ntext\n---\n\nParts\n-----\n# Cells\ntwo\n");
+        let at: Vec<_> = shown(&units).into_iter().map(|(location, _)| location).collect();
+        assert_eq!(
+            at,
+            [
+                r#"{"heading":"Cells","paragraph":1}"#,
+                r#"{"heading":"Parts","paragraph":1}"#,
+                r#"{"heading":"Cells","paragraph":3}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fence_is_closed_only_by_its_own_kind() {
+        let headings = |text| markdown(text).len();
+        assert_eq!(headings("~~~\n# install\n~~~\n"), 1);
+        assert_eq!(headings("````\n```\n# inside\n````\n"), 1);
+        assert_eq!(headings("```\n~~~\n```x\n# inside\n```\n"), 1);
+        assert_eq!(headings("```ls``` lists files\n# After\n"), 2);
+        assert_eq!(headings("``\n# After\n"), 2);
+        assert_eq!(headings("```sh\n# inside\n```\n# After\n"), 2);
     }
 
     #[test]

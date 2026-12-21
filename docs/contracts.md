@@ -1,8 +1,8 @@
 # Contracts
 
 What the services promise each other and the browser. [`DESIGN.md`](DESIGN.md) says why. The scope
-is the first pass, which is built. Values are starting points. The admin dashboard is part
-of it. Notes and links are in the MVP, but not this first pass.
+is the first two passes, which are built. Values are starting points. The admin dashboard is part
+of it. Links are in the MVP but not yet built.
 
 ## Who may call what
 
@@ -103,11 +103,11 @@ Disabling or deleting your own account is a `conflict`.
 | `GET`, `PATCH`, `DELETE /api/sources/{id}` | title, label | file, or 204 |
 | `GET /api/sources/{id}/original` | | the file: a PDF shown inline, anything else downloaded |
 | `GET /api/sources/{id}/text` | | title, and the units read from the file |
+| `GET /api/settings` | | what the browser needs from the configuration (`file_poll_seconds`, `deletion_days`, and `default_model`: the name, URL, model, context size and reasoning flag the shared-model form starts with) |
 
 Files are PDF, Word (`.docx`, `.doc`), PowerPoint (`.pptx`, `.ppt`), text (`.txt`) and Markdown
 (`.md`, `.markdown`). PDF, Word and PowerPoint are told by their content; a text or Markdown file
 must have one of those names and be UTF-8 without NUL bytes.
-| `GET /api/settings` | | what the browser needs from the configuration (`file_poll_seconds`, `deletion_days`, and `default_model`: the name, URL, model, context size and reasoning flag the shared-model form starts with) |
 
 While any file is processing, the browser fetches the file list again every `file_poll_seconds`.
 
@@ -171,7 +171,8 @@ A filled diamond means "belongs to": deleting the owner deletes it. A citation o
 | citation | message | number, file id (empty once the file is deleted), note (id and version, or empty), title, location |
 
 A location is part of a citation and of a unit, in one of four forms: `{page}`, `{slide}`,
-`{heading, paragraph}` (the heading is empty before the first one) or `{lines: [from, to]}`. A message's citations are listed once, and several claims may use the same
+`{heading, paragraph}` (the heading is empty before the first one, and paragraphs are numbered on
+through sections that share a heading) or `{lines: [from, to]}`. A message's citations are listed once, and several claims may use the same
 one.
 
 ## Internal calls
@@ -216,7 +217,7 @@ defaults; the file lists them all, with comments.
 | Parsing one file | 240 s and 1,024 MB of memory; the worker waits 30 s longer than the parser |
 | Job lease | 120 s, renewed every 30 s |
 | Job failures before giving up | 5 |
-| Request bodies other than uploads | 64 KB; the gateway's internal model call 16 MB |
+| Request bodies other than uploads and saving a note | 64 KB; the gateway's internal model call 16 MB |
 | Names, titles, labels | 200, 200 and 100 characters; conversation titles 80; model names 100, model ids 200, emails 254 |
 | Models per person | 20 |
 | Context size a model may be given | 4,096 to 2,000,000 tokens |
@@ -246,7 +247,7 @@ defaults; the file lists them all, with comments.
 | Database address and each service's password | auth, admin, api, worker, gateway, maintenance |
 | Entra tenant, client id and secret | auth, admin (with separate permissions) |
 | File store and queue addresses | api, worker, maintenance |
-| Embedding URL, model and key | api, worker |
+| Embedding URL, model and key | api, worker; migrate reads the model name for `reembed` |
 | Gateway and parser addresses | api, worker |
 | Keys that encrypt model keys, blocked address ranges | gateway |
 
@@ -255,7 +256,7 @@ defaults; the file lists them all, with comments.
 One JSON line per event: `time`, `level`, `service`, `event`, `request_id`, and where relevant
 `account_id`, `file_id`, `duration_ms`, `error_code`. Every line written while handling a signed-in
 request carries its `account_id`. Never document text, questions, answers,
-tokens or keys. Search logs the ids of the passages it ranked best (`passages_found`), which the
-evaluation reads. The request id travels between services and in queue messages.
+tokens or keys. Search logs the ids of the passages it ranked best (`passages_found`), and answering logs how many
+of the quotes it showed were found (`quotes_checked`); the evaluation reads both. The request id travels between services and in queue messages.
 
 Audit records: time, admin, action, account acted on.
