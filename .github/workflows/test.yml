@@ -61,15 +61,55 @@ jobs:
       - run: npm test
       - run: npm run build
 
+  # The stack's images, built once for the jobs that run the stack.
+  images:
+    name: build the stack's images
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      # The test provider, the parser and the fetcher build from the same compiled stage as the
+      # services, so they read the services' cache. Only main saves: every branch can read what main
+      # saved, and a copy for each pull request would push main's out of the repository's 10 GB.
+      - uses: docker/bake-action@v6
+        with:
+          source: .
+          files: |
+            compose.yaml
+            compose.override.yaml
+            deploy/compose.ci.yaml
+          targets: migrate,parser,fetcher,fake,web
+          load: true
+          set: |
+            migrate.cache-from=type=gha,scope=service
+            fake.cache-from=type=gha,scope=service
+            parser.cache-from=type=gha,scope=service
+            fetcher.cache-from=type=gha,scope=service
+            web.cache-from=type=gha,scope=web
+            ${{ github.ref == 'refs/heads/main' && 'migrate.cache-to=type=gha,scope=service,mode=max' || '' }}
+            ${{ github.ref == 'refs/heads/main' && 'web.cache-to=type=gha,scope=web,mode=max' || '' }}
+      # One archive, so that the layers the images share are stored once.
+      - run: |
+          set -o pipefail
+          docker save yournotes-service yournotes-parser yournotes-fetcher yournotes-fake yournotes-web \
+            | zstd -T0 > images.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: images
+          path: images.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
   end-to-end:
     name: end-to-end tests
+    needs: images
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/stack
-        with:
-          save-cache: 'true'
       - run: python3 tests/e2e/run.py
       - run: python3 tests/e2e/regressions.py
       - if: failure()
@@ -80,6 +120,7 @@ jobs:
   # One job for each engine, side by side, each against a stack of its own.
   browser:
     name: browser tests (${{ matrix.browser }})
+    needs: images
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
