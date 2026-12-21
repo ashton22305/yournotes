@@ -978,6 +978,8 @@ async fn a_new_embedding_model_puts_files_and_notes_back_to_be_embedded_only() {
     note(&w, &a).await;
     make_note_ready(&w, &a).await;
     assert_eq!(setup::reembed(&w.owner, "m").await.unwrap(), 0, "the same model changes nothing");
+    // A file whose job failed on its pictures is still searched, so it is embedded again too.
+    exec(&w.owner, "UPDATE job SET state = 'failed', error = 'pictures' WHERE source_id IS NOT NULL").await;
     assert_eq!(setup::reembed(&w.owner, "new").await.unwrap(), 2);
     let state = one_text(&w, STATE).await;
     assert!(state.starts_with("processing f 2 ") && state.matches("queued:true:0").count() == 2, "{state}");
