@@ -1,26 +1,27 @@
 //! What the parser returns, and how the worker asks for it.
 
 use crate::error::{Code, Dependency, Error, Result};
+use crate::location::Unit;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 #[derive(Serialize, Deserialize)]
-pub struct Page {
-    pub text: String,
-    /// The page may hold more than its text: little text, unreadable characters or large images.
-    pub flagged: bool,
-}
-
-#[derive(Serialize, Deserialize)]
 pub struct Parsed {
     pub producer: String,
-    pub pages: Vec<Page>,
+    pub units: Vec<Unit>,
 }
 
-pub async fn parse(http: &reqwest::Client, url: &str, file: Vec<u8>, timeout: Duration) -> Result<Parsed> {
+pub async fn parse(
+    http: &reqwest::Client,
+    url: &str,
+    media_type: &str,
+    file: Vec<u8>,
+    timeout: Duration,
+) -> Result<Parsed> {
     let down = || Error::unavailable(Dependency::Parser);
     let response = http
         .post(format!("{}/parse", url.trim_end_matches('/')))
+        .query(&[("type", media_type)])
         .timeout(timeout)
         .header(crate::web::REQUEST_ID_HEADER, crate::log::request_id())
         .body(file)
@@ -53,7 +54,7 @@ mod tests {
 
     async fn asked(url: &str) -> Error {
         let http = reqwest::Client::new();
-        parse(&http, url, vec![1], Duration::from_millis(300)).await.err().expect("an error")
+        parse(&http, url, "application/pdf", vec![1], Duration::from_millis(300)).await.err().expect("an error")
     }
 
     #[tokio::test]

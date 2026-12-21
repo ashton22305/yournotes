@@ -91,7 +91,7 @@ async fn make_ready(w: &World, u: &User, source: Uuid, lease: &str) {
     let mut tx = db::as_lease(&w.worker, lease).await.unwrap();
     exec_tx(&mut tx, "SELECT ingest_start()").await;
     sqlx::query(
-        "INSERT INTO chunk (account_id, notebook_id, source_id, seq, page, body) VALUES ($1, $2, $3, 0, 1, 'text')",
+        "INSERT INTO chunk (account_id, notebook_id, source_id, seq, location, body) VALUES ($1, $2, $3, 0, '{\"page\":1}', 'text')",
     )
     .bind(u.id)
     .bind(u.notebook)
@@ -100,6 +100,16 @@ async fn make_ready(w: &World, u: &User, source: Uuid, lease: &str) {
     .await
     .unwrap();
     exec_tx(&mut tx, "UPDATE chunk SET embedding = '[1,0]', embedding_model = 'm'").await;
+    sqlx::query(
+        "INSERT INTO segment (account_id, notebook_id, source_id, unit, location, method, producer, body)
+         VALUES ($1, $2, $3, 1, '{\"page\":1}', 'text', 'p', 'text')",
+    )
+    .bind(u.id)
+    .bind(u.notebook)
+    .bind(source)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
     exec_tx(&mut tx, "UPDATE source SET pages = 1").await;
     exec_tx(&mut tx, "SELECT ingest_publish()").await;
     tx.commit().await.unwrap();
@@ -263,7 +273,7 @@ async fn a_lease_reaches_one_file_and_a_lost_lease_writes_nothing() {
     let ids: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM source").fetch_all(&mut *tx).await.unwrap();
     assert_eq!(ids, [(first,)]);
     let r = sqlx::query(
-        "INSERT INTO chunk (account_id, notebook_id, source_id, seq, page, body) VALUES ($1, $2, $3, 0, 1, 'x')",
+        "INSERT INTO chunk (account_id, notebook_id, source_id, seq, location, body) VALUES ($1, $2, $3, 0, '{\"page\":1}', 'x')",
     )
     .bind(b.id)
     .bind(b.notebook)
@@ -330,17 +340,17 @@ async fn citations_must_point_at_a_ready_file_of_the_notebook() {
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    let cite = async |page: i32| {
+    let cite = async |location: &str| {
         let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
         let r = sqlx::query(
-            "INSERT INTO citation (account_id, notebook_id, message_id, number, source_id, source_title, page)
-             VALUES ($1, $2, $3, 1, $4, 'forged title', $5)",
+            "INSERT INTO citation (account_id, notebook_id, message_id, number, source_id, source_title, location)
+             VALUES ($1, $2, $3, 1, $4, 'forged title', $5::jsonb)",
         )
         .bind(a.id)
         .bind(a.notebook)
         .bind(message)
         .bind(source)
-        .bind(page)
+        .bind(location)
         .execute(&mut *tx)
         .await;
         if r.is_ok() {
@@ -348,11 +358,15 @@ async fn citations_must_point_at_a_ready_file_of_the_notebook() {
         }
         r.map_err(yournotes::error::Error::from)
     };
-    assert_eq!(cite(1).await.unwrap_err().code, Code::Conflict, "not ready yet");
+    assert_eq!(cite(r#"{"page":1}"#).await.unwrap_err().code, Code::Conflict, "not ready yet");
     let (lease, _) = claim(&w).await.unwrap();
     make_ready(&w, &a, source, &lease).await;
-    assert_eq!(cite(2).await.unwrap_err().code, Code::Conflict, "no such page");
-    cite(1).await.unwrap();
+    assert_eq!(cite(r#"{"page":2}"#).await.unwrap_err().code, Code::Conflict, "no such page");
+    assert_eq!(cite(r#"{"slide":1}"#).await.unwrap_err().code, Code::Conflict, "not a place in this file");
+    for bad in [r#"{"page":0}"#, r#"{"page":1,"slide":1}"#, r#"{"lines":[3,2]}"#, "{}"] {
+        assert!(cite(bad).await.is_err(), "{bad} is not a location");
+    }
+    cite(r#"{"page":1}"#).await.unwrap();
     // The title is the database's, and the citation outlives the file.
     let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
     sqlx::query("SELECT delete_source($1)").bind(source).execute(&mut *tx).await.unwrap();
@@ -489,10 +503,6 @@ async fn no_table_shows_one_user_another_users_rows() {
     exec_tx(&mut tx, "SET LOCAL session_replication_role = replica").await;
     for sql in [
         format!(
-            "INSERT INTO segment (account_id, notebook_id, source_id, page, method, producer, body) VALUES ('{0}', '{1}', '{2}', 1, 'text', 'p', 'b')",
-            b.id, b.notebook, source
-        ),
-        format!(
             "INSERT INTO conversation (id, account_id, notebook_id) VALUES ('{2}', '{0}', '{1}')",
             b.id, b.notebook, source
         ),
@@ -501,7 +511,7 @@ async fn no_table_shows_one_user_another_users_rows() {
             b.id, b.notebook, source
         ),
         format!(
-            "INSERT INTO citation (account_id, notebook_id, message_id, number, source_id, source_title, page) VALUES ('{0}', '{1}', '{2}', 1, '{2}', 't', 1)",
+            "INSERT INTO citation (account_id, notebook_id, message_id, number, source_id, source_title, location) VALUES ('{0}', '{1}', '{2}', 1, '{2}', 't', '{{\"page\":1}}')",
             b.id, b.notebook, source
         ),
         format!(

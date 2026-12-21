@@ -4,6 +4,14 @@
 max_file_mb = 100
 max_pages = 1000
 max_text_mb = 20
+# Text and Markdown files: their own size limit, and how many lines of a plain text file are one unit.
+max_text_file_mb = 5
+text_unit_lines = 60
+# Notes: the longest text, the largest request that saves one (in KB), and how long a replaced
+# version that no answer cites is kept.
+max_note_chars = 100000
+note_body_kb = 700
+note_version_keep_days = 30
 storage_per_user_gb = 2
 uploads_per_user = 2
 jobs_per_user = 2

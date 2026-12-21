@@ -6,8 +6,9 @@ use super::content::find_notebook;
 use crate::answer::{self, Question, Search, Stage};
 use crate::db::{self, Tx};
 use crate::error::{Dependency, Error, Result};
-use crate::grounding::{Claim, Kind, Outcome, Place, Refusal, VerifiedAnswer};
+use crate::grounding::{Claim, Doc, Kind, Outcome, Place, Refusal, VerifiedAnswer};
 use crate::llm::{Chat, ChatReply, ChatRequest};
+use crate::location::Location;
 use crate::web::{Body, REQUEST_ID_HEADER, SESSION_COOKIE, Session, clean_line};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -149,8 +150,10 @@ struct Citation {
     message_id: Uuid,
     number: i32,
     file: Option<Uuid>,
+    note: Option<Uuid>,
+    version: Option<Uuid>,
     title: String,
-    page: i32,
+    location: sqlx::types::Json<Location>,
 }
 
 #[derive(Serialize)]
@@ -171,13 +174,18 @@ type MessageRow = (Uuid, String, Option<String>, sqlx::types::Json<Stored>, time
 
 const MESSAGES: &str =
     "SELECT id, role, outcome, body, created_at FROM message WHERE conversation_id = $1 AND seq >= $2 ORDER BY seq";
-const CITATIONS: &str = "SELECT c.message_id, c.number, c.source_id AS file, c.source_title AS title, c.page
+const CITATIONS: &str = "SELECT c.message_id, c.number, c.source_id AS file, v.note_id AS note,
+    c.note_version_id AS version, c.source_title AS title, c.location
     FROM citation c JOIN message m ON m.id = c.message_id
+    LEFT JOIN note_version v ON v.id = c.note_version_id
     WHERE m.conversation_id = $1 AND m.seq >= $2 ORDER BY c.number";
 
+fn shown(c: &Citation) -> serde_json::Value {
+    let note = c.note.zip(c.version).map(|(id, version)| json!({"id": id, "version": version}));
+    json!({"number": c.number, "file": c.file, "note": note, "title": c.title, "location": c.location.0})
+}
+
 fn citations_of(id: Uuid, citations: &[Citation]) -> Vec<serde_json::Value> {
-    let shown =
-        |c: &Citation| json!({"number": c.number, "file": c.file, "title": c.title, "location": {"page": c.page}});
     citations.iter().filter(|c| c.message_id == id).map(shown).collect()
 }
 
@@ -275,9 +283,11 @@ fn history_start(next: i32, keep: i64) -> i32 {
     next - keep as i32
 }
 
-/// Only ready files are searched; the others are left out without a word.
+/// Only ready files and notes are searched; the others are left out without a word.
 async fn any_ready(tx: &mut Tx, notebook: Uuid) -> Result<bool> {
-    let ready = "SELECT EXISTS (SELECT 1 FROM source WHERE notebook_id = $1 AND status = 'ready')";
+    let ready = "SELECT EXISTS (SELECT 1 FROM source WHERE notebook_id = $1 AND status = 'ready')
+        OR EXISTS (SELECT 1 FROM note n JOIN note_version v ON v.id = n.current_version
+                   WHERE n.notebook_id = $1 AND v.ready)";
     let (any,): (bool,) = sqlx::query_as(ready).bind(notebook).fetch_one(&mut **tx).await?;
     Ok(any)
 }
@@ -294,7 +304,7 @@ async fn prepare(app: &Api, token: &str, conversation: Uuid) -> Result<Ready> {
     app.signed_in(&mut tx).await?;
     let notebook = read(&mut tx, conversation).await?.notebook;
     if !any_ready(&mut tx, notebook).await? {
-        return Err(Error::conflict("Add a file, or wait for one to be ready, before asking."));
+        return Err(Error::conflict("Add a file or a note, or wait for one to be ready, before asking."));
     }
     let next = "SELECT next_seq FROM conversation WHERE id = $1";
     let (next,): (i32,) = sqlx::query_as(next).bind(conversation).fetch_one(&mut *tx).await?;
@@ -324,9 +334,9 @@ const TAKE_NUMBERS: &str =
     "UPDATE conversation SET next_seq = next_seq + 2, title = coalesce(title, $2) WHERE id = $1 RETURNING next_seq - 2";
 const INSERT_MESSAGE: &str = "INSERT INTO message (account_id, notebook_id, conversation_id, seq, role, outcome, body)
     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id";
-const INSERT_CITATION: &str =
-    "INSERT INTO citation (account_id, notebook_id, message_id, number, source_id, source_title, page)
-    VALUES ($1, $2, $3, $4, $5, '', $6)";
+const INSERT_CITATION: &str = "INSERT INTO citation
+    (account_id, notebook_id, message_id, number, source_id, note_version_id, source_title, location)
+    VALUES ($1, $2, $3, $4, $5, $6, '', $7)";
 
 fn title_of(question: &str, chars: usize) -> String {
     question.lines().next().unwrap_or(question).chars().take(chars).collect()
@@ -370,8 +380,13 @@ async fn insert_message(tx: &mut Tx, at: Slot, role: &str, outcome: Option<&str>
 /// The database checks each file is still ready and in this notebook, and takes its title.
 async fn insert_citations(tx: &mut Tx, at: Slot, message: Uuid, places: &[Place]) -> Result<()> {
     for (n, place) in places.iter().enumerate() {
+        let (file, version) = match place.doc {
+            Doc::File(id) => (Some(id), None),
+            Doc::Note(id) => (None, Some(id)),
+        };
         let query = sqlx::query(INSERT_CITATION).bind(at.account).bind(at.notebook).bind(message);
-        query.bind(n as i32 + 1).bind(place.source_id).bind(place.page).execute(&mut **tx).await?;
+        let query = query.bind(n as i32 + 1).bind(file).bind(version);
+        query.bind(sqlx::types::Json(&place.location)).execute(&mut **tx).await?;
     }
     Ok(())
 }

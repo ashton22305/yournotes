@@ -36,10 +36,11 @@ CREATE TABLE settings (
   claim_candidates integer NOT NULL,
   upload_abandon_seconds integer NOT NULL,
   deletion_days integer NOT NULL,
-  usage_keep_days integer NOT NULL
+  usage_keep_days integer NOT NULL,
+  note_version_keep_days integer NOT NULL
 );
 -- Placeholders: `migrate` replaces every value from the configuration file.
-INSERT INTO settings VALUES (true, 2147483648, 104857600, 2, 2, 120, 5, 3600, 5, 300, 32, 3600, 30, 2);
+INSERT INTO settings VALUES (true, 2147483648, 104857600, 2, 2, 120, 5, 3600, 5, 300, 32, 3600, 30, 2, 30);
 
 -- ---- accounts and models
 
@@ -152,15 +153,66 @@ CREATE TABLE file_cleanup (
   queued_at timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE TABLE segment (                   -- what was read from each page
+-- A location has exactly one of the shapes in docs/contracts.md.
+CREATE FUNCTION is_count(n jsonb) RETURNS boolean LANGUAGE sql IMMUTABLE AS
+  $$ SELECT coalesce(jsonb_typeof(n) = 'number' AND n::text ~ '^[1-9][0-9]{0,8}$', false) $$;
+
+CREATE FUNCTION is_location(l jsonb) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE
+    WHEN jsonb_typeof(l) <> 'object' THEN false
+    WHEN l ? 'page' THEN l - 'page' = '{}' AND is_count(l -> 'page')
+    WHEN l ? 'slide' THEN l - 'slide' = '{}' AND is_count(l -> 'slide')
+    WHEN l ? 'heading' THEN l - 'heading' - 'paragraph' = '{}'
+      AND jsonb_typeof(l -> 'heading') IN ('string', 'null') AND is_count(l -> 'paragraph')
+    WHEN jsonb_typeof(l -> 'lines') = 'array' THEN l - 'lines' = '{}'
+      AND jsonb_array_length(l -> 'lines') = 2 AND is_count(l -> 'lines' -> 0)
+      AND is_count(l -> 'lines' -> 1) AND (l -> 'lines' -> 0) <= (l -> 'lines' -> 1)
+    ELSE false
+  END
+$$;
+
+-- Notes are versioned: saving writes a version, and a citation names the one it used.
+CREATE TABLE note (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  account_id uuid NOT NULL,
+  notebook_id uuid NOT NULL,
+  title text NOT NULL CHECK (title <> ''),
+  current_version uuid,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (notebook_id, account_id) REFERENCES notebook (id, account_id) ON DELETE CASCADE,
+  UNIQUE (id, notebook_id, account_id)
+);
+CREATE INDEX note_notebook ON note (account_id, notebook_id, created_at);
+
+CREATE TABLE note_version (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  account_id uuid NOT NULL,
+  notebook_id uuid NOT NULL,
+  note_id uuid NOT NULL,
+  number integer NOT NULL CHECK (number > 0),
+  body text NOT NULL,
+  -- Cut and embedded, so it can be searched.
+  ready boolean NOT NULL DEFAULT false,
+  error text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (note_id, notebook_id, account_id)
+    REFERENCES note (id, notebook_id, account_id) ON DELETE CASCADE,
+  UNIQUE (note_id, number),
+  UNIQUE (id, notebook_id, account_id)
+);
+ALTER TABLE note ADD FOREIGN KEY (current_version) REFERENCES note_version DEFERRABLE INITIALLY DEFERRED;
+
+CREATE TABLE segment (                   -- what was read from each unit of a file
   account_id uuid NOT NULL,
   notebook_id uuid NOT NULL,
   source_id uuid NOT NULL,
-  page integer NOT NULL CHECK (page > 0),
+  unit integer NOT NULL CHECK (unit > 0),          -- its order within the file
+  location jsonb NOT NULL CHECK (is_location(location)),
   method text NOT NULL CHECK (method IN ('text', 'flagged')),
   producer text NOT NULL,
   body text NOT NULL,
-  PRIMARY KEY (account_id, notebook_id, source_id, page),
+  PRIMARY KEY (account_id, notebook_id, source_id, unit),
   FOREIGN KEY (source_id, notebook_id, account_id)
     REFERENCES source (id, notebook_id, account_id) ON DELETE CASCADE
 );
@@ -169,17 +221,22 @@ CREATE TABLE chunk (                     -- how that text is cut for search
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   account_id uuid NOT NULL,
   notebook_id uuid NOT NULL,
-  source_id uuid NOT NULL,
+  source_id uuid,                        -- a passage is from a file or from a note version
+  note_version_id uuid,
   seq integer NOT NULL,
-  page integer NOT NULL,
+  location jsonb NOT NULL CHECK (is_location(location)),
   body text NOT NULL CHECK (body <> ''),
   search tsvector GENERATED ALWAYS AS (to_tsvector('english'::regconfig, body)) STORED,
   embedding vector,                      -- any size; only same-model vectors are compared
   embedding_model text,
   FOREIGN KEY (source_id, notebook_id, account_id)
     REFERENCES source (id, notebook_id, account_id) ON DELETE CASCADE,
+  FOREIGN KEY (note_version_id, notebook_id, account_id)
+    REFERENCES note_version (id, notebook_id, account_id) ON DELETE CASCADE,
+  CHECK (num_nonnulls(source_id, note_version_id) = 1),
   CHECK ((embedding IS NULL) = (embedding_model IS NULL)),
-  UNIQUE (account_id, notebook_id, source_id, seq)
+  UNIQUE (account_id, notebook_id, source_id, seq),
+  UNIQUE (note_version_id, seq)
 );
 
 CREATE TABLE conversation (
@@ -218,21 +275,27 @@ CREATE TABLE citation (
   message_id uuid NOT NULL,
   number integer NOT NULL CHECK (number > 0),
   source_id uuid,                        -- NULL once the file is deleted
+  note_version_id uuid,                  -- NULL once the note is deleted
   source_title text NOT NULL,
-  page integer NOT NULL,
+  location jsonb NOT NULL CHECK (is_location(location)),
+  CHECK (num_nonnulls(source_id, note_version_id) <= 1),
   PRIMARY KEY (message_id, number),
   FOREIGN KEY (message_id, notebook_id, account_id)
     REFERENCES message (id, notebook_id, account_id) ON DELETE CASCADE,
   FOREIGN KEY (source_id, notebook_id, account_id)
-    REFERENCES source (id, notebook_id, account_id) ON DELETE SET NULL (source_id)
+    REFERENCES source (id, notebook_id, account_id) ON DELETE SET NULL (source_id),
+  FOREIGN KEY (note_version_id, notebook_id, account_id)
+    REFERENCES note_version (id, notebook_id, account_id) ON DELETE SET NULL (note_version_id)
 );
 CREATE INDEX citation_source ON citation (source_id) WHERE source_id IS NOT NULL;
+CREATE INDEX citation_note ON citation (note_version_id) WHERE note_version_id IS NOT NULL;
 
 CREATE TABLE job (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   account_id uuid NOT NULL,
   notebook_id uuid NOT NULL,
-  source_id uuid NOT NULL,
+  source_id uuid,                        -- a job reads a file or a note version
+  note_version_id uuid,
   state text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'running', 'done', 'failed')),
   failures integer NOT NULL DEFAULT 0,
   waits integer NOT NULL DEFAULT 0,
@@ -247,8 +310,12 @@ CREATE TABLE job (
   error text,
   FOREIGN KEY (source_id, notebook_id, account_id)
     REFERENCES source (id, notebook_id, account_id) ON DELETE CASCADE,
+  FOREIGN KEY (note_version_id, notebook_id, account_id)
+    REFERENCES note_version (id, notebook_id, account_id) ON DELETE CASCADE,
+  CHECK (num_nonnulls(source_id, note_version_id) = 1),
   CHECK ((state = 'running') = (lease_hash IS NOT NULL AND lease_until IS NOT NULL))
 );
+CREATE INDEX job_note ON job (note_version_id) WHERE note_version_id IS NOT NULL;
 CREATE INDEX job_source ON job (source_id);
 CREATE INDEX job_open ON job (run_after) WHERE state IN ('queued', 'running');
 

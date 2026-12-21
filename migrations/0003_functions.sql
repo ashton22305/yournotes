@@ -40,8 +40,11 @@ CREATE TRIGGER account_blocked AFTER UPDATE OF blocked_at, deleted_at ON account
 -- Totals only: the admin dashboard never reads content.
 CREATE FUNCTION storage_used() RETURNS TABLE (account_id uuid, bytes bigint)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
-  SELECT s.account_id, sum(s.size_bytes)::bigint FROM public.source s
-  WHERE s.status <> 'uploading' GROUP BY s.account_id
+  SELECT held.account_id, sum(held.bytes)::bigint FROM (
+    SELECT s.account_id, s.size_bytes AS bytes FROM public.source s WHERE s.status <> 'uploading'
+    UNION ALL
+    SELECT v.account_id, octet_length(v.body) FROM public.note_version v
+  ) held GROUP BY held.account_id
 $$;
 
 -- ---- files
@@ -63,8 +66,11 @@ $$;
 
 CREATE FUNCTION used_by(p_account uuid) RETURNS bigint
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
-  SELECT coalesce(sum(size_bytes), 0)::bigint FROM public.source
-  WHERE account_id = p_account AND status <> 'uploading'
+  SELECT coalesce(sum(held.bytes), 0)::bigint FROM (
+    SELECT size_bytes AS bytes FROM public.source WHERE account_id = p_account AND status <> 'uploading'
+    UNION ALL
+    SELECT octet_length(body) FROM public.note_version WHERE account_id = p_account
+  ) held
 $$;
 
 CREATE FUNCTION start_upload(p_notebook uuid, p_title text, p_media_type text) RETURNS uuid
@@ -143,17 +149,107 @@ BEGIN
   DELETE FROM public.notebook WHERE id = p_notebook;
 END $$;
 
--- ---- citations: only to a ready file of this notebook, at a page it has; title from here
+-- ---- notes. The lock order is the same as for files: user_lock, notebook, job, note.
+
+-- Writes the next version, makes it current and queues its job. Jobs for versions it replaces that
+-- have not started are dropped.
+CREATE FUNCTION add_version(p_note uuid, p_body text, p_request text) RETURNS uuid
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE n public.note; version uuid; job_id uuid;
+BEGIN
+  SELECT * INTO n FROM public.note WHERE id = p_note;
+  IF public.used_by(n.account_id) + octet_length(p_body) > public.quota_of(n.account_id) THEN
+    RAISE EXCEPTION 'over quota' USING ERRCODE = 'YN003';
+  END IF;
+  DELETE FROM public.job WHERE state = 'queued'
+    AND note_version_id IN (SELECT id FROM public.note_version WHERE note_id = p_note);
+  INSERT INTO public.note_version (account_id, notebook_id, note_id, number, body)
+  SELECT n.account_id, n.notebook_id, n.id, coalesce(max(v.number), 0) + 1, p_body
+  FROM public.note_version v WHERE v.note_id = n.id
+  RETURNING id INTO version;
+  UPDATE public.note SET current_version = version, updated_at = now() WHERE id = n.id;
+  INSERT INTO public.job (account_id, notebook_id, note_version_id, request_id)
+  VALUES (n.account_id, n.notebook_id, version, p_request) RETURNING id INTO job_id;
+  RETURN job_id;
+END $$;
+
+CREATE FUNCTION create_note(p_notebook uuid, p_title text, p_body text, p_request text)
+RETURNS TABLE (note_id uuid, job_id uuid)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE uid uuid := public.caller();
+BEGIN
+  PERFORM 1 FROM public.user_lock WHERE account_id = uid FOR UPDATE;
+  PERFORM 1 FROM public.notebook WHERE id = p_notebook AND account_id = uid FOR KEY SHARE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'no such notebook' USING ERRCODE = 'YN007'; END IF;
+  INSERT INTO public.note (account_id, notebook_id, title) VALUES (uid, p_notebook, p_title)
+  RETURNING id INTO note_id;
+  job_id := public.add_version(note_id, p_body, p_request);
+  RETURN NEXT;
+END $$;
+
+-- A new version only when the text changed: NULL otherwise.
+CREATE FUNCTION save_note(p_note uuid, p_title text, p_body text, p_request text) RETURNS uuid
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE uid uuid := public.caller(); old text;
+BEGIN
+  PERFORM 1 FROM public.user_lock WHERE account_id = uid FOR UPDATE;
+  UPDATE public.note SET title = p_title, updated_at = now() WHERE id = p_note AND account_id = uid;
+  IF NOT FOUND THEN RAISE EXCEPTION 'no such note' USING ERRCODE = 'YN007'; END IF;
+  SELECT v.body INTO old FROM public.note_version v JOIN public.note n ON n.current_version = v.id
+  WHERE n.id = p_note;
+  IF old = p_body THEN RETURN NULL; END IF;
+  RETURN public.add_version(p_note, p_body, p_request);
+END $$;
+
+CREATE FUNCTION delete_note(p_note uuid) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE uid uuid := public.caller();
+BEGIN
+  PERFORM 1 FROM public.user_lock WHERE account_id = uid FOR UPDATE;
+  PERFORM 1 FROM public.job WHERE account_id = uid
+    AND note_version_id IN (SELECT id FROM public.note_version WHERE note_id = p_note)
+  ORDER BY id FOR UPDATE;
+  DELETE FROM public.note WHERE id = p_note AND account_id = uid;
+  IF NOT FOUND THEN RAISE EXCEPTION 'no such note' USING ERRCODE = 'YN007'; END IF;
+END $$;
+
+-- ---- citations: only to a ready file or a note version of this notebook, at a place it has;
+-- title from here
+
+CREATE FUNCTION location_within(cited jsonb, unit jsonb) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE
+    WHEN cited ? 'lines' THEN coalesce((cited -> 'lines' -> 0) >= (unit -> 'lines' -> 0)
+      AND (cited -> 'lines' -> 1) <= (unit -> 'lines' -> 1), false)
+    WHEN cited ? 'heading' THEN coalesce(cited -> 'heading' = unit -> 'heading', false)
+    ELSE cited = unit
+  END
+$$;
+
+CREATE FUNCTION cited_file(c citation) RETURNS text
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+  SELECT s.title FROM public.source s
+  WHERE s.id = c.source_id AND s.notebook_id = c.notebook_id AND s.account_id = c.account_id
+    AND s.status = 'ready'
+    AND EXISTS (SELECT 1 FROM public.segment g WHERE g.source_id = s.id
+                AND public.location_within(c.location, g.location))
+  FOR KEY SHARE OF s
+$$;
+
+CREATE FUNCTION cited_note(c citation) RETURNS text
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+  SELECT n.title FROM public.note_version v JOIN public.note n ON n.id = v.note_id
+  WHERE v.id = c.note_version_id AND v.notebook_id = c.notebook_id AND v.account_id = c.account_id
+    AND v.ready
+  FOR KEY SHARE OF v
+$$;
 
 CREATE FUNCTION citation_check() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE found text;
 BEGIN
-  SELECT s.title INTO found FROM public.source s
-  WHERE s.id = NEW.source_id AND s.notebook_id = NEW.notebook_id
-    AND s.account_id = NEW.account_id AND s.account_id = public.current_account()
-    AND s.status = 'ready' AND NEW.page BETWEEN 1 AND s.pages
-  FOR KEY SHARE;
+  IF NEW.account_id = public.current_account() THEN
+    found := coalesce(public.cited_file(NEW), public.cited_note(NEW));
+  END IF;
   IF found IS NULL THEN
     RAISE EXCEPTION 'cited file is gone or out of scope' USING ERRCODE = 'YN005';
   END IF;
@@ -180,6 +276,8 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $
   UPDATE public.source SET status = 'failed', error = p_reason
   WHERE id = (SELECT source_id FROM public.job WHERE id = p_job)
     AND status IN ('queued', 'processing');
+  UPDATE public.note_version SET error = p_reason
+  WHERE id = (SELECT note_version_id FROM public.job WHERE id = p_job);
   UPDATE public.job SET state = 'failed', error = p_reason, lease_hash = NULL, lease_until = NULL
   WHERE id = p_job;
 $$;
@@ -276,16 +374,41 @@ BEGIN
   WHERE id = j.source_id AND status IN ('queued', 'processing');
 END $$;
 
+-- A file is published once all of it is cut and embedded.
+CREATE FUNCTION publish_file(p_source uuid) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM public.chunk WHERE source_id = p_source)
+     OR EXISTS (SELECT 1 FROM public.chunk WHERE source_id = p_source AND embedding IS NULL)
+  THEN
+    RAISE EXCEPTION 'not fully ingested' USING ERRCODE = 'YN006';
+  END IF;
+  UPDATE public.source SET status = 'ready' WHERE id = p_source AND status = 'processing';
+END $$;
+
+-- A note version may be empty. Once it can be searched, the passages of older ones are not needed;
+-- their text is kept.
+CREATE FUNCTION publish_version(p_version uuid) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM public.chunk WHERE note_version_id = p_version AND embedding IS NULL) THEN
+    RAISE EXCEPTION 'not fully ingested' USING ERRCODE = 'YN006';
+  END IF;
+  UPDATE public.note_version SET ready = true, error = NULL WHERE id = p_version;
+  DELETE FROM public.chunk c USING public.note_version old, public.note_version new
+  WHERE new.id = p_version AND old.note_id = new.note_id AND old.number < new.number
+    AND c.note_version_id = old.id;
+END $$;
+
 CREATE FUNCTION ingest_publish() RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE j public.job := public.hold_lease();
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM public.chunk WHERE source_id = j.source_id)
-     OR EXISTS (SELECT 1 FROM public.chunk WHERE source_id = j.source_id AND embedding IS NULL)
-  THEN
-    RAISE EXCEPTION 'not fully ingested' USING ERRCODE = 'YN006';
+  IF j.source_id IS NOT NULL THEN
+    PERFORM public.publish_file(j.source_id);
+  ELSE
+    PERFORM public.publish_version(j.note_version_id);
   END IF;
-  UPDATE public.source SET status = 'ready' WHERE id = j.source_id AND status = 'processing';
   UPDATE public.job SET state = 'done', lease_hash = NULL, lease_until = NULL WHERE id = j.id;
 END $$;
 
@@ -297,6 +420,14 @@ BEGIN
 END $$;
 
 -- ---- maintenance (the worker role, without a lease)
+
+-- Replaced note versions that no saved answer cites, after some days.
+CREATE FUNCTION sweep_versions(p_days integer) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+  DELETE FROM public.note_version v WHERE v.created_at < now() - make_interval(days => p_days)
+    AND NOT EXISTS (SELECT 1 FROM public.note n WHERE n.current_version = v.id)
+    AND NOT EXISTS (SELECT 1 FROM public.citation c WHERE c.note_version_id = v.id)
+$$;
 
 -- Uploads with no activity for a while, accounts deleted long enough ago, expired sessions and
 -- old usage records. How long is in settings.
@@ -311,6 +442,7 @@ BEGIN
   DELETE FROM public.account WHERE deleted_at < now() - make_interval(days => cfg.deletion_days);
   DELETE FROM public.session WHERE expires_at < now();
   DELETE FROM public.shared_usage WHERE used_at < now() - make_interval(days => cfg.usage_keep_days);
+  PERFORM public.sweep_versions(cfg.note_version_keep_days);
 END $$;
 
 -- Jobs whose queue message may have been lost.
@@ -323,7 +455,8 @@ $$;
 GRANT EXECUTE ON FUNCTION caller() TO api, worker, gateway;
 GRANT EXECUTE ON FUNCTION storage_used() TO admin;
 GRANT EXECUTE ON FUNCTION start_upload(uuid, text, text),
-  finish_upload(uuid, bytea, bigint, text), delete_source(uuid), delete_notebook(uuid) TO api;
+  finish_upload(uuid, bytea, bigint, text), delete_source(uuid), delete_notebook(uuid),
+  create_note(uuid, text, text, text), save_note(uuid, text, text, text), delete_note(uuid) TO api;
 GRANT EXECUTE ON FUNCTION claim_job(), hold_lease(), renew_lease(), release_job(text),
   ingest_start(), ingest_publish(), ingest_fail(text), sweep(), waiting_jobs() TO worker;
 

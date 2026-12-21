@@ -5,8 +5,9 @@
 use crate::config::Limits;
 use crate::db;
 use crate::error::{Dependency, Error, Result};
-use crate::grounding::{self, Draft, Material, Passage, Refusal, Rules, VerifiedAnswer};
+use crate::grounding::{self, Doc, Draft, Material, Passage, Refusal, Rules, VerifiedAnswer};
 use crate::llm::{Chat, ChatRequest, Embedder, estimate_tokens, parse_reply, vector_text};
+use crate::location::Location;
 use serde::Serialize;
 use serde_json::json;
 use sqlx::PgPool;
@@ -41,15 +42,22 @@ pub struct Search<'a> {
 #[derive(Clone, sqlx::FromRow)]
 struct Found {
     id: Uuid,
-    source_id: Uuid,
+    /// The file or note version it is from.
+    doc: Uuid,
+    note: bool,
     title: String,
     seq: i32,
-    page: i32,
+    location: sqlx::types::Json<Location>,
     body: String,
 }
 
-const SELECT: &str = "SELECT c.id, c.source_id, s.title, c.seq, c.page, c.body,";
-const FROM: &str = "FROM chunk c JOIN source s ON s.id = c.source_id WHERE c.notebook_id = $1 AND s.status = 'ready'";
+const SELECT: &str = "SELECT c.id, coalesce(c.source_id, c.note_version_id) AS doc,
+    c.note_version_id IS NOT NULL AS note, coalesce(s.title, n.title) AS title, c.seq, c.location, c.body,";
+/// Only ready files and the current version of each note.
+const JOINS: &str = "FROM chunk c LEFT JOIN source s ON s.id = c.source_id AND s.status = 'ready'
+    LEFT JOIN note_version v ON v.id = c.note_version_id AND v.ready
+    LEFT JOIN note n ON n.current_version = v.id";
+const IN_NOTEBOOK: &str = "c.notebook_id = $1 AND (s.id IS NOT NULL OR n.id IS NOT NULL)";
 
 /// Words of the question joined with OR: requiring every word loses good matches.
 fn or_query(text: &str, terms: usize) -> String {
@@ -71,13 +79,12 @@ fn fuse(lists: [&[Found]; 2], rrf_k: f64) -> Vec<Found> {
     out.into_iter().map(|(_, f)| f).collect()
 }
 
-const KEYWORD_SCORE: &str = "ts_rank_cd(c.search, q)::float8 AS score
-    FROM chunk c JOIN source s ON s.id = c.source_id, websearch_to_tsquery('english', $2) q
-    WHERE c.notebook_id = $1 AND s.status = 'ready' AND c.search @@ q
-    ORDER BY score DESC, c.id LIMIT $3";
+const KEYWORD_SCORE: &str = "ts_rank_cd(c.search, q)::float8 AS score";
+const KEYWORD_ORDER: &str = "AND c.search @@ q ORDER BY score DESC, c.id LIMIT $3";
 
 async fn keyword_hits(tx: &mut db::Tx, search: &Search<'_>, notebook: Uuid, query: &str) -> Result<Vec<Found>> {
-    let sql = sqlx::AssertSqlSafe(format!("{SELECT} {KEYWORD_SCORE}"));
+    let from = format!("{JOINS}, websearch_to_tsquery('english', $2) q WHERE {IN_NOTEBOOK}");
+    let sql = sqlx::AssertSqlSafe(format!("{SELECT} {KEYWORD_SCORE} {from} {KEYWORD_ORDER}"));
     let terms = or_query(query, search.limits.keyword_terms);
     let found = sqlx::query_as(sql).bind(notebook).bind(terms).bind(search.limits.search_candidates);
     Ok(found.fetch_all(&mut **tx).await?)
@@ -91,7 +98,8 @@ const MEANING_ORDER: &str =
     "AND c.embedding_model = $2 AND vector_dims(c.embedding) = $4 ORDER BY score DESC NULLS LAST, c.id LIMIT $5";
 
 async fn meaning_hits(tx: &mut db::Tx, search: &Search<'_>, notebook: Uuid, vector: &[f32]) -> Result<Vec<Found>> {
-    let sql = sqlx::AssertSqlSafe(format!("{SELECT} {MEANING_SCORE} {FROM} {MEANING_ORDER}"));
+    let from = format!("{JOINS} WHERE {IN_NOTEBOOK}");
+    let sql = sqlx::AssertSqlSafe(format!("{SELECT} {MEANING_SCORE} {from} {MEANING_ORDER}"));
     let found = sqlx::query_as(sql).bind(notebook).bind(&search.embedder.model).bind(vector_text(vector));
     Ok(found.bind(vector.len() as i32).bind(search.limits.search_candidates).fetch_all(&mut **tx).await?)
 }
@@ -109,19 +117,18 @@ fn within_budget(ranked: Vec<Found>, keep: usize, budget: usize) -> Vec<Found> {
     kept
 }
 
-async fn neighbours(tx: &mut db::Tx, notebook: Uuid, source: Uuid, seq: i32) -> Result<Vec<Found>> {
-    let sql = sqlx::AssertSqlSafe(format!(
-        "{SELECT} 0::float8 AS score {FROM} AND c.source_id = $2 AND c.seq IN ($3 - 1, $3 + 1) ORDER BY c.seq"
-    ));
-    Ok(sqlx::query_as(sql).bind(notebook).bind(source).bind(seq).fetch_all(&mut **tx).await?)
+async fn neighbours(tx: &mut db::Tx, notebook: Uuid, doc: Uuid, seq: i32) -> Result<Vec<Found>> {
+    let around = "coalesce(c.source_id, c.note_version_id) = $2 AND c.seq IN ($3 - 1, $3 + 1) ORDER BY c.seq";
+    let sql = sqlx::AssertSqlSafe(format!("{SELECT} 0::float8 AS score {JOINS} WHERE {IN_NOTEBOOK} AND {around}"));
+    Ok(sqlx::query_as(sql).bind(notebook).bind(doc).bind(seq).fetch_all(&mut **tx).await?)
 }
 
 /// Then the passages either side, while there is room.
 async fn add_neighbours(tx: &mut db::Tx, notebook: Uuid, kept: &mut Vec<Found>, budget: usize) -> Result<()> {
     let mut used: usize = kept.iter().map(|f| estimate_tokens(&f.body)).sum();
-    let primaries: Vec<(Uuid, i32)> = kept.iter().map(|f| (f.source_id, f.seq)).collect();
-    for (source, seq) in primaries {
-        for found in neighbours(tx, notebook, source, seq).await? {
+    let primaries: Vec<(Uuid, i32)> = kept.iter().map(|f| (f.doc, f.seq)).collect();
+    for (doc, seq) in primaries {
+        for found in neighbours(tx, notebook, doc, seq).await? {
             let size = estimate_tokens(&found.body);
             if used + size <= budget && !kept.iter().any(|k| k.id == found.id) {
                 used += size;
@@ -151,10 +158,12 @@ pub async fn retrieve(
     let ranked = fuse([&keyword, &semantic], search.limits.rrf_k);
     let mut kept = within_budget(ranked, search.limits.search_keep, budget);
     add_neighbours(&mut tx, notebook, &mut kept, budget).await?;
-    Ok(kept
-        .into_iter()
-        .map(|f| Passage { source_id: f.source_id, title: f.title, page: f.page, text: f.body })
-        .collect())
+    Ok(kept.into_iter().map(passage).collect())
+}
+
+fn passage(f: Found) -> Passage {
+    let doc = if f.note { Doc::Note(f.doc) } else { Doc::File(f.doc) };
+    Passage { doc, title: f.title, location: f.location.0, text: f.body }
 }
 
 const DRAFT: &str = "Answer a student's question using only the passages from their own files. Each \
@@ -185,7 +194,7 @@ fn passage_budget(limits: &Limits, rules: &Rules, question: &Question<'_>, conte
 fn draft_request(question: &Question<'_>, passages: &[Passage], max_tokens: u32) -> ChatRequest {
     let numbered = passages.iter().enumerate();
     let shown: Vec<_> = numbered
-        .map(|(i, p)| json!({"id": format!("E{}", i + 1), "file": p.title, "page": p.page, "text": p.text}))
+        .map(|(i, p)| json!({"id": format!("E{}", i + 1), "file": p.title, "location": p.location, "text": p.text}))
         .collect();
     let body = json!({"conversation": question.history, "question": question.text, "passages": shown});
     ChatRequest::new(DRAFT, body.to_string(), max_tokens, Some(grounding::draft_schema()))

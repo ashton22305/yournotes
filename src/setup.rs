@@ -17,7 +17,8 @@ async fn set_password(db: &PgPool, role: &str, password: &str) -> Result<()> {
 const APPLY_LIMITS: &str = "UPDATE settings SET default_quota_bytes = $1, max_file_bytes = $2, uploads_per_user = $3,
     jobs_per_user = $4, lease_seconds = $5, max_job_failures = $6, admin_recent_seconds = $7,
     backoff_base_seconds = $8, backoff_max_seconds = $9, claim_candidates = $10,
-    upload_abandon_seconds = $11, deletion_days = $12, usage_keep_days = $13";
+    upload_abandon_seconds = $11, deletion_days = $12, usage_keep_days = $13,
+    note_version_keep_days = $14";
 
 async fn apply_limits(db: &PgPool, limits: &Limits) -> Result<()> {
     sqlx::query(APPLY_LIMITS)
@@ -34,6 +35,7 @@ async fn apply_limits(db: &PgPool, limits: &Limits) -> Result<()> {
         .bind(limits.upload_abandon_seconds)
         .bind(limits.deletion_days)
         .bind(limits.usage_keep_days)
+        .bind(limits.note_version_keep_days)
         .execute(db)
         .await?;
     Ok(())

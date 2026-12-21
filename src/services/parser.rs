@@ -2,7 +2,8 @@
 //! a child process with memory and time limits, so a bad file cannot take the service down.
 
 use crate::error::{Error, Result};
-use crate::parsing::{Page, Parsed};
+use crate::location::{Location, Unit};
+use crate::parsing::Parsed;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -121,7 +122,7 @@ fn has_large_image(page: &PdfPage, image_percent: f32) -> bool {
     page.objects().iter().any(|object| object.as_image_object().is_some() && large(&object))
 }
 
-fn read_page(page: &PdfPage, flags: Flags) -> Page {
+fn read_page(number: u32, page: &PdfPage, flags: Flags) -> Unit {
     let raw = page.text().map(|t| t.all()).unwrap_or_default();
     // NUL cannot be stored, and \r\n is one line break.
     let text = raw.replace('\0', "").replace("\r\n", "\n").replace('\r', "\n");
@@ -129,7 +130,7 @@ fn read_page(page: &PdfPage, flags: Flags) -> Page {
     let unreadable = text.chars().filter(|&c| c == '\u{fffd}' || ('\u{e000}'..='\u{f8ff}').contains(&c)).count();
     let few = chars < flags.min_chars || unreadable * 100 > chars * flags.unreadable_percent;
     let flagged = few || has_large_image(page, flags.image_percent);
-    Page { text, flagged }
+    Unit { location: Location::Page { page: number }, text, flagged }
 }
 
 /// Runs in the child. `Err` is a reason about the file, in a student's words.
@@ -144,16 +145,16 @@ pub fn read_pdf(
     if document.pages().len() as u32 > max_pages {
         return Err(format!("This PDF has more than {max_pages} pages."));
     }
-    let (mut pages, mut total) = (vec![], 0u64);
-    for page in document.pages().iter() {
-        let page = read_page(&page, flags);
+    let (mut units, mut total) = (vec![], 0u64);
+    for (number, page) in (1..).zip(document.pages().iter()) {
+        let page = read_page(number, &page, flags);
         total += page.text.len() as u64;
         if total > max_text_bytes {
             return Err("This PDF holds too much text.".to_owned());
         }
-        pages.push(page);
+        units.push(page);
     }
-    Ok(Parsed { producer: "pdfium".into(), pages })
+    Ok(Parsed { producer: "pdfium".into(), units })
 }
 
 #[cfg(test)]
@@ -193,7 +194,7 @@ mod tests {
 
     #[test]
     fn the_childs_answer_is_read_or_blamed_on_the_file() {
-        let good = serde_json::to_string(&Ok::<_, String>(Parsed { producer: "p".into(), pages: Vec::new() })).unwrap();
+        let good = serde_json::to_string(&Ok::<_, String>(Parsed { producer: "p".into(), units: Vec::new() })).unwrap();
         assert_eq!(answer_of(&output(0, &good)).unwrap().producer, "p");
         let reason = serde_json::to_string(&Err::<Parsed, _>("too many pages".to_owned())).unwrap();
         assert_eq!(answer_of(&output(0, &reason)).err().unwrap().code, Code::Invalid);

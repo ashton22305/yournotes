@@ -8,6 +8,11 @@ pub struct Limits {
     pub max_file_mb: u64,
     pub max_pages: u32,
     pub max_text_mb: u64,
+    pub max_text_file_mb: u64,
+    pub text_unit_lines: usize,
+    pub max_note_chars: usize,
+    pub note_body_kb: usize,
+    pub note_version_keep_days: i32,
     pub storage_per_user_gb: u64,
     pub uploads_per_user: i32,
     pub jobs_per_user: i32,
@@ -193,6 +198,14 @@ impl Limits {
 
     pub fn upload_block_bytes(&self) -> usize {
         self.upload_block_mb * 1024 * 1024
+    }
+
+    pub fn note_body_bytes(&self) -> usize {
+        self.note_body_kb * 1024
+    }
+
+    pub fn max_text_file_bytes(&self) -> u64 {
+        self.max_text_file_mb * 1024 * 1024
     }
 
     pub fn model_reply_max_bytes(&self) -> usize {
