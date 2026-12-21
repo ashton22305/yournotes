@@ -932,8 +932,12 @@ wrong. Decided, to be built after the second pass merges and before quizzes:
 - **Phone layout:** on every screen, no sideways scroll at 320px and touch targets of at least 44px.
 - **Browsers:** Chromium, Firefox and WebKit.
 
-Screenshots are not compared. Whether the web code gets a coverage floor, as the Rust does, is not
-decided.
+- **Coverage:** the web code gets the same floor as the Rust, at least 85% of lines and 90% of
+  functions.
+
+Screenshots are not compared.
+
+The Rust floor also loses its exception: the start-up code in `src/bin` will count towards it.
 
 ## 18. Build order
 
