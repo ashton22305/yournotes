@@ -4,12 +4,13 @@
 
 use crate::config::Limits;
 use crate::error::{Dependency, Error, Result};
-use crate::grounding::{self, DraftCitation, Passage, Place, Rules};
+use crate::grounding::{self, Doc, DraftCitation, Passage, Place, Rules};
 use crate::llm::{Chat, ChatRequest, estimate_tokens, parse_reply};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashSet;
 use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 
 /// The numbers of quiz making, from the configuration.
@@ -67,7 +68,8 @@ pub struct Material<'a> {
 }
 
 /// How far making a quiz has got: kept, so that a job that stops resumes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct State {
     /// The first pass over the material, or the one that tops it up.
     pub pass: usize,
@@ -75,11 +77,24 @@ pub struct State {
     pub count: usize,
     /// How many of this pass's calls are done.
     pub next: usize,
+    /// A fingerprint of the calls this pass was planned as.
+    plan: u64,
+    /// The next call's draft, paid for and not yet checked.
+    draft: Option<Vec<Drafted>>,
 }
 
-/// Where each call's questions go, together with how far they bring the quiz.
+impl State {
+    /// Material that has changed plans other calls, so the pass starts again.
+    fn fit(&mut self, plan: u64) {
+        if self.plan != plan {
+            *self = Self { pass: self.pass, count: self.count, plan, ..Self::default() };
+        }
+    }
+}
+
+/// Where each call's yield goes, together with how far it brings the quiz.
 pub trait Store {
-    fn save(&mut self, questions: &[Question], state: State) -> impl Future<Output = Result<()>> + Send;
+    fn save(&mut self, questions: &[Question], state: &State) -> impl Future<Output = Result<()>> + Send;
 }
 
 #[derive(Deserialize)]
@@ -87,7 +102,7 @@ struct Draft {
     questions: Vec<Drafted>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Drafted {
     question: String,
     options: Vec<String>,
@@ -236,6 +251,19 @@ fn sections(material: &Material<'_>, count: usize, settings: &Settings) -> Vec<S
     planned.into_iter().map(section).filter(|s| !s.passages.is_empty()).collect()
 }
 
+/// Tells whether calls planned now are those planned before.
+fn fingerprint(sections: &[Section]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for section in sections {
+        section.wanted.hash(&mut hasher);
+        for p in &section.passages {
+            let (Doc::File(id) | Doc::Note(id)) = p.doc;
+            (id, &p.title, &p.text).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 fn shown(passages: &[Passage]) -> Vec<serde_json::Value> {
     let one = |(i, p): (usize, &Passage)| json!({"id": format!("E{}", i + 1), "file": p.title, "text": p.text});
     passages.iter().enumerate().map(one).collect()
@@ -342,11 +370,16 @@ impl<C: Chat> Maker<'_, C> {
         Ok(coded)
     }
 
-    /// The section's checked questions that are not already asked, which `asked` then holds too.
-    async fn ask_of(&self, section: &Section, asked: &mut Vec<String>) -> Result<Vec<Question>> {
-        let coded = self.drafted(section, asked).await?;
+    /// The drafted questions that pass the check and are not already asked, which `asked` then
+    /// holds too.
+    async fn checked(
+        &self,
+        section: &Section,
+        drafted: Vec<Drafted>,
+        asked: &mut Vec<String>,
+    ) -> Result<Vec<Question>> {
         let mut kept = vec![];
-        for q in verified(self.model, section, coded, self.settings.rules.verify_max_tokens).await? {
+        for q in verified(self.model, section, drafted, self.settings.rules.verify_max_tokens).await? {
             let share = self.settings.duplicate_share;
             if !asked.iter().any(|old| same_question(old, &q.question, share)) {
                 asked.push(q.question.clone());
@@ -354,6 +387,19 @@ impl<C: Chat> Maker<'_, C> {
             }
         }
         Ok(kept)
+    }
+
+    /// One call's questions. The draft is saved before it is checked, so that a check that has to
+    /// wait does not buy it again.
+    async fn part<S: Store>(&self, section: &Section, making: &mut Making, store: &mut S) -> Result<()> {
+        if making.state.draft.is_none() {
+            making.state.draft = Some(self.drafted(section, &making.asked).await?);
+            store.save(&[], &making.state).await?;
+        }
+        let drafted = making.state.draft.take().unwrap_or_default();
+        let questions = self.checked(section, drafted, &mut making.asked).await?;
+        making.state.next += 1;
+        store.save(&questions, &making.state).await
     }
 }
 
@@ -365,10 +411,10 @@ pub struct Making {
 }
 
 /// The pass that follows, or none: one pass over the material, and one more for what it missed.
-fn following(state: State, requested: usize, have: usize) -> Option<State> {
+fn following(state: &State, requested: usize, have: usize) -> Option<State> {
     let missing = requested.saturating_sub(have);
-    let next = State { pass: state.pass + usize::from(state.count > 0), count: missing, next: 0 };
-    (next.pass < 2 && missing > 0).then_some(next)
+    let pass = state.pass + usize::from(state.count > 0);
+    (pass < 2 && missing > 0).then(|| State { pass, count: missing, ..State::default() })
 }
 
 /// Makes the calls still to be made, saving what each yields, until there are enough questions, no
@@ -383,14 +429,13 @@ pub async fn make<C: Chat, S: Store>(
     let maker = Maker { model, settings };
     while Instant::now() < material.expires && making.asked.len() < making.requested {
         let parts = sections(material, making.state.count, settings);
+        making.state.fit(fingerprint(&parts));
         let Some(section) = parts.get(making.state.next) else {
-            let Some(next) = following(making.state, making.requested, making.asked.len()) else { break };
+            let Some(next) = following(&making.state, making.requested, making.asked.len()) else { break };
             making.state = next;
             continue;
         };
-        let questions = maker.ask_of(section, &mut making.asked).await?;
-        making.state.next += 1;
-        store.save(&questions, making.state).await?;
+        maker.part(section, &mut making, store).await?;
     }
     Ok(())
 }
@@ -477,7 +522,7 @@ mod tests {
     struct Saved(Vec<Question>, Vec<State>);
 
     impl Store for Saved {
-        async fn save(&mut self, questions: &[Question], state: State) -> Result<()> {
+        async fn save(&mut self, questions: &[Question], state: &State) -> Result<()> {
             let copy = |q: &Question| Question {
                 text: q.text.clone(),
                 options: q.options.clone(),
@@ -485,7 +530,7 @@ mod tests {
                 citations: q.citations.clone(),
             };
             self.0.extend(questions.iter().map(copy));
-            self.1.push(state);
+            self.1.push(state.clone());
             Ok(())
         }
     }
@@ -657,10 +702,11 @@ mod tests {
         let mut saved = Saved::default();
         let failed = make(&model, &settings(), &material(&passages), fresh(2), &mut saved).await;
         assert!(failed.is_err());
-        assert_eq!((saved.0.len(), saved.1.clone()), (1, vec![State { pass: 0, count: 2, next: 1 }]));
+        let done = saved.1.last().unwrap().clone();
+        assert_eq!((saved.0.len(), done.pass, done.count, done.next, &done.draft), (1, 0, 2, 1, &None));
 
         let model = Script::new(&[draft(&[question("What releases energy?", "E1", SECOND)]), agree(1)]);
-        let making = Making { requested: 2, state: saved.1[0], asked: vec!["How many phases?".into()] };
+        let making = Making { requested: 2, state: done, asked: vec!["How many phases?".into()] };
         make(&model, &settings(), &material(&passages), making, &mut saved).await.unwrap();
         assert_eq!(saved.0.len(), 2);
         assert_eq!(model.asked()[0]["passages"][0]["text"], SECOND);
@@ -676,14 +722,49 @@ mod tests {
         assert!(model.asked().is_empty());
     }
 
+    /// A run whose check never comes: what it saved.
+    async fn drafted_only(passages: &[Passage]) -> State {
+        let drafted = draft(&[question("How many phases?", "E1", FIRST)]);
+        let model = Script::new(&[drafted, "no".into(), "no".into()]);
+        let mut saved = Saved::default();
+        assert!(make(&model, &settings(), &material(passages), fresh(1), &mut saved).await.is_err());
+        saved.1.pop().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_draft_is_checked_later_without_being_bought_again() {
+        let passages = lecture();
+        let state = drafted_only(&passages).await;
+        // As it comes back from the database.
+        let state: State = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        let model = Script::new(&[agree(1)]);
+        let mut saved = Saved::default();
+        let making = Making { requested: 1, state, asked: vec![] };
+        make(&model, &settings(), &material(&passages), making, &mut saved).await.unwrap();
+        assert_eq!((saved.0.len(), model.asked().len()), (1, 1));
+        assert!(model.asked()[0].get("questions").is_some(), "the check only");
+    }
+
+    #[tokio::test]
+    async fn changed_material_starts_the_pass_again() {
+        let state = drafted_only(&lecture()).await;
+        let changed = vec![passage(1, 1, FIRST), passage(1, 2, "The nucleus holds the genes.")];
+        let model = Script::new(&[draft(&[question("How many phases?", "E1", FIRST)]), agree(1)]);
+        let mut saved = Saved::default();
+        // As if an earlier call of the pass was done.
+        let making = Making { requested: 1, state: State { next: 1, ..state }, asked: vec![] };
+        make(&model, &settings(), &material(&changed), making, &mut saved).await.unwrap();
+        assert_eq!((saved.0.len(), model.asked().len()), (1, 2), "drafted afresh, from the first part");
+        assert_eq!(saved.1.last().unwrap().next, 1);
+    }
+
     #[test]
     fn there_is_one_pass_and_one_top_up() {
-        let start = State::default();
-        let first = State { pass: 0, count: 5, next: 0 };
-        assert_eq!(following(start, 5, 0), Some(first));
-        assert_eq!(following(State { next: 2, ..first }, 5, 3), Some(State { pass: 1, count: 2, next: 0 }));
-        assert_eq!(following(State { pass: 1, count: 2, next: 1 }, 5, 4), None);
-        assert_eq!(following(State { next: 2, ..first }, 5, 5), None);
+        let at = |pass, count, next| State { pass, count, next, ..State::default() };
+        assert_eq!(following(&at(0, 0, 0), 5, 0), Some(at(0, 5, 0)));
+        assert_eq!(following(&at(0, 5, 2), 5, 3), Some(at(1, 2, 0)));
+        assert_eq!(following(&at(1, 2, 1), 5, 4), None);
+        assert_eq!(following(&at(0, 5, 2), 5, 5), None);
     }
 
     #[tokio::test]
