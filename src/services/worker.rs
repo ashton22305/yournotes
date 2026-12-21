@@ -1,11 +1,13 @@
 //! Turns uploaded files and saved notes into searchable text. It reaches only the file or note
 //! version named by the job it holds.
 
+use super::model_client::GatewayModel;
 use crate::config::Limits;
 use crate::db;
 use crate::error::{Code, Error, Result};
-use crate::llm::{Embedder, vector_text};
+use crate::llm::{Embedder, TIMED_OUT, vector_text};
 use crate::location::{Location, Unit};
+use crate::log::{job as log_job, job_error as log_error};
 use crate::parsing;
 use crate::storage::{Blobs, Queue};
 use crate::web::Shutdown;
@@ -19,6 +21,7 @@ pub struct Worker {
     pub queue: Queue,
     pub embedder: Embedder,
     pub parser_url: String,
+    pub gateway_url: String,
     pub http: reqwest::Client,
     pub limits: Limits,
 }
@@ -28,15 +31,33 @@ pub fn parse_timeout(limits: &Limits) -> Duration {
     Duration::from_secs(limits.parse_seconds + limits.parser_grace_seconds)
 }
 
+/// How long the worker waits for the gateway: for a free slot, then the model call itself.
+pub fn job_call_timeout(limits: &Limits) -> Duration {
+    Duration::from_secs(limits.job_model_call_seconds + limits.model_wait_seconds)
+}
+
 pub fn renew_every(limits: &Limits) -> Duration {
     Duration::from_secs(limits.job_renew_seconds)
 }
 
-/// What a job reads: an uploaded file, or a version of a note.
+/// What a job reads: an uploaded file, or a version of a note. Or the quiz it makes.
 #[derive(Clone, Copy)]
 struct Subject {
     id: Uuid,
     note: bool,
+    quiz: bool,
+}
+
+/// The id under the name logs give its kind.
+impl From<Subject> for (&'static str, Uuid) {
+    fn from(subject: Subject) -> Self {
+        let name = match (subject.note, subject.quiz) {
+            (true, _) => "note_version_id",
+            (_, true) => "quiz_id",
+            _ => "file_id",
+        };
+        (name, subject.id)
+    }
 }
 
 /// The account and notebook it belongs to.
@@ -46,21 +67,8 @@ struct Owner {
     subject: Subject,
 }
 
-fn log_job(event: &str, subject: Subject, job: Uuid, code: Option<Code>) {
-    let id_as = |note: bool| (subject.note == note).then_some(subject.id);
-    let fields =
-        serde_json::json!({"file_id": id_as(false), "note_version_id": id_as(true), "job_id": job, "error_code": code});
-    crate::log::info(event, fields);
-}
-
-fn log_error(subject: Subject, detail: &str) {
-    let id_as = |note: bool| (subject.note == note).then_some(subject.id);
-    let fields = serde_json::json!({"file_id": id_as(false), "note_version_id": id_as(true), "detail": detail});
-    crate::log::error("job_error", fields);
-}
-
-const FIND_JOB: &str =
-    "SELECT coalesce(source_id, note_version_id), note_version_id IS NOT NULL, request_id FROM job WHERE id = $1";
+const FIND_JOB: &str = "SELECT coalesce(source_id, note_version_id, quiz_id), note_version_id IS NOT NULL,
+    quiz_id IS NOT NULL, request_id FROM job WHERE id = $1";
 const INSERT_SEGMENT: &str =
     "INSERT INTO segment (account_id, notebook_id, source_id, unit, location, method, producer, body)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
@@ -77,17 +85,27 @@ const COUNT_EMBEDDED: &str = "UPDATE job SET chunks_embedded = (SELECT count(*) 
 impl Worker {
     /// Claims and runs one job. False when there is nothing to do.
     pub async fn run_one(&self, stop: &Shutdown) -> Result<bool> {
-        let claimed: Option<(String, Uuid)> =
-            sqlx::query_as("SELECT lease, job_id FROM claim_job()").fetch_optional(&self.db).await?;
+        self.run_next(None, stop).await
+    }
+
+    /// As `run_one`, taking only quizzes or only files and notes when `quizzes` says which.
+    async fn run_next(&self, quizzes: Option<bool>, stop: &Shutdown) -> Result<bool> {
+        let claim = sqlx::query_as("SELECT lease, job_id FROM claim_job($1)").bind(quizzes);
+        let claimed: Option<(String, Uuid)> = claim.fetch_optional(&self.db).await?;
         let Some((lease, job)) = claimed else {
             return Ok(false);
         };
         let mut tx = db::as_lease(&self.db, &lease).await?;
-        let found: (Uuid, bool, String) = sqlx::query_as(FIND_JOB).bind(job).fetch_one(&mut *tx).await?;
+        let found: (Uuid, bool, bool, String) = sqlx::query_as(FIND_JOB).bind(job).fetch_one(&mut *tx).await?;
         drop(tx);
-        let (subject, request_id) = (Subject { id: found.0, note: found.1 }, found.2);
+        let (subject, request_id) = (Subject { id: found.0, note: found.1, quiz: found.2 }, found.3);
         crate::log::REQUEST_ID.scope(request_id, self.run(&lease, job, subject, stop)).await;
         Ok(true)
+    }
+
+    /// The model the leased job was queued with, through the gateway, within its owner's limits.
+    pub fn model(&self, lease: &str) -> GatewayModel {
+        GatewayModel::for_job(self.http.clone(), &self.gateway_url, lease, job_call_timeout(&self.limits))
     }
 
     async fn run(&self, lease: &str, job: Uuid, subject: Subject, stop: &Shutdown) {
@@ -110,7 +128,7 @@ impl Worker {
     /// Runs the job while its lease is kept. None when told to stop, with the job released.
     async fn supervised(&self, lease: &str, subject: Subject, stop: &Shutdown) -> Option<Result<()>> {
         let result = tokio::select! {
-            r = self.ingest(lease, subject) => r,
+            r = self.work(lease, subject) => r,
             () = self.keep_lease(lease) => Err(Error::lease_lost()),
             () = stop.wait() => {
                 self.call(lease, "SELECT release_job('shutdown')").await.ok();
@@ -118,6 +136,17 @@ impl Worker {
             }
         };
         Some(result)
+    }
+
+    async fn work(&self, lease: &str, subject: Subject) -> Result<()> {
+        if !subject.quiz {
+            return self.ingest(lease, subject).await;
+        }
+        // A model that is gone or was never chosen will not come back for this quiz.
+        self.make_quiz(lease).await.map_err(|e| match e.code {
+            Code::Conflict => Error::invalid(e.message),
+            _ => e,
+        })
     }
 
     async fn keep_lease(&self, lease: &str) {
@@ -136,11 +165,24 @@ impl Worker {
             Code::LeaseLost => Ok(()), // Someone else's now; write nothing.
             // About the file: final, in the student's words.
             Code::Invalid => self.fail(lease, &outcome.message).await,
-            // An offline dependency never fails the job.
-            Code::Unavailable => self.call(lease, "SELECT release_job('waiting')").await,
+            // A call that was sent and ran out of time may have been paid for, so it is counted:
+            // material a model cannot get through in time is not tried for ever.
+            Code::Unavailable if outcome.message == TIMED_OUT => self.call(lease, "SELECT release_job('failed')").await,
+            // An offline dependency never fails the job, nor does its owner's limit running out, which
+            // is not asked about again before the time it gave.
+            Code::RateLimited if outcome.retry_at.is_some() => self.wait_until(lease, outcome).await,
+            Code::Unavailable | Code::RateLimited => self.call(lease, "SELECT release_job('waiting')").await,
             _ => self.call(lease, "SELECT release_job('failed')").await,
         };
         settled.err().map_or(outcome.code, |e| e.code)
+    }
+
+    async fn wait_until(&self, lease: &str, limit: &Error) -> Result<()> {
+        let mut tx = db::as_lease(&self.db, lease).await?;
+        let release = sqlx::query("SELECT release_until($1::timestamptz, $2)").bind(&limit.retry_at);
+        release.bind(self.limits.quiz_deadline_seconds as i64).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn call(&self, lease: &str, sql: &'static str) -> Result<()> {
@@ -283,20 +325,28 @@ impl Worker {
     }
 
     /// Woken by queue messages, but what to do always comes from the database. With `drain`, runs
-    /// until there is nothing left and returns (a job started by the queue, as on Azure).
+    /// until there is nothing left and returns (a job started by the queue, as on Azure). Quizzes are
+    /// made beside files and notes, so that a long one holds no upload back.
     pub async fn run_forever(&self, drain: bool, stop: Shutdown) {
+        tokio::join!(self.serve(false, drain, &stop), self.serve(true, drain, &stop));
+        // Draining, one loop may have taken the message that woke the other after it had left.
+        self.run_all(false, &stop).await;
+        self.run_all(true, &stop).await;
+    }
+
+    async fn serve(&self, quizzes: bool, drain: bool, stop: &Shutdown) {
         while !stop.requested() {
-            let Some(woken) = self.next_message(&stop).await else {
+            let Some(woken) = self.next_message(stop).await else {
                 return;
             };
-            self.run_all(&stop).await;
+            self.run_all(quizzes, stop).await;
             if woken {
                 continue;
             }
             if drain {
                 return;
             }
-            self.idle(&stop).await;
+            self.idle(stop).await;
         }
     }
 
@@ -317,9 +367,9 @@ impl Worker {
     }
 
     /// Runs jobs until there are none.
-    async fn run_all(&self, stop: &Shutdown) {
+    async fn run_all(&self, quizzes: bool, stop: &Shutdown) {
         while !stop.requested() {
-            match self.run_one(stop).await {
+            match self.run_next(Some(quizzes), stop).await {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(e) => {
@@ -381,5 +431,17 @@ mod tests {
         assert_eq!(parse, Duration::from_secs(limits.parse_seconds + limits.parser_grace_seconds));
         assert!(parse > Duration::from_secs(limits.parse_seconds));
         assert_eq!(renew_every(&limits), Duration::from_secs(limits.job_renew_seconds));
+        let call = limits.job_model_call_seconds + limits.model_wait_seconds;
+        assert_eq!(job_call_timeout(&limits), Duration::from_secs(call));
+    }
+
+    #[test]
+    fn logs_name_what_a_job_is_about() {
+        let id = Uuid::from_u128(1);
+        for (note, quiz, name) in
+            [(false, false, "file_id"), (true, false, "note_version_id"), (false, true, "quiz_id")]
+        {
+            assert_eq!(<(&str, Uuid)>::from(Subject { id, note, quiz }), (name, id));
+        }
     }
 }

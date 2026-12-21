@@ -1,9 +1,11 @@
 //! Your models, and every call to them. The only service that reads model keys or connects to a
 //! model. Two listeners: `management` behind the proxy, `internal` for the api only.
 
+use super::caller::Caller;
+use super::model_client::ModelInfo;
 use crate::db::{self, Tx};
 use crate::error::{Code, Dependency, Error, Result};
-use crate::llm::{ChatMessage, ChatReply, ChatRequest, estimate_tokens};
+use crate::llm::{ChatMessage, ChatReply, ChatRequest, TIMED_OUT, estimate_tokens};
 use crate::netguard::{self, Range};
 use crate::vault::Vault;
 use crate::vault::model_key_binding;
@@ -45,8 +47,13 @@ impl Gateway {
         })
     }
 
-    fn call_timeout(&self) -> Duration {
-        Duration::from_secs(self.limits.model_call_seconds)
+    /// A person waits for an answer; a job can give a model longer.
+    fn call_timeout(&self, caller: &Caller) -> Duration {
+        let seconds = match caller {
+            Caller::Session(_) => self.limits.model_call_seconds,
+            Caller::Lease(_) => self.limits.job_model_call_seconds,
+        };
+        Duration::from_secs(seconds)
     }
 }
 
@@ -194,6 +201,13 @@ fn down() -> Error {
     Error::unavailable(Dependency::ChatModel)
 }
 
+/// The call was sent and no whole answer came in time: the model may still have done the work.
+fn timed_out() -> Error {
+    let mut error = down();
+    error.message = TIMED_OUT.into();
+    error
+}
+
 fn unusable(message: &str) -> Error {
     Error::upstream(Dependency::ChatModel, message)
 }
@@ -229,7 +243,7 @@ fn refusal_for(status: u16) -> Option<Error> {
 
 async fn read_bounded(mut response: reqwest::Response, max_reply: usize) -> std::result::Result<Vec<u8>, Failed> {
     let mut bytes = Vec::new();
-    while let Some(part) = response.chunk().await.map_err(|_| paid(down()))? {
+    while let Some(part) = response.chunk().await.map_err(|_| paid(timed_out()))? {
         bytes.extend_from_slice(&part);
         if bytes.len() > max_reply {
             return Err(paid(unusable("The model's reply was too large.")));
@@ -260,7 +274,8 @@ async fn post_model(
         request = request.bearer_auth(key);
     }
     let sent = request.send().await;
-    let response = sent.map_err(|e| Failed { billed: e.is_timeout() && !e.is_connect(), error: down() })?;
+    let response =
+        sent.map_err(|e| if e.is_timeout() && !e.is_connect() { paid(timed_out()) } else { unpaid(down()) })?;
     if let Some(error) = refusal_for(response.status().as_u16()) {
         return Err(unpaid(error));
     }
@@ -592,10 +607,30 @@ async fn chosen(tx: &mut Tx) -> Result<(Uuid, Endpoint)> {
     Ok((me, endpoint))
 }
 
-async fn model_info(State(app): State<Arc<Gateway>>, Session(token): Session) -> Result<Json<serde_json::Value>> {
-    let mut tx = db::as_session(&app.db, &token).await?;
-    let (_, endpoint) = chosen(&mut tx).await?;
-    Ok(Json(serde_json::json!({"context_size": endpoint.context_tokens})))
+const NO_PINNED_MODEL: &str = "No model was chosen, or it has been deleted. Choose one in Settings and try again.";
+
+/// The model the leased job was queued with.
+async fn pinned(tx: &mut Tx) -> Result<(Uuid, Endpoint)> {
+    let me = account(tx).await?;
+    let sql = sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM endpoint WHERE id = (live_lease()).endpoint_id"));
+    let found: Option<Endpoint> = sqlx::query_as(sql).fetch_optional(&mut **tx).await?;
+    Ok((me, found.ok_or_else(|| Error::conflict(NO_PINNED_MODEL))?))
+}
+
+/// The caller's transaction, their account, and the model this call of theirs goes to.
+async fn open(app: &Gateway, caller: &Caller) -> Result<(Tx, Uuid, Endpoint)> {
+    let mut tx = caller.begin(&app.db).await?;
+    let (me, endpoint) = match caller {
+        Caller::Session(_) => chosen(&mut tx).await?,
+        Caller::Lease(_) => pinned(&mut tx).await?,
+    };
+    Ok((tx, me, endpoint))
+}
+
+async fn model_info(State(app): State<Arc<Gateway>>, caller: Caller) -> Result<Json<ModelInfo>> {
+    let (_, _, endpoint) = open(&app, &caller).await?;
+    let context_size = usize::try_from(endpoint.context_tokens).unwrap_or_default();
+    Ok(Json(ModelInfo { context_size, vision: endpoint.vision }))
 }
 
 /// Refuses once either limit is reached, saying when it frees up. The database holds the record
@@ -621,8 +656,8 @@ fn limit_reached(at: time::OffsetDateTime) -> Error {
 /// Checks the limit and writes down the most the call should use. The database does both under
 /// the person's own lock, so questions sent together cannot all pass. Gives the id to correct
 /// afterwards.
-async fn reserve_usage(app: &Gateway, token: &str, tokens: u64) -> Result<Uuid> {
-    let mut tx = db::as_session(&app.db, token).await?;
+async fn reserve_usage(app: &Gateway, caller: &Caller, tokens: u64) -> Result<Uuid> {
+    let mut tx = caller.begin(&app.db).await?;
     let (id, at): (Option<Uuid>, Option<time::OffsetDateTime>) =
         sqlx::query_as("SELECT id, retry_at FROM reserve_usage($1, $2, $3)")
             .bind(i32::try_from(tokens).unwrap_or(i32::MAX))
@@ -667,7 +702,7 @@ async fn wait_for_slot(app: &Gateway, endpoint: &Endpoint) -> Result<tokio::sync
 /// One call to a person's chosen model, which runs to the end once it starts.
 struct Chatting {
     app: Arc<Gateway>,
-    token: String,
+    caller: Caller,
     me: Uuid,
     endpoint: Endpoint,
     route: Route,
@@ -692,7 +727,7 @@ impl Chatting {
         let headroom = self.app.limits.reasoning_headroom_tokens;
         let prompt = prompt_tokens(&self.request);
         let room = allowance(&self.request, self.endpoint.reasoning, headroom, context, prompt);
-        Ok(Some(reserve_usage(&self.app, &self.token, prompt as u64 + u64::from(room)).await?))
+        Ok(Some(reserve_usage(&self.app, &self.caller, prompt as u64 + u64::from(room)).await?))
     }
 
     /// Not under the caller's session, which may have ended while the model was working.
@@ -724,7 +759,11 @@ impl Chatting {
         let target = Target { client, base_url, key, model, context, reasoning: self.endpoint.reasoning };
         let limits = &self.app.limits;
         let retry_wait = Duration::from_secs(limits.model_retry_seconds);
-        let bounds = Bounds { timeout: self.app.call_timeout(), max_reply: limits.model_reply_max_bytes(), retry_wait };
+        let bounds = Bounds {
+            timeout: self.app.call_timeout(&self.caller),
+            max_reply: limits.model_reply_max_bytes(),
+            retry_wait,
+        };
         complete(&target, &self.request, limits.reasoning_headroom_tokens, bounds).await
     }
 
@@ -743,11 +782,10 @@ impl Chatting {
 
 async fn chat(
     State(app): State<Arc<Gateway>>,
-    Session(token): Session,
+    caller: Caller,
     Body(request): Body<ChatRequest>,
 ) -> Result<Json<ChatReply>> {
-    let mut tx = db::as_session(&app.db, &token).await?;
-    let (me, endpoint) = chosen(&mut tx).await?;
+    let (mut tx, me, endpoint) = open(&app, &caller).await?;
     if endpoint.account_id.is_none() {
         check_usage(&app, &mut tx).await?;
     }
@@ -756,7 +794,7 @@ async fn chat(
     let slot = wait_for_slot(&app, &endpoint).await?;
     // Once sent, the call runs to the end even if the caller goes away, so its use is counted.
     let request_id = crate::log::REQUEST_ID.try_with(Clone::clone).unwrap_or_default();
-    let call = Chatting { app, token, me, endpoint, route, request };
+    let call = Chatting { app, caller, me, endpoint, route, request };
     let work = async move {
         let _slot = slot;
         call.send().await

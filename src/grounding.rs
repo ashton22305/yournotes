@@ -43,7 +43,7 @@ impl From<&crate::config::Limits> for Rules {
 }
 
 impl Rules {
-    fn quote(&self) -> crate::quote::Quote {
+    pub(crate) fn quote(&self) -> crate::quote::Quote {
         crate::quote::Quote {
             short: self.quote_short_chars,
             word_letters: self.quote_word_letters,
@@ -85,7 +85,7 @@ pub enum Kind {
     Derived,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct DraftCitation {
     pub evidence: String,
     pub quote: String,
@@ -200,13 +200,13 @@ impl VerifiedAnswer {
     }
 }
 
-fn passage<'a>(passages: &'a [Passage], alias: &str) -> Option<&'a Passage> {
+pub(crate) fn passage<'a>(passages: &'a [Passage], alias: &str) -> Option<&'a Passage> {
     let n: usize = alias.strip_prefix('E')?.parse().ok()?;
     // The canonical form only: "E01" and "E+1" were never issued.
     (format!("E{n}") == alias).then(|| passages.get(n.checked_sub(1)?)).flatten()
 }
 
-fn visible(text: &str, max: usize) -> bool {
+pub(crate) fn visible(text: &str, max: usize) -> bool {
     text.chars().count() <= max
         && text.chars().any(char::is_alphanumeric)
         && !text.chars().any(|c| {
@@ -385,7 +385,7 @@ fn citation_number(citations: &mut Vec<Place>, place: Place) -> usize {
     citations.len()
 }
 
-fn place_of(p: &Passage, quote: &str, rules: &Rules) -> Place {
+pub(crate) fn place_of(p: &Passage, quote: &str, rules: &Rules) -> Place {
     let location = p.location.at_quote(&p.text, |part| crate::quote::found_in(part, quote, rules.quote()));
     Place { doc: p.doc, title: p.title.clone(), location }
 }

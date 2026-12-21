@@ -49,6 +49,7 @@ function open(over: Record<string, unknown> = {}) {
     'GET /api/notebooks/n': { id: 'n', name: 'Biology' },
     [SOURCES]: [file('a'), file('b', { status: 'failed', error: 'Damaged.' })],
     'GET /api/notebooks/n/notes': [],
+    'GET /api/notebooks/n/quizzes': [],
     'GET /api/notebooks/n/conversations': [{ id: 'c', title: null }],
     'GET /api/endpoints': { models: [], shared: { name: 's', model: 's' }, choice: 'shared' },
     'GET /api/conversations/c/messages': [],

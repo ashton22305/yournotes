@@ -63,6 +63,8 @@ deletion_days = 30
 usage_keep_days = 2
 answer_seconds = 60
 model_call_seconds = 20
+# A call made by a background job may take longer: nobody is waiting on it.
+job_model_call_seconds = 120
 model_wait_seconds = 10
 # A model that answers 429 is tried once more after this, within the one call's time limit.
 model_retry_seconds = 2
@@ -137,6 +139,19 @@ max_claim_chars = 4000
 history_messages = 6
 history_chars = 600
 title_chars = 80
+# Quizzes: how many questions one is made with unless the student says otherwise, and at most.
+quiz_default_questions = 5
+quiz_max_questions = 20
+# Options per question, questions asked for in one model call, and that call's reply allowance.
+quiz_options = 4
+quiz_questions_per_call = 5
+quiz_draft_max_tokens = 2000
+# Two questions sharing this much of their words (0 to 1) are the same question.
+quiz_duplicate_share = 0.8
+# The most tokens of passages one quiz is drafted from, over all its calls, however much is chosen.
+quiz_passage_tokens = 60000
+# A quiz not made this long after it was asked for is finished with the questions it has, or fails.
+quiz_deadline_seconds = 21600
 # A quote shorter than this must be a whole line with real content.
 quote_short_chars = 15
 # ...with a word of at least this many letters, or an equation.

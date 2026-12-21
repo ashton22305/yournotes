@@ -290,12 +290,113 @@ CREATE TABLE citation (
 CREATE INDEX citation_source ON citation (source_id) WHERE source_id IS NOT NULL;
 CREATE INDEX citation_note ON citation (note_version_id) WHERE note_version_id IS NOT NULL;
 
+-- ---- quizzes. Made by the worker from the files and notes the student ticked.
+
+CREATE TABLE quiz (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  account_id uuid NOT NULL,
+  notebook_id uuid NOT NULL,
+  title text NOT NULL CHECK (title <> ''),
+  requested integer NOT NULL CHECK (requested > 0),
+  status text NOT NULL DEFAULT 'processing' CHECK (status IN ('processing', 'ready', 'failed')),
+  error text,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  FOREIGN KEY (notebook_id, account_id) REFERENCES notebook (id, account_id) ON DELETE CASCADE,
+  CHECK ((status = 'failed') = (error IS NOT NULL)),
+  UNIQUE (id, notebook_id, account_id)
+);
+CREATE INDEX quiz_notebook ON quiz (account_id, notebook_id, created_at);
+CREATE UNIQUE INDEX quiz_one_processing ON quiz (account_id) WHERE status = 'processing';
+
+CREATE TABLE quiz_material (             -- what a quiz is to be made from
+  account_id uuid NOT NULL,
+  notebook_id uuid NOT NULL,
+  quiz_id uuid NOT NULL,
+  source_id uuid,
+  note_id uuid,
+  FOREIGN KEY (quiz_id, notebook_id, account_id)
+    REFERENCES quiz (id, notebook_id, account_id) ON DELETE CASCADE,
+  FOREIGN KEY (source_id, notebook_id, account_id)
+    REFERENCES source (id, notebook_id, account_id) ON DELETE CASCADE,
+  FOREIGN KEY (note_id, notebook_id, account_id)
+    REFERENCES note (id, notebook_id, account_id) ON DELETE CASCADE,
+  CHECK (num_nonnulls(source_id, note_id) = 1),
+  UNIQUE NULLS NOT DISTINCT (quiz_id, source_id, note_id)
+);
+CREATE INDEX quiz_material_source ON quiz_material (source_id) WHERE source_id IS NOT NULL;
+CREATE INDEX quiz_material_note ON quiz_material (note_id) WHERE note_id IS NOT NULL;
+
+CREATE TABLE quiz_question (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  account_id uuid NOT NULL,
+  notebook_id uuid NOT NULL,
+  quiz_id uuid NOT NULL,
+  number integer NOT NULL CHECK (number > 0),
+  body text NOT NULL CHECK (body <> ''),
+  options text[] NOT NULL CHECK (cardinality(options) > 1),
+  correct integer NOT NULL,              -- counted from 0: the answer key
+  FOREIGN KEY (quiz_id, notebook_id, account_id)
+    REFERENCES quiz (id, notebook_id, account_id) ON DELETE CASCADE,
+  CHECK (correct >= 0 AND correct < cardinality(options)),
+  UNIQUE (quiz_id, number),
+  UNIQUE (id, quiz_id),
+  UNIQUE (id, notebook_id, account_id)
+);
+
+CREATE TABLE quiz_citation (             -- as `citation`: it outlives what it names
+  account_id uuid NOT NULL,
+  notebook_id uuid NOT NULL,
+  question_id uuid NOT NULL,
+  number integer NOT NULL CHECK (number > 0),
+  source_id uuid,
+  note_version_id uuid,
+  source_title text NOT NULL,
+  location jsonb NOT NULL CHECK (is_location(location)),
+  CHECK (num_nonnulls(source_id, note_version_id) <= 1),
+  PRIMARY KEY (question_id, number),
+  FOREIGN KEY (question_id, notebook_id, account_id)
+    REFERENCES quiz_question (id, notebook_id, account_id) ON DELETE CASCADE,
+  FOREIGN KEY (source_id, notebook_id, account_id)
+    REFERENCES source (id, notebook_id, account_id) ON DELETE SET NULL (source_id),
+  FOREIGN KEY (note_version_id, notebook_id, account_id)
+    REFERENCES note_version (id, notebook_id, account_id) ON DELETE SET NULL (note_version_id)
+);
+CREATE INDEX quiz_citation_source ON quiz_citation (source_id) WHERE source_id IS NOT NULL;
+CREATE INDEX quiz_citation_note ON quiz_citation (note_version_id) WHERE note_version_id IS NOT NULL;
+
+CREATE TABLE quiz_attempt (              -- one sitting; every one is kept
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  account_id uuid NOT NULL,
+  notebook_id uuid NOT NULL,
+  quiz_id uuid NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  FOREIGN KEY (quiz_id, notebook_id, account_id)
+    REFERENCES quiz (id, notebook_id, account_id) ON DELETE CASCADE,
+  UNIQUE (id, quiz_id, notebook_id, account_id)
+);
+CREATE INDEX quiz_attempt_quiz ON quiz_attempt (quiz_id, created_at);
+
+CREATE TABLE quiz_response (             -- the choice made for one question, once
+  account_id uuid NOT NULL,
+  notebook_id uuid NOT NULL,
+  quiz_id uuid NOT NULL,
+  attempt_id uuid NOT NULL,
+  question_id uuid NOT NULL,
+  choice integer NOT NULL CHECK (choice >= 0),
+  PRIMARY KEY (attempt_id, question_id),
+  FOREIGN KEY (attempt_id, quiz_id, notebook_id, account_id)
+    REFERENCES quiz_attempt (id, quiz_id, notebook_id, account_id) ON DELETE CASCADE,
+  FOREIGN KEY (question_id, quiz_id) REFERENCES quiz_question (id, quiz_id) ON DELETE CASCADE
+);
+
 CREATE TABLE job (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   account_id uuid NOT NULL,
   notebook_id uuid NOT NULL,
-  source_id uuid,                        -- a job reads a file or a note version
+  source_id uuid,                        -- a job reads a file or a note version, or makes a quiz
   note_version_id uuid,
+  quiz_id uuid,
+  endpoint_id uuid REFERENCES endpoint ON DELETE SET NULL,   -- the model the job was queued with
   state text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'running', 'done', 'failed')),
   failures integer NOT NULL DEFAULT 0,
   waits integer NOT NULL DEFAULT 0,
@@ -307,16 +408,22 @@ CREATE TABLE job (
   parsed boolean NOT NULL DEFAULT false,
   chunks_total integer NOT NULL DEFAULT 0,
   chunks_embedded integer NOT NULL DEFAULT 0,
+  -- How far a quiz job has got, so that one that stops resumes. It holds a draft with its key, so
+  -- the api role is not granted it.
+  quiz_progress jsonb,
   error text,
   FOREIGN KEY (source_id, notebook_id, account_id)
     REFERENCES source (id, notebook_id, account_id) ON DELETE CASCADE,
   FOREIGN KEY (note_version_id, notebook_id, account_id)
     REFERENCES note_version (id, notebook_id, account_id) ON DELETE CASCADE,
-  CHECK (num_nonnulls(source_id, note_version_id) = 1),
+  FOREIGN KEY (quiz_id, notebook_id, account_id)
+    REFERENCES quiz (id, notebook_id, account_id) ON DELETE CASCADE,
+  CHECK (num_nonnulls(source_id, note_version_id, quiz_id) = 1),
   CHECK ((state = 'running') = (lease_hash IS NOT NULL AND lease_until IS NOT NULL))
 );
 CREATE INDEX job_note ON job (note_version_id) WHERE note_version_id IS NOT NULL;
 CREATE INDEX job_source ON job (source_id);
+CREATE INDEX job_quiz ON job (quiz_id) WHERE quiz_id IS NOT NULL;
 CREATE INDEX job_open ON job (run_after) WHERE state IN ('queued', 'running');
 
 RESET ROLE;

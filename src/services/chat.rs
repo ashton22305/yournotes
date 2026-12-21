@@ -3,13 +3,13 @@
 
 use super::api::Api;
 use super::content::find_notebook;
+use super::model_client::GatewayModel;
 use crate::answer::{self, Question, Search, Stage};
 use crate::db::{self, Tx};
-use crate::error::{Dependency, Error, Result};
+use crate::error::{Error, Result};
 use crate::grounding::{Claim, Doc, Kind, Outcome, Place, Refusal, VerifiedAnswer};
-use crate::llm::{Chat, ChatReply, ChatRequest};
 use crate::location::Location;
-use crate::web::{Body, REQUEST_ID_HEADER, SESSION_COOKIE, Session, clean_line};
+use crate::web::{Body, Session, clean_line};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -145,9 +145,9 @@ struct StoredClaim {
 }
 
 #[derive(Serialize, sqlx::FromRow)]
-struct Citation {
+pub(super) struct Citation {
     #[serde(skip)]
-    message_id: Uuid,
+    pub message_id: Uuid,
     number: i32,
     file: Option<Uuid>,
     note: Option<Uuid>,
@@ -180,7 +180,7 @@ const CITATIONS: &str = "SELECT c.message_id, c.number, c.source_id AS file, v.n
     LEFT JOIN note_version v ON v.id = c.note_version_id
     WHERE m.conversation_id = $1 AND m.seq >= $2 ORDER BY c.number";
 
-fn shown(c: &Citation) -> serde_json::Value {
+pub(super) fn shown(c: &Citation) -> serde_json::Value {
     let note = c.note.zip(c.version).map(|(id, version)| json!({"id": id, "version": version}));
     json!({"number": c.number, "file": c.file, "note": note, "title": c.title, "location": c.location.0})
 }
@@ -221,50 +221,6 @@ async fn messages(
     app.signed_in(&mut tx).await?;
     read(&mut tx, id).await?;
     Ok(Json(read_messages(&mut tx, id, 0).await?))
-}
-
-/// The gateway, called with the user's session: it decides which model that means.
-struct Model {
-    http: reqwest::Client,
-    url: String,
-    session: String,
-    request_id: String,
-}
-
-impl Model {
-    fn of(app: &Api, token: &str) -> Self {
-        let request_id = crate::log::request_id();
-        Self { http: app.http.clone(), url: app.gateway_url.clone(), session: token.to_owned(), request_id }
-    }
-
-    async fn send<T: serde::de::DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> Result<T> {
-        let down = || Error::unavailable(Dependency::Gateway);
-        let response = request
-            .header("cookie", format!("{SESSION_COOKIE}={}", self.session))
-            .header(REQUEST_ID_HEADER, &self.request_id)
-            .send()
-            .await
-            .map_err(|_| down())?;
-        if response.status().is_success() {
-            return response.json().await.map_err(|_| down());
-        }
-        Err(response.json::<Error>().await.unwrap_or_else(|_| down()))
-    }
-
-    async fn context_size(&self) -> Result<usize> {
-        #[derive(Deserialize)]
-        struct Info {
-            context_size: usize,
-        }
-        let info: Info = self.send(self.http.get(format!("{}/internal/model", self.url))).await?;
-        Ok(info.context_size)
-    }
-}
-
-impl Chat for Model {
-    async fn chat(&self, request: ChatRequest) -> Result<ChatReply> {
-        self.send(self.http.post(format!("{}/internal/chat", self.url)).json(&request)).await
-    }
 }
 
 #[derive(Deserialize)]
@@ -432,7 +388,7 @@ struct Turn {
     conversation: Uuid,
     ready: Ready,
     question: String,
-    model: Model,
+    model: GatewayModel,
     context: usize,
 }
 
@@ -488,9 +444,9 @@ async fn ask(
     let question = body.question.trim().to_owned();
     check_question(&question, app.limits.max_question_chars)?;
     let ready = prepare(&app, &token, id).await?;
-    let model = Model::of(&app, &token);
+    let model = GatewayModel::for_session(app.http.clone(), &app.gateway_url, &token);
     // Also refuses now, with a proper status, when no model is chosen.
-    let context = model.context_size().await?;
+    let context = model.info().await?.context_size;
     let keepalive = Duration::from_secs(app.limits.stream_keepalive_seconds);
     let (events, receiver) = tokio::sync::mpsc::unbounded_channel::<Event>();
     spawn_logged(Turn { app, token, conversation: id, ready, question, model, context }.finish(events));

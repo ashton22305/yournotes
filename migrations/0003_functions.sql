@@ -3,7 +3,9 @@ SET ROLE app_owner;
 -- Errors, mapped by src/db.rs:
 --   YN001 lease lost    YN002 file too large   YN003 over quota        YN004 duplicate file
 --   YN005 cited file gone   YN006 not fully ingested   YN007 not found   YN008 too many uploads
---   YN011 empty file    42501 no live credential
+--   YN011 empty file    YN012 no model chosen    YN013 quiz material not ready
+--   YN014 another quiz is being made
+--   42501 no live credential
 
 CREATE FUNCTION caller() RETURNS uuid
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
@@ -280,6 +282,19 @@ CREATE TRIGGER citation_check BEFORE INSERT ON citation
 
 -- ---- queue
 
+-- A job is pinned to the model its owner has chosen when it is queued: what the gateway lets the
+-- job's lease call. NULL when no model is chosen.
+CREATE FUNCTION pin_model() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  SELECT e.id INTO NEW.endpoint_id FROM public.account a JOIN public.endpoint e
+    ON (a.model_choice = 'shared' AND e.account_id IS NULL)
+    OR (a.model_choice = 'own' AND e.id = a.chosen_endpoint AND e.account_id = a.id)
+  WHERE a.id = NEW.account_id;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER pin_model BEFORE INSERT ON job FOR EACH ROW EXECUTE FUNCTION pin_model();
+
 CREATE FUNCTION failed_wording() RETURNS text LANGUAGE sql IMMUTABLE AS
   $$ SELECT 'This file couldn''t be processed. Try uploading it again.' $$;
 
@@ -299,13 +314,21 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $
     WHEN public.failed_wording() THEN 'This note couldn''t be processed. Change its text and save it again.'
     ELSE p_reason END
   WHERE id = (SELECT note_version_id FROM public.job WHERE id = p_job);
+  -- A quiz with questions already saved is finished with those.
+  UPDATE public.quiz q SET status = 'ready'
+  WHERE q.id = (SELECT quiz_id FROM public.job WHERE id = p_job)
+    AND EXISTS (SELECT 1 FROM public.quiz_question x WHERE x.quiz_id = q.id);
+  UPDATE public.quiz SET status = 'failed', error = CASE p_reason
+    WHEN public.failed_wording() THEN 'This quiz couldn''t be made. Try making it again.'
+    ELSE p_reason END
+  WHERE id = (SELECT quiz_id FROM public.job WHERE id = p_job) AND status = 'processing';
   UPDATE public.job SET state = 'failed', error = p_reason, lease_hash = NULL, lease_until = NULL
   WHERE id = p_job;
 $$;
 
 -- Fair by user (fewest running first), at most jobs_per_user each. A job whose worker stopped
 -- counts as a failure.
-CREATE FUNCTION claim_job() RETURNS TABLE (lease text, job_id uuid)
+CREATE FUNCTION claim_job(p_quiz boolean DEFAULT NULL) RETURNS TABLE (lease text, job_id uuid)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE cand record; j public.job; token text; cfg public.settings;
 BEGIN
@@ -313,6 +336,8 @@ BEGIN
   FOR cand IN
     SELECT c.id, c.account_id FROM public.job c JOIN public.account a ON a.id = c.account_id
     WHERE a.blocked_at IS NULL AND a.deleted_at IS NULL
+      -- Quizzes or files and notes, when asked: the two are worked on side by side.
+      AND (p_quiz IS NULL OR (c.quiz_id IS NOT NULL) = p_quiz)
       AND ((c.state = 'queued' AND c.run_after <= now())
         OR (c.state = 'running' AND c.lease_until <= now()))
     ORDER BY (SELECT count(*) FROM public.job r WHERE r.account_id = c.account_id
@@ -387,6 +412,20 @@ BEGIN
   WHERE id = j.id;
 END $$;
 
+-- As 'waiting', for a limit that says when it frees up: not looked at before then.
+-- A quiz is looked at again no later than its deadline, p_quiz_seconds after it was asked for.
+CREATE FUNCTION release_until(p_at timestamptz, p_quiz_seconds bigint) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE j public.job := public.hold_lease(); deadline timestamptz;
+BEGIN
+  SELECT q.created_at + make_interval(secs => p_quiz_seconds) INTO deadline
+  FROM public.quiz q WHERE q.id = j.quiz_id;
+  -- least() passes over a null: only a quiz has a deadline.
+  UPDATE public.job SET state = 'queued', lease_hash = NULL, lease_until = NULL, waits = waits + 1,
+    run_after = least(greatest(p_at, clock_timestamp() + public.backoff(j.waits)), deadline)
+  WHERE id = j.id;
+END $$;
+
 CREATE FUNCTION ingest_start() RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE j public.job := public.hold_lease();
@@ -451,6 +490,7 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $
   WHERE EXISTS (SELECT 1 FROM public.note_version later WHERE later.note_id = v.note_id
                 AND later.number > v.number AND later.created_at < now() - make_interval(days => p_days))
     AND NOT EXISTS (SELECT 1 FROM public.citation c WHERE c.note_version_id = v.id)
+    AND NOT EXISTS (SELECT 1 FROM public.quiz_citation c WHERE c.note_version_id = v.id)
 $$;
 
 -- Uploads with no activity for a while, accounts deleted long enough ago, expired sessions and
@@ -481,7 +521,155 @@ GRANT EXECUTE ON FUNCTION storage_used() TO admin;
 GRANT EXECUTE ON FUNCTION start_upload(uuid, text, text),
   finish_upload(uuid, bytea, bigint, text), delete_source(uuid), delete_notebook(uuid),
   create_note(uuid, text, text, text), save_note(uuid, text, text, text), delete_note(uuid) TO api;
-GRANT EXECUTE ON FUNCTION claim_job(), hold_lease(), renew_lease(), release_job(text),
+GRANT EXECUTE ON FUNCTION claim_job(boolean), hold_lease(), renew_lease(), release_job(text), release_until(timestamptz, bigint),
   ingest_start(), ingest_publish(), ingest_fail(text), sweep(), waiting_jobs() TO worker;
+
+RESET ROLE;
+
+-- ---- quizzes
+SET ROLE app_owner;
+
+-- The quiz, its material and its job together. The job is pinned to the model chosen now.
+CREATE FUNCTION create_quiz(p_notebook uuid, p_sources uuid[], p_notes uuid[], p_count integer,
+                            p_title_chars integer, p_request text)
+RETURNS TABLE (quiz_id uuid, job_id uuid)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE uid uuid := public.caller(); model uuid; names text;
+BEGIN
+  PERFORM 1 FROM public.user_lock WHERE account_id = uid FOR UPDATE;
+  PERFORM 1 FROM public.notebook WHERE id = p_notebook AND account_id = uid FOR KEY SHARE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'no such notebook' USING ERRCODE = 'YN007'; END IF;
+  -- Every ticked file and note must be this notebook's and ready to be read.
+  IF EXISTS (SELECT 1 FROM unnest(p_sources) AS t(id) WHERE NOT EXISTS (
+        SELECT 1 FROM public.source s WHERE s.id = t.id AND s.notebook_id = p_notebook
+          AND s.account_id = uid AND s.status = 'ready'))
+    OR EXISTS (SELECT 1 FROM unnest(p_notes) AS t(id) WHERE NOT EXISTS (
+        SELECT 1 FROM public.note n JOIN public.note_version v ON v.id = n.current_version
+        WHERE n.id = t.id AND n.notebook_id = p_notebook AND n.account_id = uid AND v.ready))
+    OR cardinality(p_sources) + cardinality(p_notes) = 0 THEN
+    RAISE EXCEPTION 'material not ready' USING ERRCODE = 'YN013';
+  END IF;
+  SELECT string_agg(held.title, ', ' ORDER BY held.title) INTO names FROM (
+    SELECT s.title FROM public.source s WHERE s.id = ANY(p_sources)
+    UNION ALL SELECT n.title FROM public.note n WHERE n.id = ANY(p_notes)) held;
+  IF EXISTS (SELECT 1 FROM public.quiz q WHERE q.account_id = uid AND q.status = 'processing') THEN
+    RAISE EXCEPTION 'a quiz is being made' USING ERRCODE = 'YN014';
+  END IF;
+  INSERT INTO public.quiz (account_id, notebook_id, title, requested)
+  VALUES (uid, p_notebook, left(names, p_title_chars), p_count) RETURNING id INTO quiz_id;
+  INSERT INTO public.quiz_material (account_id, notebook_id, quiz_id, source_id)
+  SELECT DISTINCT uid, p_notebook, create_quiz.quiz_id, t.id FROM unnest(p_sources) AS t(id);
+  INSERT INTO public.quiz_material (account_id, notebook_id, quiz_id, note_id)
+  SELECT DISTINCT uid, p_notebook, create_quiz.quiz_id, t.id FROM unnest(p_notes) AS t(id);
+  INSERT INTO public.job (account_id, notebook_id, quiz_id, request_id)
+  VALUES (uid, p_notebook, create_quiz.quiz_id, p_request) RETURNING id, endpoint_id INTO job_id, model;
+  IF model IS NULL THEN RAISE EXCEPTION 'no model chosen' USING ERRCODE = 'YN012'; END IF;
+  RETURN NEXT;
+END $$;
+
+CREATE FUNCTION delete_quiz(p_quiz uuid) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE uid uuid := public.caller();
+BEGIN
+  PERFORM 1 FROM public.user_lock WHERE account_id = uid FOR UPDATE;
+  PERFORM 1 FROM public.job WHERE quiz_id = p_quiz AND account_id = uid ORDER BY id FOR UPDATE;
+  DELETE FROM public.quiz WHERE id = p_quiz AND account_id = uid;
+  IF NOT FOUND THEN RAISE EXCEPTION 'no such quiz' USING ERRCODE = 'YN007'; END IF;
+END $$;
+
+-- What the leased quiz asks for, how long ago, and how far making it has got.
+CREATE FUNCTION quiz_state() RETURNS TABLE (requested integer, age_seconds bigint, progress jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+  SELECT q.requested, extract(epoch FROM clock_timestamp() - q.created_at)::bigint, j.quiz_progress
+  FROM public.live_lease() j JOIN public.quiz q ON q.id = j.quiz_id
+  WHERE session_user = 'worker'
+$$;
+
+-- The questions saved so far, so that none is asked again.
+CREATE FUNCTION quiz_asked() RETURNS SETOF text
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+  SELECT x.body FROM public.quiz_question x
+  WHERE session_user = 'worker' AND x.quiz_id = (SELECT quiz_id FROM public.live_lease())
+  ORDER BY x.number
+$$;
+
+-- The passages of the leased quiz's material, in order: all a quiz job can read. Only ready files
+-- and the current version of each note.
+CREATE FUNCTION quiz_passages()
+RETURNS TABLE (doc uuid, note boolean, title text, location jsonb, body text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+  SELECT coalesce(c.source_id, c.note_version_id), c.note_version_id IS NOT NULL,
+         coalesce(s.title, n.title), c.location, c.body
+  FROM public.quiz_material m
+  LEFT JOIN public.source s ON s.id = m.source_id AND s.status = 'ready'
+  LEFT JOIN public.note n ON n.id = m.note_id
+  LEFT JOIN public.note_version v ON v.id = n.current_version AND v.ready
+  JOIN public.chunk c ON c.source_id = s.id OR c.note_version_id = v.id
+  WHERE session_user = 'worker' AND m.quiz_id = (SELECT quiz_id FROM public.live_lease())
+  ORDER BY coalesce(s.created_at, n.created_at), 1, c.seq
+$$;
+
+-- One checked question with its citations. A citation whose file or note has gone, or does not
+-- have the place, is left out; a question left with none is not saved.
+CREATE FUNCTION add_question(j job, p_number integer, p_question jsonb) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE cited jsonb; c public.citation; found text; kept public.citation[] := '{}'; question uuid;
+BEGIN
+  FOR cited IN SELECT * FROM jsonb_array_elements(p_question -> 'citations') LOOP
+    c.account_id := j.account_id;
+    c.notebook_id := j.notebook_id;
+    c.source_id := (cited ->> 'file')::uuid;
+    c.note_version_id := (cited ->> 'version')::uuid;
+    c.location := cited -> 'location';
+    found := coalesce(public.cited_file(c), public.cited_note(c));
+    CONTINUE WHEN found IS NULL;
+    c.source_title := found;
+    kept := kept || c;
+  END LOOP;
+  IF cardinality(kept) = 0 THEN RETURN false; END IF;
+  INSERT INTO public.quiz_question (account_id, notebook_id, quiz_id, number, body, options, correct)
+  VALUES (j.account_id, j.notebook_id, j.quiz_id, p_number, p_question ->> 'text',
+          ARRAY(SELECT jsonb_array_elements_text(p_question -> 'options')),
+          (p_question ->> 'correct')::integer)
+  RETURNING id INTO question;
+  INSERT INTO public.quiz_citation
+  SELECT k.account_id, k.notebook_id, question, k.ordinality, k.source_id, k.note_version_id,
+         k.source_title, k.location
+  FROM unnest(kept) WITH ORDINALITY AS k(account_id, notebook_id, message_id, number, source_id,
+       note_version_id, source_title, location, ordinality);
+  RETURN true;
+END $$;
+
+-- What a model call yielded (a draft, or the questions checked) and how far that brings the quiz,
+-- together.
+CREATE FUNCTION quiz_save(p_questions jsonb, p_progress jsonb)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE j public.job := public.hold_lease(); question jsonb; made integer;
+BEGIN
+  IF j.quiz_id IS NULL THEN RAISE EXCEPTION 'not a quiz job' USING ERRCODE = 'YN001'; END IF;
+  SELECT count(*) INTO made FROM public.quiz_question WHERE quiz_id = j.quiz_id;
+  FOR question IN SELECT * FROM jsonb_array_elements(p_questions) LOOP
+    IF public.add_question(j, made + 1, question) THEN made := made + 1; END IF;
+  END LOOP;
+  UPDATE public.job SET quiz_progress = p_progress WHERE id = j.id;
+END $$;
+
+-- The quiz and its job are finished together. With no question saved, the quiz fails.
+CREATE FUNCTION quiz_publish(p_none text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE j public.job := public.hold_lease();
+BEGIN
+  IF j.quiz_id IS NULL THEN RAISE EXCEPTION 'not a quiz job' USING ERRCODE = 'YN001'; END IF;
+  IF NOT EXISTS (SELECT 1 FROM public.quiz_question WHERE quiz_id = j.quiz_id) THEN
+    PERFORM public.fail_job(j.id, p_none);
+    RETURN;
+  END IF;
+  UPDATE public.quiz SET status = 'ready' WHERE id = j.quiz_id;
+  UPDATE public.job SET state = 'done', lease_hash = NULL, lease_until = NULL WHERE id = j.id;
+END $$;
+
+GRANT EXECUTE ON FUNCTION create_quiz(uuid, uuid[], uuid[], integer, integer, text), delete_quiz(uuid) TO api;
+GRANT EXECUTE ON FUNCTION quiz_state(), quiz_asked(), quiz_passages(),
+  quiz_save(jsonb, jsonb), quiz_publish(text) TO worker;
 
 RESET ROLE;

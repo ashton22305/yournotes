@@ -21,7 +21,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use yournotes::config::Limits;
-use yournotes::llm::Embedder;
+use yournotes::error::Code;
+use yournotes::llm::{Chat, ChatRequest, Embedder};
 use yournotes::oidc::{Directory, Provider};
 use yournotes::services::{admin, api, auth, gateway, worker};
 use yournotes::storage::{Account, Blobs, Queue};
@@ -121,6 +122,7 @@ fn a_worker(w: &World, limits: &Limits, files: (Blobs, Queue), embedder: Embedde
         blobs: files.0,
         queue: files.1,
         embedder,
+        gateway_url: String::new(),
         parser_url: format!("http://127.0.0.1:{parser}"),
         http: reqwest::Client::new(),
         limits: limits.clone(),
@@ -192,23 +194,27 @@ impl Parts<'_> {
         self.serve(api::router(Arc::new(state)), Some(ORIGIN), self.limits.json_body_bytes()).await
     }
 
-    /// The ports of the auth, admin, api and gateway services.
-    async fn start(&self, files: &(Blobs, Queue), embedder: &Embedder) -> [u16; 4] {
+    /// The ports of the auth, admin, api and gateway services, and the gateway's internal one.
+    async fn start(&self, files: &(Blobs, Queue), embedder: &Embedder) -> ([u16; 4], u16) {
         let (gateway, internal) = self.gateway().await;
-        [self.auth().await, self.admin().await, self.api(files, embedder, internal).await, gateway]
+        ([self.auth().await, self.admin().await, self.api(files, embedder, internal).await, gateway], internal)
     }
 }
 
 async fn stack() -> Stack {
+    stack_with(Limits::defaults().unwrap()).await
+}
+
+async fn stack_with(limits: Limits) -> Stack {
     let w = world().await;
-    let limits = Limits::defaults().unwrap();
     let fake = fake_provider().await;
     let fake_url = format!("http://127.0.0.1:{}", fake.port);
     let files = storage().await;
     let embedder = Embedder::new(&format!("{fake_url}/v1"), None, "fake-embedding");
-    let ports = Parts { w: &w, limits: &limits, fake_url: &fake_url }.start(&files, &embedder).await;
+    let (ports, internal) = Parts { w: &w, limits: &limits, fake_url: &fake_url }.start(&files, &embedder).await;
     let (parser_child, parser) = parser_process(&[]).await;
-    let worker = a_worker(&w, &limits, files.clone(), embedder, parser);
+    let mut worker = a_worker(&w, &limits, files.clone(), embedder, parser);
+    worker.gateway_url = format!("http://127.0.0.1:{internal}");
     Stack { w, limits, _fake: fake, _parser: parser_child, fake_url, ports, worker, blobs: files.0, queue: files.1 }
 }
 
@@ -789,4 +795,274 @@ async fn after_the_embedding_model_changes_a_file_is_embedded_again_and_answers(
     let models: Vec<(String,)> =
         sqlx::query_as("SELECT DISTINCT embedding_model FROM chunk").fetch_all(&s.w.owner).await.unwrap();
     assert_eq!(models, [("another-model".to_owned(),)]);
+}
+
+/// A claimed job: its lease and id.
+async fn claimed(s: &Stack) -> (String, uuid::Uuid) {
+    sqlx::query_as("SELECT lease, job_id FROM claim_job()").fetch_one(&s.w.worker).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_job_calls_the_model_it_was_queued_with_using_only_its_lease() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let notebook = id(&c.student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    c.student.upload(&notebook, "lecture.pdf", &lecture()).await;
+    let (lease, job) = claimed(&s).await;
+    let ask = || ChatRequest::new("Say OK.", "{}".into(), 20, None);
+    let model = s.worker.model(&lease);
+    let info = model.info().await.unwrap();
+    assert_eq!((info.context_size, info.vision), (16000, false));
+    assert!(model.chat(ask()).await.unwrap().content.contains("OK"));
+    // The call is counted against the student, as their own questions are.
+    let spent: (i64,) =
+        sqlx::query_as("SELECT sum(tokens)::bigint FROM shared_usage").fetch_one(&s.w.owner).await.unwrap();
+    assert_eq!(spent.0, 100);
+    sqlx::query("UPDATE shared_usage SET tokens = 2000000").execute(&s.w.owner).await.unwrap();
+    assert_eq!(model.chat(ask()).await.err().unwrap().code, Code::RateLimited);
+
+    // The model is the job's own, whatever is chosen afterwards; without it there is none.
+    sqlx::query("UPDATE job SET endpoint_id = NULL WHERE id = $1").bind(job).execute(&s.w.owner).await.unwrap();
+    assert_eq!(model.chat(ask()).await.err().unwrap().code, Code::Conflict);
+    assert_eq!(s.worker.model("not-a-lease").info().await.err().unwrap().code, Code::Unauthenticated);
+}
+
+/// The place, among a question's options, of the line of the lecture it is about.
+fn right_option(question: &Value) -> usize {
+    let options = question["options"].as_array().unwrap();
+    options.iter().position(|o| o.as_str().unwrap().ends_with('.')).unwrap()
+}
+
+async fn answered(person: &Person, attempt: &str, question: &Value, choice: usize) -> Value {
+    let body = json!({"question": question["id"], "choice": choice});
+    person.ok("POST", &format!("/api/attempts/{attempt}/answers"), Some(body), 200).await
+}
+
+fn asked(files: &[&str], notes: &[&str], count: u32) -> Option<Value> {
+    Some(json!({"count": count, "files": files, "notes": notes}))
+}
+
+#[tokio::test]
+async fn a_quiz_is_made_from_the_chosen_material_and_keeps_every_attempt() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    let file = id(&student.upload(&notebook, "lecture.pdf", &lecture()).await.json());
+    let note = json!({"title": "Plants", "body": "Guard cells open and close the stomata."});
+    let note = id(&student.ok("POST", &format!("/api/notebooks/{notebook}/notes"), Some(note), 201).await);
+    let quizzes = format!("/api/notebooks/{notebook}/quizzes");
+    student.ok("POST", &quizzes, asked(&[&file], &[], 5), 422).await;
+    process(&s).await;
+    student.ok("POST", &quizzes, asked(&[&file], &[], 0), 422).await;
+    student.ok("POST", &quizzes, asked(&[&file], &[], 21), 422).await;
+    student.ok("POST", &quizzes, asked(&[], &[], 2), 422).await;
+    let made = student.ok("POST", &quizzes, asked(&[&file], &[&note], 5), 202).await;
+    assert_eq!(
+        (&made["status"], &made["requested"], &made["title"]),
+        (&json!("processing"), &json!(5), &json!("lecture.pdf, Plants"))
+    );
+    let quiz = id(&made);
+    let attempts = format!("/api/quizzes/{quiz}/attempts");
+    student.ok("POST", &attempts, None, 409).await;
+    process(&s).await;
+
+    // The lecture has two sentences and the note one: fewer than asked for, and none made up.
+    let detail = student.ok("GET", &format!("/api/quizzes/{quiz}"), None, 200).await;
+    assert_eq!((&detail["status"], &detail["questions"]), (&json!("ready"), &json!(3)), "{detail}");
+    let first = student.ok("POST", &attempts, None, 201).await;
+    let attempt = id(&first);
+    let questions = first["questions"].as_array().unwrap();
+    assert!(questions.iter().all(|q| q["answer"].is_null() && q["mark"].is_null() && q.get("correct").is_none()));
+    assert!(!first.to_string().contains("\"location\""), "no sources before answering: {first}");
+
+    let right = right_option(&questions[0]);
+    let got = answered(student, &attempt, &questions[0], right).await;
+    assert_eq!((&got["answer"]["choice"], &got["answer"]["correct"]), (&json!(right), &json!(right)));
+    let cited = &got["answer"]["citations"][0];
+    assert!(cited["file"] == json!(file) || cited["note"]["id"] == json!(note), "{cited}");
+    let path = format!("/api/attempts/{attempt}/answers");
+    let again = json!({"question": questions[0]["id"], "choice": right});
+    student.ok("POST", &path, Some(again), 409).await;
+    student.ok("POST", &path, Some(json!({"question": questions[1]["id"], "choice": 4})), 422).await;
+    student.ok("POST", &path, Some(json!({"question": questions[1]["id"], "choice": -1})), 422).await;
+    student.ok("POST", &path, Some(json!({"question": quiz, "choice": 0})), 404).await;
+    let wrong = (right_option(&questions[1]) + 1) % 4;
+    answered(student, &attempt, &questions[1], wrong).await;
+    let seen = student.ok("GET", &format!("/api/attempts/{attempt}"), None, 200).await;
+    assert!(seen["questions"][0]["answer"].is_object() && seen["questions"][2]["answer"].is_null(), "{seen}");
+
+    let second = id(&student.ok("POST", &attempts, None, 201).await);
+    let detail = student.ok("GET", &format!("/api/quizzes/{quiz}"), None, 200).await;
+    let score = |n: usize| {
+        (&detail["attempts"][n]["id"], &detail["attempts"][n]["answered"], &detail["attempts"][n]["correct"])
+    };
+    assert_eq!(score(0), (&json!(second), &json!(0), &json!(0)));
+    assert_eq!(score(1), (&json!(attempt), &json!(2), &json!(1)));
+
+    // Another student reaches none of it.
+    let other = Person::new(&s);
+    c.admin.ok("POST", "/api/admin/accounts", Some(json!({"email": "other@example.com"})), 201).await;
+    assert_eq!(other.sign_in("other@example.com").await, 303);
+    for (method, path, body) in [
+        ("GET", quizzes.clone(), None),
+        ("POST", quizzes.clone(), asked(&[&file], &[], 2)),
+        ("GET", format!("/api/quizzes/{quiz}"), None),
+        ("DELETE", format!("/api/quizzes/{quiz}"), None),
+        ("POST", attempts.clone(), None),
+        ("GET", format!("/api/attempts/{attempt}"), None),
+        ("POST", path.clone(), Some(json!({"question": questions[2]["id"], "choice": 0}))),
+    ] {
+        other.ok(method, &path, body, 404).await;
+    }
+
+    // The note changes and the file goes: the questions stay, marked.
+    let changed = json!({"title": "Plants", "body": "Guard cells swell with water."});
+    student.ok("PATCH", &format!("/api/notes/{note}"), Some(changed), 200).await;
+    process(&s).await;
+    assert_eq!(student.call("DELETE", &format!("/api/sources/{file}"), None).await.status, 204);
+    let seen = student.ok("GET", &format!("/api/attempts/{attempt}"), None, 200).await;
+    let mut marks: Vec<&str> =
+        seen["questions"].as_array().unwrap().iter().filter_map(|q| q["mark"].as_str()).collect();
+    marks.sort_unstable();
+    assert_eq!(marks, ["changed", "deleted", "deleted"], "{seen}");
+
+    assert_eq!(student.call("DELETE", &format!("/api/quizzes/{quiz}"), None).await.status, 204);
+    student.ok("GET", &format!("/api/attempts/{attempt}"), None, 404).await;
+    assert_eq!(student.ok("GET", &quizzes, None, 200).await, json!([]));
+}
+
+#[tokio::test]
+async fn a_quiz_that_cannot_be_made_says_why() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    let notes = format!("/api/notebooks/{notebook}/notes");
+    let quizzes = format!("/api/notebooks/{notebook}/quizzes");
+    let mut made = vec![];
+    for body in ["# Empty heading only", "", "The nucleus holds the genes of the cell."] {
+        let note = id(&student.ok("POST", &notes, Some(json!({"title": "n", "body": body})), 201).await);
+        process(&s).await;
+        made.push(id(&student.ok("POST", &quizzes, asked(&[], &[&note], 2), 202).await));
+        // The model of the last one is gone before its job runs.
+        if body.starts_with("The nucleus") {
+            let gone = "UPDATE job SET endpoint_id = NULL WHERE quiz_id = $1::uuid";
+            sqlx::query(gone).bind(made.last()).execute(&s.w.owner).await.unwrap();
+        }
+        process(&s).await;
+    }
+    let why = ["passed checking", "has text to ask about", "deleted"];
+    for (quiz, why) in made.iter().zip(why) {
+        let seen = student.ok("GET", &format!("/api/quizzes/{quiz}"), None, 200).await;
+        assert_eq!(seen["status"], "failed", "{seen}");
+        assert!(seen["error"].as_str().unwrap().contains(why), "{seen}");
+    }
+
+    // When the shared model's limit has run out, the job waits and the quiz is not failed.
+    let note = json!({"title": "n", "body": "Ribosomes build the proteins."});
+    let note = id(&student.ok("POST", &notes, Some(note), 201).await);
+    process(&s).await;
+    let waiting = id(&student.ok("POST", &quizzes, asked(&[], &[&note], 1), 202).await);
+    let spent = "INSERT INTO shared_usage (account_id, tokens) SELECT id, 2000000 FROM account";
+    sqlx::query(spent).execute(&s.w.owner).await.unwrap();
+    process(&s).await;
+    let seen = student.ok("GET", &format!("/api/quizzes/{waiting}"), None, 200).await;
+    assert_eq!(seen["status"], "processing", "{seen}");
+    let state = "SELECT state || ':' || waits || ':' || failures FROM job WHERE quiz_id = $1::uuid";
+    let (state,): (String,) = sqlx::query_as(state).bind(&waiting).fetch_one(&s.w.owner).await.unwrap();
+    assert_eq!(state, "queued:1:0");
+    // Not before the limit frees up, and one quiz at a time.
+    let held = "SELECT run_after > now() + interval '4 hours' FROM job WHERE quiz_id = $1::uuid";
+    let (held,): (bool,) = sqlx::query_as(held).bind(&waiting).fetch_one(&s.w.owner).await.unwrap();
+    assert!(held);
+    let refused = student.ok("POST", &quizzes, asked(&[], &[&note], 1), 409).await;
+    assert!(refused["message"].as_str().unwrap().contains("other quiz"), "{refused}");
+
+    // Asked for too long ago, it is not made now.
+    sqlx::query("UPDATE quiz SET created_at = now() - interval '1 day'").execute(&s.w.owner).await.unwrap();
+    sqlx::query("UPDATE job SET run_after = now()").execute(&s.w.owner).await.unwrap();
+    process(&s).await;
+    let seen = student.ok("GET", &format!("/api/quizzes/{waiting}"), None, 200).await;
+    assert!(seen["error"].as_str().unwrap().contains("too long"), "{seen}");
+}
+
+#[tokio::test]
+async fn a_quiz_whose_calls_time_out_is_counted_and_finished_with_what_it_had() {
+    let limits = Limits { job_model_call_seconds: 1, ..Limits::defaults().unwrap() };
+    let s = stack_with(limits).await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    let notes = format!("/api/notebooks/{notebook}/notes");
+    let quizzes = format!("/api/notebooks/{notebook}/quizzes");
+    let mut chosen = vec![];
+    for body in ["Ribosomes build the proteins.", "A slow-chat page about the nucleus."] {
+        chosen.push(id(&student.ok("POST", &notes, Some(json!({"title": "n", "body": body})), 201).await));
+        process(&s).await;
+    }
+    let job = "SELECT state || ':' || failures FROM job WHERE quiz_id = $1::uuid";
+    // Alone it never finishes; after a part that did, it is finished with that part.
+    let both: Vec<&str> = chosen.iter().map(String::as_str).collect();
+    for (notes, status, questions) in [(vec![both[1]], "failed", 0), (both.clone(), "ready", 1)] {
+        let quiz = id(&student.ok("POST", &quizzes, asked(&[], &notes, 2), 202).await);
+        process(&s).await;
+        let (state,): (String,) = sqlx::query_as(job).bind(&quiz).fetch_one(&s.w.owner).await.unwrap();
+        assert_eq!(state, "queued:1", "a timed-out call is counted");
+        let again = "UPDATE job SET failures = 4, run_after = now() WHERE quiz_id = $1::uuid";
+        sqlx::query(again).bind(&quiz).execute(&s.w.owner).await.unwrap();
+        process(&s).await;
+        let seen = student.ok("GET", &format!("/api/quizzes/{quiz}"), None, 200).await;
+        assert_eq!((&seen["status"], &seen["questions"]), (&json!(status), &json!(questions)), "{seen}");
+    }
+}
+
+/// A stack with a quiz queued whose draft takes a while: its student, notebook and id.
+async fn slow_quiz() -> (Stack, Person, String, String) {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = c.student;
+    let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    let note = json!({"title": "n", "body": "A slow-chat page about the nucleus."});
+    let note = id(&student.ok("POST", &format!("/api/notebooks/{notebook}/notes"), Some(note), 201).await);
+    process(&s).await;
+    let quizzes = format!("/api/notebooks/{notebook}/quizzes");
+    let quiz = id(&student.ok("POST", &quizzes, asked(&[], &[&note], 1), 202).await);
+    (s, student, notebook, quiz)
+}
+
+#[tokio::test]
+async fn a_quiz_being_made_does_not_hold_back_an_upload() {
+    let (s, student, notebook, quiz) = slow_quiz().await;
+    let uploaded = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let file = id(&student.upload(&notebook, "lecture.pdf", &lecture()).await.json());
+        loop {
+            let seen = student.ok("GET", &format!("/api/sources/{file}"), None, 200).await;
+            if seen["status"] == "ready" {
+                return student.ok("GET", &format!("/api/quizzes/{quiz}"), None, 200).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    };
+    let working = s.worker.run_forever(false, web::Shutdown::listen().unwrap());
+    let seen = tokio::select! {
+        () = working => panic!("the worker stopped"),
+        seen = uploaded => seen,
+    };
+    assert_eq!(seen["status"], "processing", "the file was ready first: {seen}");
+}
+
+#[tokio::test]
+async fn a_draining_worker_leaves_nothing_queued_behind_a_quiz() {
+    let (s, student, notebook, _) = slow_quiz().await;
+    // Uploaded once the file loop has drained and left; the quiz loop takes its message.
+    let uploaded = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        id(&student.upload(&notebook, "lecture.pdf", &lecture()).await.json())
+    };
+    let working = s.worker.run_forever(true, web::Shutdown::listen().unwrap());
+    let (file, ()) = tokio::join!(uploaded, working);
+    let seen = student.ok("GET", &format!("/api/sources/{file}"), None, 200).await;
+    assert_eq!(seen["status"], "ready", "{seen}");
 }

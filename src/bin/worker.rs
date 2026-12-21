@@ -12,6 +12,7 @@ fn worker(limits: Limits) -> Result<Worker, Failure> {
         queue,
         embedder: Embedder::from_env()?,
         parser_url: env("PARSER_URL")?,
+        gateway_url: env("GATEWAY_URL")?,
         http: reqwest::Client::new(),
         limits,
     })

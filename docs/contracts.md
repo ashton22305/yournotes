@@ -1,7 +1,7 @@
 # Contracts
 
 What the services promise each other and the browser. [`DESIGN.md`](DESIGN.md) says why. The scope
-is the first two passes, which are built. Values are starting points. The admin dashboard is part
+is the first two passes and quizzes, which are built. Values are starting points. The admin dashboard is part
 of it. Links are in the MVP but not yet built.
 
 ## Who may call what
@@ -12,7 +12,7 @@ of it. Links are in the MVP but not yet built.
 | auth | database, Entra External ID |
 | admin | database, Entra External ID |
 | api | database, file store, queue, embedding API, gateway |
-| worker | database, file store, queue, embedding API, parser, gateway (for scans, later) |
+| worker | database, file store, queue, embedding API, parser, gateway |
 | gateway | database, chat models |
 | maintenance | database, file store, queue |
 | parser | nothing |
@@ -30,6 +30,9 @@ Each check has one owner. Others rely on it and do not repeat it.
 | Duplicate file, quota, uploads in flight | database |
 | Citation is in scope when saved | database |
 | Quote checks, verification and repair | the answering code in api |
+| Quiz questions: quote checks and verification | the quiz code in worker |
+| A quiz cites only a ready file or note of its notebook, at a place it has | database |
+| The answer key is sent only for an answered question | api |
 | Job state, retries and backoff | database; a queue message only wakes the worker |
 
 ## Errors
@@ -103,7 +106,7 @@ Disabling or deleting your own account is a `conflict`.
 | `GET`, `PATCH`, `DELETE /api/sources/{id}` | title, label | file, or 204 |
 | `GET /api/sources/{id}/original` | | the file: a PDF shown inline, anything else downloaded |
 | `GET /api/sources/{id}/text` | | title, and the units read from the file |
-| `GET /api/settings` | | what the browser needs from the configuration (`file_poll_seconds`, `deletion_days`, and `default_model`: the name, URL, model, context size and reasoning flag the shared-model form starts with) |
+| `GET /api/settings` | | what the browser needs from the configuration (`file_poll_seconds`, `deletion_days`, `quiz_questions` (the default and the most), and `default_model`: the name, URL, model, context size and reasoning flag the shared-model form starts with) |
 
 Files are PDF, Word (`.docx`, `.doc`), PowerPoint (`.pptx`, `.ppt`), text (`.txt`) and Markdown
 (`.md`, `.markdown`). PDF, Word and PowerPoint are told by their content; a text or Markdown file
@@ -137,6 +140,21 @@ that a saved answer cites is kept as long as the note is.
 The stream is zero or more `progress` events, then one `result` or `error`. If it breaks, the
 browser reloads the messages: an answer is saved whole or not at all.
 
+### api: quizzes
+
+| Route | Request | Result |
+|---|---|---|
+| `GET /api/notebooks/{id}/quizzes` | | quizzes |
+| `POST /api/notebooks/{id}/quizzes` | `{count, files, notes}`: ids of ready files and notes | 202 quiz; `invalid` if the material is not ready, `conflict` if no model is chosen |
+| `GET`, `DELETE /api/quizzes/{id}` | | the quiz with its attempts, or 204 |
+| `POST /api/quizzes/{id}/attempts` | no body | 201 attempt; `conflict` if the quiz is not ready |
+| `GET /api/attempts/{id}` | | attempt |
+| `POST /api/attempts/{id}/answers` | `{question, choice}`, the choice counted from 0 | the question, now with its answer; once only, else `conflict` |
+
+A quiz is made in the background; while one is `processing` the browser fetches the list again every
+`file_poll_seconds`. It may hold fewer questions than asked for. A question's right option and its
+sources are sent only in its `answer`, which an attempt holds only for questions answered in it.
+
 ## Shapes
 
 What the browser receives, and what each thing belongs to.
@@ -153,6 +171,11 @@ classDiagram
     Message "1" *-- "*" Citation : answers only
     Claim "*" --> "1..*" Citation : uses
     Citation "*" ..> "0..1" File : points to
+    Notebook "1" *-- "*" Quiz
+    Quiz "1" *-- "*" Question
+    Quiz "1" *-- "*" Attempt
+    Attempt "1" *-- "*" Answer
+    Answer "*" --> "1" Question
 ```
 
 A filled diamond means "belongs to": deleting the owner deletes it. A citation outlives its file.
@@ -169,6 +192,9 @@ A filled diamond means "belongs to": deleting the owner deletes it. A citation o
 | message | conversation | id, role, question text, outcome, refusal, claims, citations, incomplete, created |
 | claim | message | id, text, kind (`stated` or `derived`), steps, numbers of the citations it uses |
 | citation | message | number, file id (empty once the file is deleted), note (id and version, or empty), title, location |
+| quiz | notebook | id, title (what it was made from), requested, questions (how many it has), status (`processing`, `ready` or `failed`), error, created |
+| attempt | quiz | id, quiz id, quiz title, questions; in a quiz's list: id, answered, correct, created |
+| question | quiz | id, number, text, options, mark (`changed`, `deleted` or empty), answer (empty until answered: choice, correct, citations) |
 
 A location is part of a citation and of a unit, in one of four forms: `{page}`, `{slide}`,
 `{heading, paragraph}` (the heading is empty before the first one, and paragraphs are numbered on
@@ -179,8 +205,13 @@ one.
 
 | Call | Caller | Contract |
 |---|---|---|
-| gateway model | api | the context size of the user's chosen model |
-| gateway chat | api, worker | messages, max tokens, temperature, optional JSON schema; returns content and whether it was cut off. The api sends the session; the worker sends its lease |
+| gateway model | api, worker | the context size of the model, and whether it reads images |
+| gateway chat | api, worker | messages, max tokens, temperature, optional JSON schema; returns content and whether it was cut off. The shared model's per-user limits apply to both callers |
+
+On both gateway calls the api sends the user's session, and the user's chosen model is used. The
+worker sends its job's lease in the `x-job-lease` header: the account is the job's, and the model is
+the one that account had chosen when the job was queued. A lease reaches no other model, and stops
+working when the job stops.
 | parser | worker | file bytes and their media type; returns text per unit with its location, and whether a unit may hold more than its text |
 | embedding API | api, worker | OpenAI-compatible; returns vectors of whatever size the model uses |
 | queue message | api, maintenance to worker | the job id only |
@@ -212,6 +243,7 @@ defaults; the file lists them all, with comments.
 | Session | 30 days |
 | Whole answer | 60 s |
 | One model call, and waiting for a free slot | 20 s and 10 s, within the answer limit |
+| One model call made by a background job | 120 s |
 | A rate-limited model (429) | retried once after 2 s, within the one call's 20 s |
 | Embedding a question | 15 s |
 | Parsing one file | 240 s and 1,024 MB of memory; the worker waits 30 s longer than the parser |
@@ -231,6 +263,9 @@ defaults; the file lists them all, with comments.
 | Page flagged | under 50 characters, over 5% unreadable, or an image over 50% of the page |
 | Answer | draft 1,500 and verify 600 reply tokens; at most 16 claims, 8 citations each, 4,000 characters each |
 | Conversation context | 6 earlier messages, 600 characters each |
+| Quiz | 5 questions unless asked otherwise, at most 20; 4 options each |
+| Quiz making | 5 questions per model call, with 2,000 reply tokens; two questions sharing 0.8 of their words count as one |
+| Quiz cost and time | at most 60,000 tokens of passages drafted from; finished or failed 21,600 s after it was asked for; one being made per account |
 | Quote check | under 15 characters must be a whole line with a word of 6 letters or an equation; over 8,000 characters, or under 3 letters and digits, refused |
 | Reasoning model | 8,000 extra reply tokens |
 | Database connections | auth 8, admin 4, api 16, gateway 12, worker 4, maintenance 2; waiting for one is given up after 10 s |

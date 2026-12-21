@@ -13,6 +13,12 @@ note rls=true forced=false
 note_version rls=true forced=false
 notebook rls=true forced=false
 private_grant rls=true forced=false
+quiz rls=true forced=false
+quiz_attempt rls=true forced=false
+quiz_citation rls=true forced=false
+quiz_material rls=true forced=false
+quiz_question rls=true forced=false
+quiz_response rls=true forced=false
 segment rls=true forced=false
 session rls=false forced=false
 settings rls=false forced=false
@@ -43,6 +49,13 @@ api note_version SELECT (account_id, body, created_at, error, id, note_id, noteb
 api notebook INSERT (account_id, name)
 api notebook SELECT (account_id, created_at, id, name)
 api notebook UPDATE (name)
+api quiz SELECT (account_id, created_at, error, id, notebook_id, requested, status, title)
+api quiz_attempt INSERT (account_id, notebook_id, quiz_id)
+api quiz_attempt SELECT (account_id, created_at, id, notebook_id, quiz_id)
+api quiz_citation SELECT (account_id, location, note_version_id, notebook_id, number, question_id, source_id, source_title)
+api quiz_question SELECT (account_id, body, correct, id, notebook_id, number, options, quiz_id)
+api quiz_response INSERT (account_id, attempt_id, choice, notebook_id, question_id, quiz_id)
+api quiz_response SELECT (account_id, attempt_id, choice, notebook_id, question_id, quiz_id)
 api segment SELECT (account_id, body, location, method, notebook_id, producer, source_id, unit)
 api settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
 api source SELECT (account_id, created_at, error, id, label, media_type, notebook_id, pages, sha256, size_bytes, status, title, touched_at)
@@ -66,7 +79,7 @@ worker chunk INSERT (account_id, body, location, note_version_id, notebook_id, s
 worker chunk SELECT (account_id, body, embedding, embedding_model, id, location, note_version_id, notebook_id, search, seq, source_id)
 worker chunk UPDATE (embedding, embedding_model)
 worker file_cleanup SELECT (queued_at, source_id)
-worker job SELECT (account_id, chunks_embedded, chunks_total, failures, id, lease_hash, note_version_id, notebook_id, parsed, request_id, source_id, state)
+worker job SELECT (account_id, chunks_embedded, chunks_total, failures, id, lease_hash, note_version_id, notebook_id, parsed, quiz_id, request_id, source_id, state)
 worker job UPDATE (chunks_embedded, chunks_total, parsed)
 worker note_version SELECT (account_id, body, created_at, error, id, note_id, notebook_id, number, ready)
 worker segment INSERT (account_id, body, location, method, notebook_id, producer, source_id, unit)
@@ -79,36 +92,44 @@ worker source UPDATE (media_type, pages)
 account all_rows PERMISSIVE [admin, auth] ALL using(true) check()
 account own PERMISSIVE [api, gateway] ALL using((id = ( SELECT current_account() AS current_account))) check()
 chunk one_file RESTRICTIVE [worker] ALL using(((source_id = ( SELECT live_lease.source_id
-   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error))) OR (note_version_id = ( SELECT live_lease.note_version_id
-   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error))))) check()
+   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, quiz_id, endpoint_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, quiz_progress, error))) OR (note_version_id = ( SELECT live_lease.note_version_id
+   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, quiz_id, endpoint_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, quiz_progress, error))))) check()
 chunk own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 citation own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 conversation own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
+endpoint one_model RESTRICTIVE [gateway] ALL using(((( SELECT (live_session()).account_id AS account_id) IS NOT NULL) OR (id = ( SELECT (live_lease()).endpoint_id AS endpoint_id)))) check()
 endpoint own PERMISSIVE [api, gateway] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 endpoint shared_read PERMISSIVE [api, gateway] SELECT using(((account_id IS NULL) AND (( SELECT current_account() AS current_account) IS NOT NULL))) check()
 endpoint shared_write PERMISSIVE [gateway] ALL using(((account_id IS NULL) AND ( SELECT is_recent_admin() AS is_recent_admin))) check(((account_id IS NULL) AND ( SELECT is_recent_admin() AS is_recent_admin)))
 job one_job RESTRICTIVE [worker] ALL using((id = ( SELECT live_lease.id
-   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error)))) check()
+   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, quiz_id, endpoint_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, quiz_progress, error)))) check()
 job own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 message own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 note own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 note_version one_version RESTRICTIVE [worker] ALL using((id = ( SELECT live_lease.note_version_id
-   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error)))) check()
+   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, quiz_id, endpoint_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, quiz_progress, error)))) check()
 note_version own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 notebook own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 private_grant own PERMISSIVE [gateway] ALL using(((account_id = ( SELECT current_account() AS current_account)) OR ((account_id IS NULL) AND (( SELECT current_account() AS current_account) IS NOT NULL)))) check()
+quiz own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
+quiz_attempt own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
+quiz_citation own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
+quiz_material own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
+quiz_question own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
+quiz_response own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 segment one_file RESTRICTIVE [worker] ALL using((source_id = ( SELECT live_lease.source_id
-   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error)))) check()
+   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, quiz_id, endpoint_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, quiz_progress, error)))) check()
 segment own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 shared_usage own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 source one_file RESTRICTIVE [worker] ALL using((id = ( SELECT live_lease.source_id
-   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, error)))) check()
+   FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, quiz_id, endpoint_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, quiz_progress, error)))) check()
 source only_uploads RESTRICTIVE [api] DELETE using((status = 'uploading'::text)) check()
 source own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 
 # functions: signature, runs as its owner, roles that may call it
 account_added() definer=true []
 account_blocked() definer=true []
+add_question(job,integer,jsonb) definer=true []
 add_version(uuid,text,text) definer=true []
 array_to_halfvec(double precision[],integer,boolean) definer=false [admin, api, auth, gateway, worker]
 array_to_halfvec(integer[],integer,boolean) definer=false [admin, api, auth, gateway, worker]
@@ -131,14 +152,16 @@ caller() definer=true [api, gateway, worker]
 citation_check() definer=true []
 cited_file(citation) definer=true []
 cited_note(citation) definer=true []
-claim_job() definer=true [worker]
+claim_job(boolean) definer=true [worker]
 cosine_distance(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
 cosine_distance(sparsevec,sparsevec) definer=false [admin, api, auth, gateway, worker]
 cosine_distance(vector,vector) definer=false [admin, api, auth, gateway, worker]
 create_note(uuid,text,text,text) definer=true [api]
+create_quiz(uuid,uuid[],uuid[],integer,integer,text) definer=true [api]
 current_account() definer=true [admin, api, auth, gateway, worker]
 delete_notebook(uuid) definer=true [api]
 delete_note(uuid) definer=true [api]
+delete_quiz(uuid) definer=true [api]
 delete_source(uuid) definer=true [api]
 failed_wording() definer=false []
 fail_job(uuid,text) definer=true []
@@ -201,13 +224,20 @@ l2_normalize(vector) definer=false [admin, api, auth, gateway, worker]
 l2_norm(halfvec) definer=false [admin, api, auth, gateway, worker]
 l2_norm(sparsevec) definer=false [admin, api, auth, gateway, worker]
 line_count(text) definer=false []
-live_lease() definer=true [worker]
+live_lease() definer=true [gateway, worker]
 live_session() definer=true [admin, api, auth, gateway, worker]
 location_within(jsonb,jsonb) definer=false []
+pin_model() definer=true []
 publish_file(uuid) definer=true []
 publish_version(uuid) definer=true []
+quiz_asked() definer=true [worker]
+quiz_passages() definer=true [worker]
+quiz_publish(text) definer=true [worker]
+quiz_save(jsonb,jsonb) definer=true [worker]
+quiz_state() definer=true [worker]
 quota_of(uuid) definer=true []
 release_job(text) definer=true [worker]
+release_until(timestamp with time zone,bigint) definer=true [worker]
 renew_lease() definer=true [worker]
 reserve_usage(integer,bigint,bigint) definer=true [gateway]
 save_note(uuid,text,text,text) definer=true [api]

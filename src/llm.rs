@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::time::Duration;
 
+/// What the gateway says of a call that was sent and got no whole answer in time, and so may be
+/// paid for. The code stays `unavailable`; a caller that acts on the difference compares this.
+pub const TIMED_OUT: &str = "The model took too long to answer. Try again shortly.";
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,

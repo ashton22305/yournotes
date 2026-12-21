@@ -227,7 +227,49 @@ fn draft_from(passages: &[Value], question: &str) -> Value {
     }
 }
 
+/// A quiz question per line of the passages, with the line itself as the right option.
+fn quiz_from(passages: &[Value], count: usize) -> Value {
+    let lines = passages.iter().flat_map(|p| {
+        let text = p["text"].as_str().unwrap_or_default().to_owned();
+        let id = p["id"].clone();
+        text.lines().map(|l| (id.clone(), l.trim().to_owned())).collect::<Vec<_>>()
+    });
+    let questions = lines.filter(|(_, line)| line.len() >= 15 && !line.starts_with('#')).map(|(id, line)| {
+        let about: Vec<String> = words(&line).take(4).collect();
+        json!({"question": format!("What does your material say about {}?", about.join(" ")),
+            "options": [line, "Something else entirely", "Nothing of the kind", "The opposite of that"],
+            "correct": 0, "citations": [{"evidence": id, "quote": line}]})
+    });
+    json!({"questions": questions.take(count).collect::<Vec<_>>()})
+}
+
+/// Every option that a passage says word for word is correct.
+fn quiz_verdicts(questions: &[Value], passages: &[Value]) -> Value {
+    let said = |option: &Value| {
+        let option = option.as_str().unwrap_or_default();
+        passages.iter().any(|p| p["text"].as_str().unwrap_or_default().contains(option))
+    };
+    let one = |q: &Value| {
+        let options = q["options"].as_array().cloned().unwrap_or_default();
+        let correct: Vec<usize> = (0..options.len()).filter(|i| said(&options[*i])).collect();
+        json!({"id": q["id"], "correct": correct, "supported": true})
+    };
+    json!({"verdicts": questions.iter().map(one).collect::<Vec<_>>()})
+}
+
+/// The two quiz prompts, told by their input.
+fn quiz_reply(input: &Value) -> Option<Value> {
+    let passages = input["passages"].as_array()?;
+    if let Some(count) = input["count"].as_u64() {
+        return Some(quiz_from(passages, count as usize));
+    }
+    input["questions"].as_array().map(|questions| quiz_verdicts(questions, passages))
+}
+
 fn reply_to(input: &Value) -> Value {
+    if let Some(reply) = quiz_reply(input) {
+        return reply;
+    }
     if let Some(claims) = input["claims"].as_array() {
         let verdicts: Vec<_> = claims.iter().map(|c| json!({"id": c["id"], "supported": true})).collect();
         json!({"verdicts": verdicts})

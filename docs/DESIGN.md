@@ -272,7 +272,9 @@ The only service that reads model keys or connects to a model. It has two listen
   which one they use. Admins set the shared model. Adding or changing one checks the URL and tries
   the model before saving (section 8).
 - **Internal** (api and worker only): one chat call. The api sends the user's session, and the user's
-  chosen model is used; the worker sends its lease, and the job fixes the model.
+  chosen model is used; the worker sends its lease, and the job fixes the model: the one its owner had
+  chosen when the job was queued. If that model is deleted the job's calls are refused. The shared
+  model's limits count a job's calls as they count questions, and a job waits when they run out.
 - **Keeps:** one queue per model, chat ahead of jobs.
 - **Never sees:** the content tables. It gets prompts as they pass through and stores none.
 
@@ -506,6 +508,8 @@ account
         |     +-- segment             text of one unit: page, slide, section or lines
         |     +-- chunk               a searchable passage, with its vector
         |     +-- job                 processing of this file
+        +-- quiz                      its material, questions and citations; has a job
+        |     +-- attempt             the choice made for each question
         +-- note                      a title and its current version
         |     +-- note_version        the text as saved; has chunks and a job like a file
         +-- conversation
@@ -580,18 +584,26 @@ removed after 30 days.
 
 | Table | Holds |
 |---|---|
-| `job` | file or note version, state, progress (parsed, chunks total, chunks embedded), failure and wait counts, next run time, lease, error |
+| `job` | file, note version or quiz, the model it was queued with, state, progress (parsed, chunks total, chunks embedded), failure and wait counts, next run time, lease, error |
 
 Section 10 describes the queue.
 
-Study tools have no tables yet. They are designed with build step 7.
+| Table | Holds |
+|---|---|
+| `quiz` | notebook, title, how many questions were asked for, status, error |
+| `quiz_material` | the files and notes it is made from |
+| `quiz_question` | number, text, options, which is right |
+| `quiz_citation` | as `citation`, for a question |
+| `quiz_attempt`, `quiz_response` | a sitting, and the option chosen for each question |
+
+Flashcards and study guides have no tables yet.
 
 ### Deletion
 
 | Deleted | Goes with it | Stays |
 |---|---|---|
-| File | stored file, pages, chunks, job | past answers; their citations lose the link |
-| Note | every version, chunks, jobs | past answers; their citations lose the link |
+| File | stored file, pages, chunks, job | past answers and quizzes; their citations lose the link |
+| Note | every version, chunks, jobs | past answers and quizzes; their citations lose the link |
 | Notebook | everything in it | nothing |
 | Conversation | its questions, answers and citations | files |
 | Model | its key | answers; a job using it fails |
@@ -627,10 +639,14 @@ changes go through database functions, each callable only by the role shown.
 | `start_upload`, `finish_upload` | api | Open an upload; finish it: hash, duplicate rule, quota, record the job |
 | `create_note`, `save_note` | api | Write a note version and its job together |
 | `delete_source`, `delete_note`, `delete_notebook` | api | Lock jobs before what they reach, then delete |
-| `claim_job()` | worker | A new random lease token for one eligible job, or nothing |
+| `claim_job(quiz)` | worker | A new random lease token for one eligible job, or nothing; only quizzes, or only the rest, when asked |
 | `renew_lease()` | worker | Extends by 2 minutes; called every 30 seconds |
 | `release_job(why)` | worker | `waiting`, `failed` or `shutdown`, below |
+| `release_until(at, seconds)` | worker | As `waiting`, and not due before the time a usage limit frees up, or a quiz's deadline if sooner |
 | `ingest_start`, `ingest_publish`, `ingest_fail` | worker | File or note version and job states, together |
+| `create_quiz`, `delete_quiz` | api | Write a quiz, its material and its job together; delete it |
+| `quiz_state`, `quiz_asked`, `quiz_passages` | worker | Read the leased quiz: how far it has got, its saved questions, its material |
+| `quiz_save`, `quiz_publish` | worker | Save a part's draft or questions and how far it has got; finish the quiz and its job |
 | `sweep()` | maintenance | Removes uploads with no activity for a while (a setting, default an hour), accounts deleted long enough ago, expired sessions, old usage records, replaced note versions no answer cites |
 | `waiting_jobs()` | maintenance | Jobs whose queue message may have been lost |
 
@@ -643,7 +659,8 @@ can take that lock, and nothing relies on an advisory lock, which any role could
 no retry. A parser that is busy or unreachable only makes the job wait. Otherwise a failed attempt counts toward 5 failures, after which the job and its source fail
 with "This file couldn't be processed. Try uploading it again." An expired lease (a stopped
 worker) counts as a failure. An offline dependency waits with backoff (5 s doubling to 5 minutes)
-and never fails the job. Shutdown requeues immediately and counts nothing.
+and never fails the job; a model call that was sent and timed out, or whose reply broke off, is a
+failed attempt. Shutdown requeues immediately and counts nothing.
 
 **Crashes.** Every worker write holds the job row, so a worker that lost its lease cannot commit.
 Jobs may repeat a model call, but not a saved result.
@@ -778,16 +795,14 @@ save, then show: answered | partial | not in your material
 
 ## 13. Study tools
 
-Not in the first pass. Their data model is not designed yet.
-
-Quizzes are built first, with multiple choice questions only. A question whose file or note is later
-deleted or changed is kept and marked, as an answer's citation is.
+Quizzes are built, with multiple choice questions only. Flashcards and study guides are not, and
+their data model is not designed yet.
 
 These are fixed sequences run by the worker, not model-driven tool loops.
 
 | Job | Sequence |
 |---|---|
-| Quiz | Divide the count across sections, draft, check quotes, verify answer and that only one option is correct, deduplicate, top up once, save |
+| Quiz | Divide the count across the material, draft, check quotes, verify the answer and that only one option is correct, deduplicate, top up once, save |
 | Flashcards | Same, for front and back |
 | Study guide | Process every passage in scope into cited bullets, verify, order and merge by bullet id without new prose, report coverage, save |
 
@@ -796,6 +811,43 @@ Study items follow the same rules for derived content, including the label.
 Return fewer items rather than invent them. A request such as "quiz me on lectures 3-5" may use one
 model call to fill a validated `{kind, source_ids, count, focus}` form, which the UI shows before
 code enqueues the job. The model has no tools.
+
+### Quizzes
+
+The student ticks ready files and notes (all are ticked to begin with) and says how many questions.
+
+1. The questions are divided between the files and notes: at least one for each while there are
+   questions enough, the rest in proportion to their length. Each file or note's passages are cut into
+   consecutive parts, one per model call, 5 questions at most to a call. With fewer questions than
+   files and notes, neighbouring ones share a call, each with its share of the room. A part too long
+   for the call is thinned evenly across its length, not cut off at the end. All the parts of a quiz
+   together hold at most 60,000 tokens of passages.
+2. Each call drafts questions with 4 options, the right one, and quoted citations.
+3. Code drops a question with the wrong number of options, two options alike, or a quote that is not
+   in the passage it names. The options of the rest are shuffled.
+4. A second call answers each question from the same passages **without being told the key**, seeing
+   the options in the order the student will. A question is kept only if it finds the marked option
+   correct, no other, and shown by the cited passages.
+5. A question sharing 0.8 of its words with one already kept is dropped.
+6. Each part's draft is saved before it is checked, and its kept questions as soon as they are, with
+   how far the job has got, so a job that waits or stops resumes there and buys no draft twice. If
+   the material has changed meanwhile, the pass starts again. The database leaves out any citation whose file or note
+   has gone meanwhile, and any question left with none.
+7. If there are too few, steps 1 to 6 run once more for the rest.
+
+A quiz with no question fails and says why; one with fewer than asked for says so. A job that fails
+for good after some parts were saved finishes the quiz with those. An account has one quiz being made
+at a time, and one not made 6 hours after it was asked for is finished with what it has. The worker
+makes quizzes beside files and notes, not in line with them, so a long quiz holds up no upload.
+
+Each attempt is kept, one choice per question, never changed. The right option and the sources are
+sent to the browser only for a question the attempt has answered. A question stays when its file or
+note is deleted or its note is edited, and is marked. A note version a question cites is kept like one
+an answer cites. Deleting a quiz deletes its attempts.
+
+A job reads only the material of its own quiz, through a database function; it cannot read or write
+the quiz tables. If the shared model's limit runs out the job waits until the limit frees up. A model
+call that was sent and timed out counts as a failed attempt, since it may have been paid for.
 
 ## 14. HTTP routes
 
@@ -812,9 +864,10 @@ code enqueues the job. The model has no tools.
 | `GET /api/sources/{id}/text` | api | Second pass |
 | `GET POST /api/notebooks/{id}/notes` | api | Second pass |
 | `GET PATCH DELETE /api/notes/{id}`, `GET .../versions/{version}` | api | Second pass |
-| `POST /api/notebooks/{id}/study-items` (returns 202) | api | MVP |
-| `POST /api/study-items/{id}/attempts` | api | MVP |
-| `GET /api/study-items/{id}/export.md` | api | MVP |
+| `GET POST /api/notebooks/{id}/quizzes` (returns 202) | api | Third pass |
+| `GET DELETE /api/quizzes/{id}`, `POST .../attempts` | api | Third pass |
+| `GET /api/attempts/{id}`, `POST .../answers` | api | Third pass |
+| `GET /api/quizzes/{id}/export.md` | api | MVP |
 
 Errors are `{code, message, retryable}`. An id belonging to another user returns 404, like an id
 that does not exist.
