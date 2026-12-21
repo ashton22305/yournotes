@@ -189,7 +189,7 @@ jobs:
             exit 0
           fi
           run() {
-            cargo mutants --in-diff changes.diff --no-shuffle --output . --jobs 1 --cap-lints=true "$@"
+            cargo mutants --workspace --in-diff changes.diff --no-shuffle --output . --jobs 1 --cap-lints=true "$@"
           }
           # First the tests of the changed crate alone. Exit 2 is a change they missed and 3 one they
           # timed out on: those, and only those, then face every test in the workspace.
