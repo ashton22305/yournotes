@@ -12,35 +12,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The cargo tests run once, in the coverage job of checks.yml, which fails if one of them does.
   rust:
-    name: unit and database tests, lints
+    name: Rust lints
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: pgvector/pgvector:pg17
-        env:
-          POSTGRES_PASSWORD: test
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
-    env:
-      TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
-      TEST_STORAGE_HOST: localhost
-      PDFIUM_DIR: ${{ github.workspace }}/pdfium/lib
     steps:
       - uses: actions/checkout@v4
-      - name: file store and queue for the service tests
-        run: |
-          docker run -d --name azurite -p 10000:10000 -p 10001:10001 mcr.microsoft.com/azure-storage/azurite \
-            azurite --blobHost 0.0.0.0 --queueHost 0.0.0.0 --skipApiVersionCheck --disableTelemetry
-      - name: the PDFium library, for tests that read PDFs
-        run: scripts/fetch-pdfium pdfium
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-features --all-targets --locked -- -D warnings
-      - run: cargo test --all-features --locked
 
   web:
     name: web check and build
