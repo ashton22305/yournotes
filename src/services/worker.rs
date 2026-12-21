@@ -5,7 +5,7 @@ use super::model_client::GatewayModel;
 use crate::config::Limits;
 use crate::db;
 use crate::error::{Code, Error, Result};
-use crate::llm::{Embedder, vector_text};
+use crate::llm::{Embedder, TIMED_OUT, vector_text};
 use crate::location::{Location, Unit};
 use crate::log::{job as log_job, job_error as log_error};
 use crate::parsing;
@@ -85,8 +85,13 @@ const COUNT_EMBEDDED: &str = "UPDATE job SET chunks_embedded = (SELECT count(*) 
 impl Worker {
     /// Claims and runs one job. False when there is nothing to do.
     pub async fn run_one(&self, stop: &Shutdown) -> Result<bool> {
-        let claimed: Option<(String, Uuid)> =
-            sqlx::query_as("SELECT lease, job_id FROM claim_job()").fetch_optional(&self.db).await?;
+        self.run_next(None, stop).await
+    }
+
+    /// As `run_one`, taking only quizzes or only files and notes when `quizzes` says which.
+    async fn run_next(&self, quizzes: Option<bool>, stop: &Shutdown) -> Result<bool> {
+        let claim = sqlx::query_as("SELECT lease, job_id FROM claim_job($1)").bind(quizzes);
+        let claimed: Option<(String, Uuid)> = claim.fetch_optional(&self.db).await?;
         let Some((lease, job)) = claimed else {
             return Ok(false);
         };
@@ -160,11 +165,24 @@ impl Worker {
             Code::LeaseLost => Ok(()), // Someone else's now; write nothing.
             // About the file: final, in the student's words.
             Code::Invalid => self.fail(lease, &outcome.message).await,
-            // An offline dependency never fails the job, nor does its owner's limit running out.
+            // A call that was sent and ran out of time may have been paid for, so it is counted:
+            // material a model cannot get through in time is not tried for ever.
+            Code::Unavailable if outcome.message == TIMED_OUT => self.call(lease, "SELECT release_job('failed')").await,
+            // An offline dependency never fails the job, nor does its owner's limit running out, which
+            // is not asked about again before the time it gave.
+            Code::RateLimited if outcome.retry_at.is_some() => self.wait_until(lease, outcome).await,
             Code::Unavailable | Code::RateLimited => self.call(lease, "SELECT release_job('waiting')").await,
             _ => self.call(lease, "SELECT release_job('failed')").await,
         };
         settled.err().map_or(outcome.code, |e| e.code)
+    }
+
+    async fn wait_until(&self, lease: &str, limit: &Error) -> Result<()> {
+        let mut tx = db::as_lease(&self.db, lease).await?;
+        let release = sqlx::query("SELECT release_until($1::timestamptz)").bind(&limit.retry_at);
+        release.execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn call(&self, lease: &str, sql: &'static str) -> Result<()> {
@@ -307,20 +325,25 @@ impl Worker {
     }
 
     /// Woken by queue messages, but what to do always comes from the database. With `drain`, runs
-    /// until there is nothing left and returns (a job started by the queue, as on Azure).
+    /// until there is nothing left and returns (a job started by the queue, as on Azure). Quizzes are
+    /// made beside files and notes, so that a long one holds no upload back.
     pub async fn run_forever(&self, drain: bool, stop: Shutdown) {
+        tokio::join!(self.serve(false, drain, &stop), self.serve(true, drain, &stop));
+    }
+
+    async fn serve(&self, quizzes: bool, drain: bool, stop: &Shutdown) {
         while !stop.requested() {
-            let Some(woken) = self.next_message(&stop).await else {
+            let Some(woken) = self.next_message(stop).await else {
                 return;
             };
-            self.run_all(&stop).await;
+            self.run_all(quizzes, stop).await;
             if woken {
                 continue;
             }
             if drain {
                 return;
             }
-            self.idle(&stop).await;
+            self.idle(stop).await;
         }
     }
 
@@ -341,9 +364,9 @@ impl Worker {
     }
 
     /// Runs jobs until there are none.
-    async fn run_all(&self, stop: &Shutdown) {
+    async fn run_all(&self, quizzes: bool, stop: &Shutdown) {
         while !stop.requested() {
-            match self.run_one(stop).await {
+            match self.run_next(Some(quizzes), stop).await {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(e) => {

@@ -64,6 +64,7 @@ fn known_code(code: &str, message: &str) -> Option<Error> {
         "YN011" => Error::invalid("That file is empty."),
         "YN012" => Error::conflict("Choose a model in Settings before making a quiz."),
         "YN013" => Error::invalid("Choose files and notes that are ready."),
+        "YN014" => Error::conflict("Wait for your other quiz to be made, or delete it."),
         "42501" if message == "no live credential" => Error::unauthenticated(),
         _ => return None,
     })

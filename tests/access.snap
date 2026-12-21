@@ -49,7 +49,7 @@ api note_version SELECT (account_id, body, created_at, error, id, note_id, noteb
 api notebook INSERT (account_id, name)
 api notebook SELECT (account_id, created_at, id, name)
 api notebook UPDATE (name)
-api quiz SELECT (account_id, created_at, error, id, notebook_id, requested, status, title)
+api quiz SELECT (account_id, created_at, error, id, next_part, notebook_id, pass, pass_count, requested, status, title)
 api quiz_attempt INSERT (account_id, notebook_id, quiz_id)
 api quiz_attempt SELECT (account_id, created_at, id, notebook_id, quiz_id)
 api quiz_citation SELECT (account_id, location, note_version_id, notebook_id, number, question_id, source_id, source_title)
@@ -152,7 +152,7 @@ caller() definer=true [api, gateway, worker]
 citation_check() definer=true []
 cited_file(citation) definer=true []
 cited_note(citation) definer=true []
-claim_job() definer=true [worker]
+claim_job(boolean) definer=true [worker]
 cosine_distance(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
 cosine_distance(sparsevec,sparsevec) definer=false [admin, api, auth, gateway, worker]
 cosine_distance(vector,vector) definer=false [admin, api, auth, gateway, worker]
@@ -230,11 +230,14 @@ location_within(jsonb,jsonb) definer=false []
 pin_model() definer=true []
 publish_file(uuid) definer=true []
 publish_version(uuid) definer=true []
+quiz_asked() definer=true [worker]
 quiz_passages() definer=true [worker]
-quiz_publish(jsonb,text) definer=true [worker]
-quiz_requested() definer=true [worker]
+quiz_publish(text) definer=true [worker]
+quiz_save(jsonb,integer,integer,integer) definer=true [worker]
+quiz_state() definer=true [worker]
 quota_of(uuid) definer=true []
 release_job(text) definer=true [worker]
+release_until(timestamp with time zone) definer=true [worker]
 renew_lease() definer=true [worker]
 reserve_usage(integer,bigint,bigint) definer=true [gateway]
 save_note(uuid,text,text,text) definer=true [api]
