@@ -3,3 +3,6 @@
 pub mod admin;
 pub mod auth;
 pub mod oidc;
+pub mod store;
+#[cfg(test)]
+mod testing;
