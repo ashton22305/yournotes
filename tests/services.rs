@@ -203,7 +203,7 @@ impl Parts<'_> {
     async fn api(&self, files: &(Blobs, Queue), embedder: &Embedder, gateway_port: u16) -> u16 {
         let (http, gateway) = (reqwest::Client::new(), format!("http://127.0.0.1:{gateway_port}"));
         let fetcher = format!("http://127.0.0.1:{}", self.fetcher().await);
-        let state = api::Api {
+        let state: api::Api = api::Api {
             limits: self.limits.clone(),
             store: PgStore(self.w.api.clone()),
             blobs: files.0.clone(),
