@@ -1123,12 +1123,18 @@ fn question(kind: &str, id: Uuid) -> serde_json::Value {
 
 async fn publish_quiz(w: &World, lease: &str, questions: &[serde_json::Value]) {
     let mut tx = db::as_lease(&w.worker, lease).await.unwrap();
-    sqlx::query("SELECT quiz_publish($1, 'none passed')")
+    save_questions(&mut tx, questions, 1).await;
+    exec_tx(&mut tx, "SELECT quiz_publish('none passed')").await;
+    tx.commit().await.unwrap();
+}
+
+async fn save_questions(tx: &mut db::Tx, questions: &[serde_json::Value], next: i32) {
+    sqlx::query("SELECT quiz_save($1, 0, 3, $2)")
         .bind(serde_json::json!(questions))
-        .execute(&mut *tx)
+        .bind(next)
+        .execute(&mut **tx)
         .await
         .unwrap();
-    tx.commit().await.unwrap();
 }
 
 /// The bodies of the passages a quiz lease can read.
@@ -1219,6 +1225,65 @@ async fn a_quiz_lease_reads_its_own_material_and_publishes_only_what_it_can_cite
     assert_eq!(count(&w, left).await, 2);
     call(&w, &a, "SELECT delete_notebook($1)", a.notebook).await.unwrap();
     assert_eq!(count(&w, &format!("SELECT count(*) FROM quiz WHERE id = '{quiz}'")).await, 0);
+}
+
+#[tokio::test]
+async fn a_quiz_keeps_what_was_saved_and_is_finished_with_it_when_its_job_fails() {
+    let w = world().await;
+    let (a, file, note) = with_material(&w, "a", 1).await;
+    let (b, b_file, _) = with_material(&w, "b", 2).await;
+    create_quiz(&w, &a, &[file], &[]).await.unwrap();
+    assert_eq!(create_quiz(&w, &a, &[], &[note]).await.unwrap_err().code, Code::Conflict, "one at a time");
+    // Another account is not held up by it.
+    create_quiz(&w, &b, &[b_file], &[]).await.unwrap();
+    call(&w, &b, "SELECT delete_notebook($1)", b.notebook).await.unwrap();
+
+    let (lease, _) = claim(&w).await.unwrap();
+    let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
+    save_questions(&mut tx, &[question("page", file)], 1).await;
+    let state = "SELECT requested || ',' || pass || ',' || pass_count || ',' || next_part FROM quiz_state()";
+    let (seen,): (String,) = sqlx::query_as(state).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(seen, "3,0,3,1");
+    let asked: Vec<(String,)> = sqlx::query_as("SELECT quiz_asked()").fetch_all(&mut *tx).await.unwrap();
+    assert_eq!(asked, [("Q?".to_owned(),)]);
+    tx.commit().await.unwrap();
+    for hidden in ["SELECT count(*) FROM quiz_state()", "SELECT count(*) FROM quiz_asked() a"] {
+        let mut tx = db::as_lease(&w.worker, "forged").await.unwrap();
+        let (found,): (i64,) = sqlx::query_as(hidden).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(found, 0, "{hidden}");
+    }
+
+    exec(&w.owner, "UPDATE job SET failures = 4 WHERE quiz_id IS NOT NULL").await;
+    let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
+    exec_tx(&mut tx, "SELECT release_job('failed')").await;
+    tx.commit().await.unwrap();
+    let left = "SELECT status || ':' || coalesce(error, '-') FROM quiz";
+    assert_eq!(one_text(&w, left).await, "ready:-");
+    create_quiz(&w, &a, &[file], &[]).await.expect("the one before is finished");
+}
+
+#[tokio::test]
+async fn quizzes_are_claimed_apart_from_files_and_wait_until_a_limit_frees() {
+    let w = world().await;
+    let (a, file, _) = with_material(&w, "a", 1).await;
+    let (_, quiz_job) = create_quiz(&w, &a, &[file], &[]).await.unwrap();
+    upload(&w, &a, 3).await.unwrap();
+    let of = |quizzes: bool| {
+        let claim = sqlx::query_as("SELECT lease, job_id FROM claim_job($1)").bind(quizzes);
+        async { claim.fetch_optional(&w.worker).await.unwrap() as Option<(String, Uuid)> }
+    };
+    let (_, other) = of(false).await.expect("the upload");
+    assert_ne!(other, quiz_job);
+    assert!(of(false).await.is_none(), "the quiz is not the file loop's");
+    let (lease, claimed) = of(true).await.expect("the quiz");
+    assert_eq!(claimed, quiz_job);
+
+    let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
+    exec_tx(&mut tx, "SELECT release_until(now() + interval '3 hours')").await;
+    tx.commit().await.unwrap();
+    let held = "SELECT state || ':' || waits || ':' || failures || ':' || (run_after > now() + interval '2 hours')
+                FROM job WHERE quiz_id IS NOT NULL";
+    assert_eq!(one_text(&w, held).await, "queued:1:0:true");
 }
 
 #[tokio::test]

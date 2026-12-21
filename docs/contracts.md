@@ -265,6 +265,7 @@ defaults; the file lists them all, with comments.
 | Conversation context | 6 earlier messages, 600 characters each |
 | Quiz | 5 questions unless asked otherwise, at most 20; 4 options each |
 | Quiz making | 5 questions per model call, with 2,000 reply tokens; two questions sharing 0.8 of their words count as one |
+| Quiz cost and time | at most 60,000 tokens of passages drafted from; finished or failed 21,600 s after it was asked for; one being made per account |
 | Quote check | under 15 characters must be a whole line with a word of 6 letters or an equation; over 8,000 characters, or under 3 letters and digits, refused |
 | Reasoning model | 8,000 extra reply tokens |
 | Database connections | auth 8, admin 4, api 16, gateway 12, worker 4, maintenance 2; waiting for one is given up after 10 s |

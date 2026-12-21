@@ -93,6 +93,8 @@ pub struct Limits {
     pub quiz_questions_per_call: usize,
     pub quiz_draft_max_tokens: u32,
     pub quiz_duplicate_share: f64,
+    pub quiz_passage_tokens: usize,
+    pub quiz_deadline_seconds: u64,
     pub quote_short_chars: usize,
     pub quote_word_letters: usize,
     pub quote_max_chars: usize,
