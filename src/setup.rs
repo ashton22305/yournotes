@@ -1,7 +1,9 @@
-//! Migrations, role passwords, limits, private-address grants and re-embedding: the things run by hand.
+//! Migrations, role passwords, limits, private-address grants, re-embedding, and the shared model a
+//! development install starts with.
 
 use crate::config::Limits;
 use crate::error::{Error, Result};
+use crate::vault::{Vault, model_key_binding};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -112,4 +114,76 @@ pub async fn reembed(db: &PgPool, model: &str) -> Result<usize> {
     tx.commit().await?;
     crate::log::info("reembed_queued", serde_json::json!({"jobs": jobs.len()}));
     Ok(jobs.len())
+}
+
+/// What a development install is given to start its shared model with.
+pub struct Start {
+    /// The test provider, when it is running. It is granted to the shared model.
+    pub test_url: Option<String>,
+    /// An OpenRouter key: the configured default model is then the shared one.
+    pub key: Option<String>,
+}
+
+struct Seed<'a> {
+    name: &'a str,
+    base_url: &'a str,
+    model: &'a str,
+    reasoning: bool,
+    key: Option<&'a str>,
+}
+
+impl Start {
+    fn seed<'a>(&'a self, limits: &'a Limits) -> Option<Seed<'a>> {
+        let test = |base_url| Seed { name: "Test provider", base_url, model: "fake", reasoning: false, key: None };
+        let real = |key| Seed {
+            name: &limits.default_model_name,
+            base_url: &limits.default_model_url,
+            model: &limits.default_model_id,
+            reasoning: limits.default_model_reasoning,
+            key: Some(key),
+        };
+        self.key.as_deref().map(real).or_else(|| self.test_url.as_deref().map(test))
+    }
+
+    /// Whether the saved model is one that starting up could have written, so may write over.
+    fn wrote(&self, limits: &Limits, base_url: &str, model: &str) -> bool {
+        let default = base_url == limits.default_model_url && model == limits.default_model_id;
+        default || self.test_url.as_deref() == Some(base_url)
+    }
+}
+
+const SAVE_SHARED: &str = "INSERT INTO endpoint
+    (id, name, base_url, model, context_tokens, vision, reasoning, key_cipher, key_version)
+    VALUES ($1, $2, $3, $4, $5, false, $6, $7, $8)
+    ON CONFLICT (id) DO UPDATE SET name = $2, base_url = $3, model = $4, context_tokens = $5, vision = false,
+      reasoning = $6, key_cipher = $7, key_version = $8, revision = endpoint.revision + 1";
+
+async fn save_shared(db: &PgPool, vault: &Vault, id: Uuid, seed: &Seed<'_>, context: i32) -> Result<()> {
+    let bound = model_key_binding(None, id, seed.base_url);
+    let (cipher, version) = seed.key.map(|k| vault.encrypt(k, &bound)).transpose()?.unzip();
+    let query = sqlx::query(SAVE_SHARED).bind(id).bind(seed.name).bind(seed.base_url).bind(seed.model);
+    query.bind(context).bind(seed.reasoning).bind(cipher).bind(version).execute(db).await?;
+    crate::log::info("shared_model_set", serde_json::json!({"target_id": id}));
+    Ok(())
+}
+
+async fn grant_url(db: &PgPool, url: &str) -> Result<()> {
+    let (_, url) = crate::netguard::normalize(url)?;
+    grant(db, "shared", &crate::netguard::host_of(&url), url.port_or_known_default().unwrap_or_default()).await
+}
+
+/// Sets the shared model if there is none. A key also replaces the test provider's model, or an
+/// earlier one of its own. A model an admin chose is left alone.
+pub async fn start_shared_model(db: &PgPool, limits: &Limits, vault: &Vault, start: &Start) -> Result<()> {
+    if let Some(url) = &start.test_url {
+        grant_url(db, url).await?;
+    }
+    let find = "SELECT id, base_url, model FROM endpoint WHERE account_id IS NULL";
+    let old: Option<(Uuid, String, String)> = sqlx::query_as(find).fetch_optional(db).await?;
+    let replace = old.as_ref().is_none_or(|(_, url, model)| start.key.is_some() && start.wrote(limits, url, model));
+    let Some(seed) = start.seed(limits).filter(|_| replace) else {
+        return Ok(());
+    };
+    let id = old.map_or_else(Uuid::new_v4, |(id, ..)| id);
+    save_shared(db, vault, id, &seed, limits.default_model_context).await
 }

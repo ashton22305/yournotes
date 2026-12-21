@@ -49,7 +49,7 @@ Out, and left for the third pass or later:
 line:
 
 1. The test provider: no Entra tenant, model or key.
-2. A real model: `scripts/setup` picks up an OpenRouter key and turns on the local embedding model.
+2. A real model: an OpenRouter key in `.env`.
 
 Running against a real Entra tenant is left out until one has been tried.
 

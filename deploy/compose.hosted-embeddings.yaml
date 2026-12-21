@@ -1,4 +1,7 @@
-# A hosted embedding API: the api and worker need a route out.
+# A hosted embedding API: the api and worker need a route out, and the local model is not run.
+# Set EMBEDDING_URL, EMBEDDING_MODEL and EMBEDDING_KEY in .env, and there also
+# COMPOSE_FILE=compose.yaml:compose.override.yaml:deploy/compose.hosted-embeddings.yaml
 services:
+  embedder: {profiles: [local-embedder]}
   api: {networks: [egress]}
   worker: {networks: [egress]}

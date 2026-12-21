@@ -94,7 +94,6 @@ jobs:
           dockerfile: deploy/embedder.Dockerfile
       - name: Compose files are valid
         run: |
-          scripts/setup --fake
           docker compose config -q
           COMPOSE_FILE=compose.yaml:deploy/compose.hosted-embeddings.yaml docker compose config -q
       - name: container and Dockerfile settings (trivy)

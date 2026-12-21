@@ -1,7 +1,9 @@
-//! `migrate` prepares the database and file store. `migrate grant <email|shared> <host> <port>`
+//! `migrate` prepares the database and file store, and in development, where it is given the
+//! gateway's keys, sets the shared model. `migrate grant <email|shared> <host> <port>`
 //! allows a private model address. `migrate reembed` embeds again what another embedding model did.
 
 use yournotes::config::{Limits, env};
+use yournotes::vault::Vault;
 use yournotes::{db, setup, storage};
 
 type Failure = Box<dyn std::error::Error>;
@@ -11,11 +13,22 @@ fn passwords() -> Result<Vec<(&'static str, String)>, Failure> {
     setup::ROLES.iter().map(|role| Ok((*role, password(role)?))).collect()
 }
 
+/// Only development gives `migrate` the gateway's keys.
+async fn start_shared_model(pool: &sqlx::PgPool, limits: &Limits) -> Result<(), Failure> {
+    let set = |name: &str| env(name).ok().filter(|value| !value.is_empty());
+    let Some(keys) = set("GATEWAY_KEYS") else {
+        return Ok(());
+    };
+    let start = setup::Start { test_url: set("TEST_MODEL_URL"), key: set("OPENROUTER_API_KEY") };
+    Ok(setup::start_shared_model(pool, limits, &Vault::parse(&keys)?, &start).await?)
+}
+
 async fn prepare(pool: &sqlx::PgPool, limits: &Limits) -> Result<(), Failure> {
     setup::migrate(pool, limits, &passwords()?).await?;
     let (blobs, queue) = storage::from_env()?;
     blobs.create_container().await?;
     queue.create().await?;
+    start_shared_model(pool, limits).await?;
     yournotes::log::info("migrated", serde_json::json!({}));
     Ok(())
 }
