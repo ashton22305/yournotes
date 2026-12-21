@@ -104,11 +104,7 @@ export class Notes {
     if (!confirm(`Delete "${note.title}"?`)) return;
     await this.#run('listError', async () => {
       await api('DELETE', `/api/notes/${note.id}`);
-      // A note still on its way was chosen before this one was deleted: give up on it too.
-      if (this.draft?.id === note.id) {
-        this.#asked++;
-        this.draft = null;
-      }
+      if (this.draft?.id === note.id) this.draft = null;
       await this.load();
     });
   }
