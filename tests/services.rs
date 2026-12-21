@@ -73,10 +73,15 @@ async fn start_on(port: u16) -> Option<Provider2> {
         if child.try_wait().unwrap().is_some() {
             return None;
         }
-        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+        let answers = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok();
+        // The answer may be another test's server, on a port this provider then fails to get.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if child.try_wait().unwrap().is_some() {
+            return None;
+        }
+        if answers {
             return Some(Provider2 { port, child });
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     None
 }
