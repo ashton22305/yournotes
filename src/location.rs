@@ -28,11 +28,10 @@ impl Unit {
     }
 }
 
-/// A heading line of Markdown: one to six `#` and a space.
+/// A heading line of Markdown: `#` marks and a space.
 pub fn heading_of(line: &str) -> Option<&str> {
-    let rest = line.trim_start_matches('#');
-    let marks = line.len() - rest.len();
-    (1..=6).contains(&marks).then(|| rest.strip_prefix(' ')).flatten().map(str::trim)
+    let rest = line.strip_prefix('#')?.trim_start_matches('#');
+    rest.strip_prefix(' ').map(str::trim)
 }
 
 /// The paragraphs of a section: runs of lines between blank lines and headings.
@@ -116,10 +115,9 @@ mod tests {
     }
 
     #[test]
-    fn a_heading_is_one_to_six_marks_and_a_space() {
+    fn a_heading_is_marks_and_a_space() {
         assert_eq!(heading_of("# One "), Some("One"));
         assert_eq!(heading_of("###### Six"), Some("Six"));
-        assert_eq!(heading_of("####### Seven"), None);
         assert_eq!(heading_of("#none"), None);
         assert_eq!(heading_of("plain"), None);
         assert_eq!(heading_of(" plain"), None);
