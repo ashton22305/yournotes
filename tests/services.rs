@@ -428,7 +428,7 @@ async fn a_file_is_read_and_a_question_answered_from_it() {
     let c = cast(&s).await;
     let student = &c.student;
     let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
-    assert_eq!(student.upload(&notebook, "notes.txt", b"plain text").await.status, 422);
+    assert_eq!(student.upload(&notebook, "notes.bin", b"plain text").await.status, 422, "not a kind that is read");
     let file = student.upload(&notebook, "lecture.pdf", &lecture()).await;
     assert_eq!(file.status, 202, "{}", String::from_utf8_lossy(&file.body));
     let file = id(&file.json());
@@ -477,6 +477,50 @@ async fn a_file_is_read_and_a_question_answered_from_it() {
     student.ok("DELETE", &format!("/api/conversations/{conversation}"), None, 204).await;
     yournotes::services::maintenance::run(&s.w.worker, &s.blobs, &s.queue).await.unwrap();
     student.ok("DELETE", &format!("/api/notebooks/{notebook}"), None, 204).await;
+}
+
+/// The download's media type and disposition.
+async fn downloaded(student: &Person, file: &str) -> (String, String, Vec<u8>) {
+    let reply = student.call("GET", &format!("/api/sources/{file}/original"), None).await;
+    assert_eq!(reply.status, 200);
+    let header = |name: &str| reply.headers[name].to_str().unwrap().to_owned();
+    (header("content-type"), header("content-disposition"), reply.body.clone())
+}
+
+#[tokio::test]
+async fn text_and_office_files_are_read_and_their_text_shown() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    let markdown = b"# Cells\n\nMitosis makes two cells.\n".as_slice();
+    let word = include_bytes!("fixtures/cells.docx").as_slice();
+    let mut files = vec![];
+    for (name, data) in [("week1.md", markdown), ("cells.docx", word)] {
+        let reply = student.upload(&notebook, name, data).await;
+        assert_eq!(reply.status, 202, "{}", String::from_utf8_lossy(&reply.body));
+        files.push(id(&reply.json()));
+    }
+    let too_long = vec![b'a'; s.limits.max_text_file_bytes() as usize + 1];
+    assert_eq!(student.upload(&notebook, "long.txt", &too_long).await.status, 413);
+    process(&s).await;
+    let text = student.ok("GET", &format!("/api/sources/{}/text", files[0]), None, 200).await;
+    let unit =
+        json!({"location": {"heading": "Cells", "paragraph": 1}, "text": std::str::from_utf8(markdown).unwrap()});
+    assert_eq!(text, json!({"title": "week1.md", "units": [unit]}));
+    let text = student.ok("GET", &format!("/api/sources/{}/text", files[1]), None, 200).await;
+    assert_eq!(text["units"].as_array().unwrap().len(), 3, "{text}");
+    assert_eq!(text["units"][2]["location"], json!({"heading": "Respiration", "paragraph": 1}));
+    let (kind, disposition, body) = downloaded(student, &files[0]).await;
+    assert_eq!((kind.as_str(), body.as_slice()), ("text/markdown; charset=utf-8", markdown));
+    assert!(disposition.starts_with("attachment;"), "{disposition}");
+    let (kind, disposition, _) = downloaded(student, &files[1]).await;
+    assert_eq!(kind, yournotes::media::DOCX);
+    assert!(disposition.starts_with("attachment;"), "{disposition}");
+    let other = Person::new(&s);
+    c.admin.ok("POST", "/api/admin/accounts", Some(json!({"email": "other@example.com"})), 201).await;
+    assert_eq!(other.sign_in("other@example.com").await, 303);
+    other.ok("GET", &format!("/api/sources/{}/text", files[0]), None, 404).await;
 }
 
 #[tokio::test]

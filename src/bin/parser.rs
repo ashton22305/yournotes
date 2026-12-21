@@ -2,38 +2,50 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
 use yournotes::config::{Limits, env_or};
-use yournotes::services::parser::{Flags, Parser, read_pdf, router};
+use yournotes::services::office::OfficeLimits;
+use yournotes::services::parser::{Flags, Parser, Rules, read, router};
 use yournotes::web;
 
 type Failure = Box<dyn std::error::Error>;
 
-/// Reads one PDF from standard input and writes what it holds as JSON. Run by the service itself,
+/// Reads one file from standard input and writes what it holds as JSON. Run by the service itself,
 /// under memory and time limits, so a bad file cannot take the service down.
 fn read_one(args: &[String]) -> Result<(), Failure> {
-    let [pages, text, min, unreadable, image] = args else {
-        return Err("the child needs five numbers".into());
+    let [media_type, rules] = args else {
+        return Err("the child needs a type and its rules".into());
     };
     let mut file = Vec::new();
     std::io::stdin().read_to_end(&mut file)?;
-    let flags =
-        Flags { min_chars: min.parse()?, unreadable_percent: unreadable.parse()?, image_percent: image.parse()? };
-    let result = read_pdf(&file, pages.parse()?, text.parse()?, flags);
+    let result = read(media_type, &file, &serde_json::from_str::<Rules>(rules)?);
     std::io::stdout().write_all(&serde_json::to_vec(&result)?)?;
     Ok(())
 }
 
-fn state(limits: &Limits) -> Arc<Parser> {
+fn rules(limits: &Limits) -> Rules {
     let flags = Flags {
         min_chars: limits.flag_min_chars,
         unreadable_percent: limits.flag_unreadable_percent,
         image_percent: limits.flag_image_percent,
     };
+    let office = OfficeLimits {
+        max_entries: limits.office_max_entries,
+        max_unpacked_bytes: limits.office_max_unpacked_mb * 1024 * 1024,
+        max_ratio: limits.office_max_ratio,
+    };
+    Rules {
+        max_pages: limits.max_pages,
+        max_text_bytes: limits.max_text_mb * 1024 * 1024,
+        text_unit_lines: limits.text_unit_lines,
+        flags,
+        office,
+    }
+}
+
+fn state(limits: &Limits) -> Arc<Parser> {
     Arc::new(Parser {
         timeout: Duration::from_secs(limits.parse_seconds),
         memory_mb: limits.parse_memory_mb,
-        max_pages: limits.max_pages,
-        max_text_bytes: limits.max_text_mb * 1024 * 1024,
-        flags,
+        rules: rules(limits),
         max_file_bytes: limits.max_file_bytes() as usize,
         slot: tokio::sync::Semaphore::new(1),
     })

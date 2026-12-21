@@ -5,5 +5,6 @@ pub mod chat;
 pub mod content;
 pub mod gateway;
 pub mod maintenance;
+pub mod office;
 pub mod parser;
 pub mod worker;
