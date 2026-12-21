@@ -1,6 +1,7 @@
 # yournotes design
 
-**Status: 18 Dec 2026.** The first pass is built and runs with Docker Compose. It has not yet run
+**Status: 21 Dec 2026.** The first two passes (the second is `pass2.md`) are built and run with Docker
+Compose. It has not yet run
 against a real Entra tenant or chat model, the grounding targets (section 17) are not measured, and
 nothing is deployed to Azure.
 
@@ -9,12 +10,16 @@ grounded answers, quizzes, flashcards and study guides, with citations to the or
 
 ## Features in the first pass
 
-The first pass takes PDF files only. The MVP adds other types:
+The first pass took PDF files only; the second added Word, PowerPoint, text, Markdown and notes.
+The MVP adds the rest:
 
 | Types | A citation points to |
 |---|---|
-| Word, PowerPoint: converted to PDF on upload, original kept for download | page or slide |
-| Plain text, Markdown | heading or line |
+| PDF (built) | page |
+| Word, `.docx` and `.doc` (built): read directly, original kept for download | heading and paragraph |
+| PowerPoint, `.pptx` and `.ppt` (built): read directly, original kept for download | slide |
+| Plain text, Markdown (built) | lines, or heading and paragraph |
+| Notes (built), versioned | heading and paragraph, in the version cited |
 | Images, scans, handwriting (needs a model that reads images) | image or page |
 | Spreadsheets | sheet and rows |
 
@@ -24,7 +29,7 @@ A student can:
 
 1. Sign in with an account the admin created.
 2. Use the shared chat model, or add their own.
-3. Make notebooks and add PDF files to them.
+3. Make notebooks, add files to them and write notes.
 4. Ask questions about a notebook. Every question searches all its files.
 5. Get an answer made only from those files, or be told they don't cover the question.
 6. See which file and page each point came from, and open the PDF there.
@@ -35,9 +40,8 @@ An admin can manage accounts from an admin dashboard: add, disable and delete pe
 limits, and set the shared chat model. Who is an admin is set in Azure only, never from the dashboard. Usage figures and
 system settings may be added later.
 
-Included in the MVP, but not this first pass:
+Included in the MVP, but not yet built:
 
-- Type notes in a notebook.
 - Add links to outside resources, which are read like files.
 
 Answers draw on notes. The user may type anything into a note.
@@ -273,7 +277,8 @@ The only service that reads model keys or connects to a model. It has two listen
 
 ### parser
 
-- **Does:** takes file bytes, returns text for each page and marks pages it could not read well.
+- **Does:** takes file bytes, returns text for each unit (page, slide, section or block of lines) with
+  its location, and marks pages it could not read well.
 - **Isolation:** no credentials, database or network route out; each file in a child process with
   time and memory limits.
 
@@ -496,9 +501,11 @@ account
   +-- endpoint                        a chat model; the shared one belongs to no account
   +-- notebook
         +-- source                    one uploaded file
-                |     +-- segment             text of one page
+        |     +-- segment             text of one unit: page, slide, section or lines
         |     +-- chunk               a searchable passage, with its vector
         |     +-- job                 processing of this file
+        +-- note                      a title and its current version
+        |     +-- note_version        the text as saved; has chunks and a job like a file
         +-- conversation
               +-- message             a question or an answer
                     +-- citation      a file and a location, used by one or more claims
@@ -516,8 +523,7 @@ account
 
 The model will never write in the sources area. Saved answers are not part of this design.
 
-Answers draw on sources and notes. The tree and tables here cover only the first pass, so they do
-not yet include notes or links.
+Answers draw on sources and notes. Links are not built.
 
 ### Accounts and models
 
@@ -535,8 +541,9 @@ not yet include notes or links.
 | `notebook` | owner, name |
 | `source` | title, label, type, size, hash, file store key, status, error, pages, last activity (while uploading) |
 | `file_cleanup` | keys of stored files waiting to be deleted |
-| `segment` | page number, how it was read (`text` or `flagged`), by which version, text |
-| `chunk` | position, location, text, search index, vector, embedding model (heading path comes with the MVP formats) |
+| `segment` | order in the file, location, how it was read (`text` or `flagged`), by which version, text |
+| `chunk` | a file or a note version, position, location, text, search index, vector, embedding model |
+| `note`, `note_version` | title and current version; number, body, whether it is searchable, error |
 
 A file never changes after upload. A file's status goes `uploading` -> `queued` -> `processing` ->
 `ready` or `failed`. Only `ready` files are searched.
@@ -544,7 +551,11 @@ A file never changes after upload. A file's status goes `uploading` -> `queued` 
 `segment` is what was read from each page; `chunk` is how that text is cut for search. They are
 separate so that text which is expensive to read (a scan) is not read again to re-cut it.
 
-A **location** is a page number in the first pass. Other file types are listed under Features.
+A **location** is one of `{page}`, `{slide}`, `{heading, paragraph}` or `{lines}` (`contracts.md`).
+
+Saving a note writes a new version and search uses only the current one. A citation names the version
+it used. A version a saved answer cites is kept as long as the note; other replaced versions are
+removed after 30 days.
 
 ### Conversations and answers
 
@@ -552,7 +563,7 @@ A **location** is a page number in the first pass. Other file types are listed u
 |---|---|
 | `conversation` | notebook, title (the first question until renamed) |
 | `message` | number, role, outcome, body |
-| `citation` | answer, number, file, file title, location |
+| `citation` | answer, number, file or note version, title, location |
 
 - A notebook has any number of conversations.
 - A question is message `2n` and its answer `2n+1`.
@@ -659,9 +670,10 @@ parse ----------------- worker -> parser
   PDFium through `pdfium-render`.
   Each file gets a child process with time and memory limits, so a bad
   file cannot take down the service. A crash or timeout of the reader on a file fails the file. A parser that is busy, slow to answer or down is not the file's fault: the job waits and retries.
-- **Word and PowerPoint (MVP):** a converter such as LibreOffice turns them into PDF, so they are
-  read, shown and cited like any PDF. It is sandboxed like the parser. The original is kept for
-  download. To check: that hidden slides don't shift slide numbers.
+- **Word and PowerPoint:** read directly by the `office_oxide` crate inside the parser's sandbox,
+  after checks on the archive's size and entry count. Nothing is converted to PDF. Text inside images
+  and charts is not read, and reading order may differ from what a person sees. To check: that hidden
+  slides don't shift slide numbers.
 - **Vision triggers:** under 50 characters, over 5% unreadable characters, or an image covering
   over half the page. These are starting values. Transcriptions are labelled in the UI.
 - **Chunks:** target 350 tokens, maximum 500, no overlap. Never cross a slide, and never split a
@@ -953,8 +965,6 @@ To verify on Azure:
 
 For the MVP:
 
-- **Citing a note that changes.** A citation stores no text. After the user edits a note, it may no
-  longer say what an answer cited it for.
 - **Reading links.** Which service fetches them (only the gateway can reach the internet today),
   whether a copy is saved, and when it is refreshed.
 - **Diagrams.** Should pages that have text and a diagram also go through vision?
