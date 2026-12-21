@@ -51,14 +51,14 @@ BEGIN
   FOREACH t IN ARRAY ARRAY['notebook', 'source', 'segment', 'chunk', 'conversation', 'message',
                            'citation', 'job', 'shared_usage', 'private_grant', 'endpoint',
                            'note', 'note_version', 'quiz', 'quiz_material', 'quiz_question',
-                           'quiz_citation', 'quiz_attempt', 'quiz_response']
+                           'quiz_citation', 'quiz_attempt', 'quiz_response', 'picture']
   LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
   END LOOP;
   FOREACH t IN ARRAY ARRAY['notebook', 'source', 'segment', 'chunk', 'conversation', 'message',
                            'citation', 'job', 'shared_usage', 'note', 'note_version', 'quiz',
                            'quiz_material', 'quiz_question', 'quiz_citation', 'quiz_attempt',
-                           'quiz_response']
+                           'quiz_response', 'picture']
   LOOP
     EXECUTE format('CREATE POLICY own ON %I USING (account_id = (SELECT current_account()))', t);
   END LOOP;
@@ -69,6 +69,8 @@ CREATE POLICY one_file ON segment AS RESTRICTIVE TO worker
 CREATE POLICY one_file ON chunk AS RESTRICTIVE TO worker
   USING (source_id = (SELECT source_id FROM live_lease())
          OR note_version_id = (SELECT note_version_id FROM live_lease()));
+CREATE POLICY one_file ON picture AS RESTRICTIVE TO worker
+  USING (source_id = (SELECT source_id FROM live_lease()));
 CREATE POLICY one_version ON note_version AS RESTRICTIVE TO worker
   USING (id = (SELECT note_version_id FROM live_lease()));
 CREATE POLICY one_file ON source AS RESTRICTIVE TO worker
@@ -112,7 +114,7 @@ GRANT SELECT (source_id, parsed, chunks_total, chunks_embedded, error) ON job TO
 -- An upload that failed part way; finished files go through delete_source.
 GRANT DELETE ON source TO api;
 CREATE POLICY only_uploads ON source AS RESTRICTIVE FOR DELETE TO api USING (status = 'uploading');
-GRANT SELECT ON segment, chunk TO api;
+GRANT SELECT ON segment, chunk, picture TO api;
 -- Notes are written through functions below.
 GRANT SELECT ON note, note_version TO api;
 GRANT SELECT ON note_version TO worker;
@@ -121,7 +123,7 @@ GRANT SELECT, INSERT (account_id, notebook_id, title), UPDATE (title, next_seq),
 GRANT SELECT, INSERT (account_id, notebook_id, conversation_id, seq, role, outcome, body)
   ON message TO api;
 GRANT SELECT, INSERT (account_id, notebook_id, message_id, number, source_id, note_version_id,
-                      source_title, location)
+                      source_title, location, picture_id)
   ON citation TO api;
 GRANT SELECT (id, account_id, context_tokens) ON endpoint TO api;
 
@@ -130,14 +132,16 @@ GRANT SELECT ON quiz, quiz_question, quiz_citation, quiz_attempt, quiz_response 
 GRANT INSERT (account_id, notebook_id, quiz_id) ON quiz_attempt TO api;
 GRANT INSERT (account_id, notebook_id, quiz_id, attempt_id, question_id, choice) ON quiz_response TO api;
 
-GRANT SELECT, UPDATE (pages, media_type) ON source TO worker;
+GRANT SELECT, UPDATE (pages, media_type, notice) ON source TO worker;
 GRANT SELECT, INSERT, DELETE ON segment TO worker;
-GRANT SELECT, DELETE, INSERT (account_id, notebook_id, source_id, note_version_id, seq, location, body),
+GRANT SELECT, DELETE, INSERT (id, account_id, notebook_id, source_id, unit, location, media_type, size_bytes,
+  state), UPDATE (state, timeouts, refusals) ON picture TO worker;
+GRANT SELECT, DELETE, INSERT (account_id, notebook_id, source_id, note_version_id, seq, location, body, kind),
   UPDATE (embedding, embedding_model) ON chunk TO worker;
 GRANT SELECT (id, account_id, notebook_id, source_id, note_version_id, quiz_id, failures, request_id, lease_hash, state,
               parsed, chunks_total, chunks_embedded)
   ON job TO worker;
-GRANT UPDATE (parsed, chunks_total, chunks_embedded) ON job TO worker;
+GRANT UPDATE (parsed, chunks_total, chunks_embedded, waits) ON job TO worker;
 GRANT SELECT, DELETE ON file_cleanup TO worker;
 
 GRANT SELECT (id, model_choice, chosen_endpoint), UPDATE (model_choice, chosen_endpoint)

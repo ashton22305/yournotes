@@ -258,7 +258,7 @@ pub fn read(bytes: &[u8], max_text_bytes: u64, limits: OfficeLimits) -> std::res
         DocumentFormat::Pptx | DocumentFormat::Ppt => presentation(&document),
         _ => word(&document.to_ir()),
     };
-    Ok(Parsed { producer: "office_oxide".into(), units, media_type: Some(media_type(format).into()) })
+    Ok(Parsed { producer: "office_oxide".into(), units, media_type: Some(media_type(format).into()), pictures: vec![] })
 }
 
 #[cfg(test)]

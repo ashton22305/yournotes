@@ -134,6 +134,8 @@ CREATE TABLE source (
   status text NOT NULL DEFAULT 'uploading'
     CHECK (status IN ('uploading', 'queued', 'processing', 'ready', 'failed')),
   error text,
+  -- What the student should know of a file that is otherwise usable: pictures not read, and why.
+  notice text,
   pages integer NOT NULL DEFAULT 0,
   created_at timestamptz NOT NULL DEFAULT now(),
   -- Last sign of life of an upload, so only an idle one is swept.
@@ -217,6 +219,31 @@ CREATE TABLE segment (                   -- what was read from each unit of a fi
     REFERENCES source (id, notebook_id, account_id) ON DELETE CASCADE
 );
 
+-- The picture of a page, or an uploaded image, kept in the file store under its id.
+CREATE TABLE picture (
+  id uuid PRIMARY KEY,
+  account_id uuid NOT NULL,
+  notebook_id uuid NOT NULL,
+  source_id uuid NOT NULL,
+  unit integer NOT NULL CHECK (unit > 0),
+  location jsonb NOT NULL CHECK (is_location(location)),
+  -- Both NULL for a picture that was wanted but never drawn: it has no stored bytes.
+  media_type text CHECK (media_type IN ('image/png', 'image/jpeg')),
+  size_bytes bigint CHECK (size_bytes > 0),
+  -- Calls to read it that ran out of time.
+  timeouts integer NOT NULL DEFAULT 0,
+  -- Times it was refused or answered unusably while none of its file's pictures had been read.
+  refusals integer NOT NULL DEFAULT 0,
+  -- 'unread': no model that reads images has read it, so search knows nothing of it.
+  state text NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'read', 'unread')),
+  CHECK ((media_type IS NULL) = (size_bytes IS NULL)),
+  CHECK (media_type IS NOT NULL OR state = 'unread'),
+  UNIQUE (source_id, unit),
+  UNIQUE (id, notebook_id, account_id),
+  FOREIGN KEY (source_id, notebook_id, account_id)
+    REFERENCES source (id, notebook_id, account_id) ON DELETE CASCADE
+);
+
 CREATE TABLE chunk (                     -- how that text is cut for search
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   account_id uuid NOT NULL,
@@ -226,6 +253,9 @@ CREATE TABLE chunk (                     -- how that text is cut for search
   seq integer NOT NULL,
   location jsonb NOT NULL CHECK (is_location(location)),
   body text NOT NULL CHECK (body <> ''),
+  -- 'transcription' is text read from a picture and quoted like any text; a 'description' of a
+  -- picture is only searched.
+  kind text NOT NULL DEFAULT 'text' CHECK (kind IN ('text', 'transcription', 'description')),
   search tsvector GENERATED ALWAYS AS (to_tsvector('english'::regconfig, body)) STORED,
   embedding vector,                      -- any size; only same-model vectors are compared
   embedding_model text,
@@ -278,7 +308,11 @@ CREATE TABLE citation (
   note_version_id uuid,                  -- NULL once the note is deleted
   source_title text NOT NULL,
   location jsonb NOT NULL CHECK (is_location(location)),
+  picture_id uuid,                       -- set when the citation is of, or read from, a picture
   CHECK (num_nonnulls(source_id, note_version_id) <= 1),
+  CHECK (picture_id IS NULL OR note_version_id IS NULL),
+  FOREIGN KEY (picture_id, notebook_id, account_id)
+    REFERENCES picture (id, notebook_id, account_id) ON DELETE SET NULL (picture_id),
   PRIMARY KEY (message_id, number),
   FOREIGN KEY (message_id, notebook_id, account_id)
     REFERENCES message (id, notebook_id, account_id) ON DELETE CASCADE,

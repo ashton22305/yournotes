@@ -28,3 +28,10 @@
     {/if}
   {/each}
 {/if}
+{#if answer.unread?.length}
+  <p class="secondary">
+    The model was not shown the pictures of {answer.unread
+      .map((u) => `${u.title}, ${locationName(u.location)}`)
+      .join('; ')}.
+  </p>
+{/if}

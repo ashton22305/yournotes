@@ -191,7 +191,7 @@ const QUESTIONS: &str = "SELECT q.id, q.number, q.body, q.options, r.choice,
     WHERE a.id = $1 ORDER BY q.number";
 /// Only of questions already answered in this attempt. `message_id` is the question here.
 const CITATIONS: &str = "SELECT c.question_id AS message_id, c.number, c.source_id AS file, v.note_id AS note,
-    c.note_version_id AS version, c.source_title AS title, c.location
+    c.note_version_id AS version, c.source_title AS title, c.location, NULL::uuid AS picture
     FROM quiz_citation c JOIN quiz_response r ON r.question_id = c.question_id AND r.attempt_id = $1
     LEFT JOIN note_version v ON v.id = c.note_version_id ORDER BY c.number";
 

@@ -77,6 +77,25 @@ pub struct Limits {
     pub flag_min_chars: usize,
     pub flag_unreadable_percent: usize,
     pub flag_image_percent: f32,
+    pub picture_image_percent: f32,
+    pub picture_min_shapes: usize,
+    pub picture_side_px: u32,
+    pub picture_jpeg_quality: u8,
+    pub max_pictures_per_file: usize,
+    pub render_seconds: u64,
+    pub picture_total_mb: u64,
+    pub pictures_per_claim: usize,
+    pub picture_timeouts: i32,
+    pub picture_failure_run: usize,
+    pub picture_refusals: i32,
+    pub picture_store_seconds: i32,
+    pub max_image_mb: u64,
+    pub max_image_side_px: u32,
+    pub picture_read_max_tokens: u32,
+    pub picture_call_seconds: u64,
+    pub picture_tokens: usize,
+    pub answer_pictures: usize,
+    pub answer_pictures_mb: usize,
     pub framing_tokens: usize,
     pub min_passage_tokens: usize,
     pub draft_max_tokens: u32,
@@ -197,7 +216,10 @@ impl Limits {
                 self.backoff_base_seconds <= self.backoff_max_seconds,
                 "backoff_base_seconds must not pass backoff_max_seconds",
             ),
-            (self.model_call_seconds <= self.answer_seconds, "model_call_seconds must fit within answer_seconds"),
+            (
+                self.model_call_seconds.max(self.picture_call_seconds) <= self.answer_seconds,
+                "model_call_seconds and picture_call_seconds must fit within answer_seconds",
+            ),
             (
                 self.upload_stall_seconds < self.upload_abandon_seconds as u64,
                 "upload_stall_seconds must be less than upload_abandon_seconds",
@@ -227,6 +249,14 @@ impl Limits {
 
     pub fn max_file_bytes(&self) -> u64 {
         self.max_file_mb * 1024 * 1024
+    }
+
+    pub fn max_image_bytes(&self) -> u64 {
+        self.max_image_mb * 1024 * 1024
+    }
+
+    pub fn answer_pictures_bytes(&self) -> usize {
+        self.answer_pictures_mb * 1024 * 1024
     }
 }
 

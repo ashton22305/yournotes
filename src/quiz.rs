@@ -496,7 +496,8 @@ mod tests {
 
     fn passage(doc: u128, page: u32, text: &str) -> Passage {
         let location = Location::Page { page };
-        Passage { doc: Doc::File(Uuid::from_u128(doc)), title: "Lecture 4".into(), location, text: text.into() }
+        let (doc, title) = (Doc::File(Uuid::from_u128(doc)), "Lecture 4".into());
+        Passage { doc, title, location, text: text.into(), picture: None, transcribed: false }
     }
 
     fn lecture() -> Vec<Passage> {

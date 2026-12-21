@@ -23,6 +23,8 @@ getrandom = "0.4"
 hmac = "0.13"
 jsonwebtoken = { version = "12", features = ["rust_crypto", "use_pem"] }
 office_oxide = "=0.1.17"
+# Encoding rendered pages, and reading the size of an uploaded image. PDFium's crate already uses it.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 pdfium-render = "0.9"
 rsa = { version = "0.9", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "form", "query"] }

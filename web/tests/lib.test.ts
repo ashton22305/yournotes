@@ -34,6 +34,7 @@ describe('locations', () => {
       'note=n&version=v',
     );
     expect(citationHref(cite({ page: 1 }, { file: null }))).toBeNull();
+    expect(citationHref(cite({ page: 1 }, { picture: 'p1' }))).toBe('/api/pictures/p1');
   });
 
   it('are read back from the address, if they can be', () => {

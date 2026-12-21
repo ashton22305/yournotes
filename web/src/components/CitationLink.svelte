@@ -12,4 +12,5 @@
   {:else}
     {citation.title}, {locationName(citation.location)}
   {/if}
+  {#if citation.picture}(read from a picture){/if}
 </span>

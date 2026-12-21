@@ -29,7 +29,9 @@ async fn wake_jobs(db: &PgPool, queue: &Queue) -> Result<usize> {
 pub async fn run(db: &PgPool, blobs: &Blobs, queue: &Queue) -> Result<()> {
     sqlx::query("SELECT sweep()").execute(db).await?;
     let gone: Vec<(Uuid,)> =
-        sqlx::query_as("SELECT source_id FROM file_cleanup ORDER BY queued_at LIMIT 500").fetch_all(db).await?;
+        sqlx::query_as("SELECT source_id FROM file_cleanup WHERE queued_at <= now() ORDER BY queued_at LIMIT 500")
+            .fetch_all(db)
+            .await?;
     // The run still reports a file that would not go, at the end.
     let (mut removed, mut failed) = (0, None);
     for (id,) in gone {

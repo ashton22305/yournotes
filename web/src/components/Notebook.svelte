@@ -25,7 +25,7 @@
   const id = new URLSearchParams(location.search).get('id') ?? '';
   const notes = new Notes(id);
   const quizzes = new Quizzes(id);
-  const FILE_TYPES = '.pdf,.docx,.doc,.pptx,.ppt,.txt,.md,.markdown';
+  const FILE_TYPES = '.pdf,.docx,.doc,.pptx,.ppt,.png,.jpg,.jpeg,.txt,.md,.markdown';
 
   let notebook = $state<Notebook | null>(null);
   let files = $state<SourceFile[]>([]);
@@ -52,7 +52,9 @@
   let opened = 0;
 
   const states = { uploading: 'Uploading', queued: 'Waiting', processing: 'Reading', ready: 'Ready', failed: '' };
-  const reading = $derived(files.some((f) => f.status === 'queued' || f.status === 'processing'));
+  // A ready file may still have pictures to read, and its notice changes as they are.
+  const unsettled = (f: SourceFile) => f.status === 'queued' || f.status === 'processing' || !!f.pictures_pending;
+  const reading = $derived(files.some(unsettled));
   const busy = $derived(reading || notes.processing || quizzes.processing);
   const ready = $derived(notes.ready || files.some((f) => f.status === 'ready'));
 
@@ -229,6 +231,7 @@
                     .chunks_embedded}
                   of {f.progress.chunks_total}{/if}
               </span>
+              {#if f.notice}<br /><span class="secondary">{f.notice}</span>{/if}
             {/if}
             <div class="row">
               {#if f.status !== 'failed'}

@@ -106,16 +106,24 @@ Disabling or deleting your own account is a `conflict`.
 | `GET`, `PATCH`, `DELETE /api/sources/{id}` | title, label | file, or 204 |
 | `GET /api/sources/{id}/original` | | the file: a PDF shown inline, anything else downloaded |
 | `GET /api/sources/{id}/text` | | title, and the units read from the file |
+| `GET /api/pictures/{id}` | | the picture of a page, or an uploaded image, shown inline |
 | `GET /api/settings` | | what the browser needs from the configuration (`file_poll_seconds`, `deletion_days`, `quiz_questions` (the default and the most), and `default_model`: the name, URL, model, context size and reasoning flag the shared-model form starts with) |
 
-Files are PDF, Word (`.docx`, `.doc`), PowerPoint (`.pptx`, `.ppt`), text (`.txt`) and Markdown
-(`.md`, `.markdown`). PDF, Word and PowerPoint are told by their content; a text or Markdown file
-must have one of those names and be UTF-8 without NUL bytes.
+Files are PDF, Word (`.docx`, `.doc`), PowerPoint (`.pptx`, `.ppt`), images (PNG, JPEG), text
+(`.txt`) and Markdown (`.md`, `.markdown`). PDF, images, Word and PowerPoint are told by their
+content; a text or Markdown file must have one of those names and be UTF-8 without NUL bytes.
+
+Pictures of PDF pages and uploaded images are read by the student's model after the file's text is
+searchable, so a `ready` file may still be having its pictures read. With a model that reads no
+images they are left unread; a file with nothing else to read then fails, saying so. Word and
+PowerPoint files have no pictures. A file's `notice` says why pictures are still waiting, or how many
+were not read; it is empty otherwise.
 
 While any file is processing, the browser fetches the file list again every `file_poll_seconds`.
 
-A PDF citation links to `/api/sources/{id}/original#page=<n>`. Any other citation opens the
-extracted text at the cited unit.
+A citation of a picture, or of text read from one, is labelled as read from a picture and links to
+`/api/pictures/{id}`. Any other PDF citation links to `/api/sources/{id}/original#page=<n>`, and any
+other citation opens the extracted text at the cited unit.
 
 ### api: notes
 
@@ -185,13 +193,13 @@ A filled diamond means "belongs to": deleting the owner deletes it. A citation o
 | account | | id, email, is admin |
 | model | account | id, name, base URL, model, context size, has key, capabilities (`vision`, `reasoning`), revision |
 | notebook | account | id, name, created |
-| file | notebook | id, title, label, type, size, status, progress (parsed, chunks total, chunks embedded), error, pages (units read), created |
+| file | notebook | id, title, label, type, size, status, progress (parsed, chunks total, chunks embedded), error, notice, pictures pending, pages (units read), created |
 | note | notebook | id, title, body, version, status (`processing`, `ready` or `failed`), error, updated |
 | unit | file or note version | location, text |
 | conversation | notebook | id, title, created |
-| message | conversation | id, role, question text, outcome, refusal, claims, citations, incomplete, created |
+| message | conversation | id, role, question text, outcome, refusal, claims, citations, incomplete, unread (title and location of each picture the model was not shown), created |
 | claim | message | id, text, kind (`stated` or `derived`), steps, numbers of the citations it uses |
-| citation | message | number, file id (empty once the file is deleted), note (id and version, or empty), title, location |
+| citation | message | number, file id (empty once the file is deleted), note (id and version, or empty), title, location, picture id (when a picture, or text read from one, is cited) |
 | quiz | notebook | id, title (what it was made from), requested, questions (how many it has), status (`processing`, `ready` or `failed`), error, created |
 | attempt | quiz | id, quiz id, quiz title, questions; in a quiz's list: id, answered, correct, created |
 | question | quiz | id, number, text, options, mark (`changed`, `deleted` or empty), answer (empty until answered: choice, correct, citations) |
@@ -206,15 +214,15 @@ one.
 | Call | Caller | Contract |
 |---|---|---|
 | gateway model | api, worker | the context size of the model, and whether it reads images |
-| gateway chat | api, worker | messages, max tokens, temperature, optional JSON schema; returns content and whether it was cut off. The shared model's per-user limits apply to both callers |
+| gateway chat | api, worker | messages (each may carry pictures), max tokens, temperature, optional JSON schema; returns content and whether it was cut off. The shared model's per-user limits apply to both callers |
+| parser | worker | file bytes and their media type; returns text per unit with its location, whether a unit may hold more than its text, and the pictures of units that need one (without data where one could not be drawn) |
+| embedding API | api, worker | OpenAI-compatible; returns vectors of whatever size the model uses |
+| queue message | api, maintenance to worker | the job id only |
 
 On both gateway calls the api sends the user's session, and the user's chosen model is used. The
 worker sends its job's lease in the `x-job-lease` header: the account is the job's, and the model is
 the one that account had chosen when the job was queued. A lease reaches no other model, and stops
 working when the job stops.
-| parser | worker | file bytes and their media type; returns text per unit with its location, and whether a unit may hold more than its text |
-| embedding API | api, worker | OpenAI-compatible; returns vectors of whatever size the model uses |
-| queue message | api, maintenance to worker | the job id only |
 
 No internal route is reachable through the proxy.
 
@@ -246,7 +254,7 @@ defaults; the file lists them all, with comments.
 | One model call made by a background job | 120 s |
 | A rate-limited model (429) | retried once after 2 s, within the one call's 20 s |
 | Embedding a question | 15 s |
-| Parsing one file | 240 s and 1,024 MB of memory; the worker waits 30 s longer than the parser |
+| Parsing one file | 240 s for the text and 120 s more for pictures, each in 1,024 MB of memory; the worker waits 30 s longer than both |
 | Job lease | 120 s, renewed every 30 s |
 | Job failures before giving up | 5 |
 | Request bodies other than uploads and saving a note | 64 KB; the gateway's internal model call 16 MB |
@@ -261,6 +269,15 @@ defaults; the file lists them all, with comments.
 | Search | 30 passages from each search, 8 kept, fusion constant 60, 64 keyword terms |
 | Passages | cut near 350 tokens, never past 500 |
 | Page flagged | under 50 characters, over 5% unreadable, or an image over 50% of the page |
+| Page pictured | flagged for little readable text, or an image over 5% of the page, or at least 25 drawn shapes |
+| Page pictures | longest side 1,600 pixels, JPEG quality 80; at most 200 pages of one file |
+| Image file | 5 MB, longest side 12,000 pixels |
+| Reading a picture | 2,000 reply tokens; given up after 3 calls that run out of time. With none read yet, 3 pictures in a row refused or unreadable hold the file, up to 8 such replies about one picture, and 3 given up for time end it |
+| Pictures in one turn of a job | 5, then the job goes to the back of the queue |
+| Pictures of one file, drawn | 60 MB in all |
+| Storing pictures | unrecorded ones are removed after 1 hour |
+| One model call that carries pictures, for a question | 60 s, within the answer limit |
+| Pictures with one question | 4, of 10 MB in all; each counted as 1,500 tokens |
 | Answer | draft 1,500 and verify 600 reply tokens; at most 16 claims, 8 citations each, 4,000 characters each |
 | Conversation context | 6 earlier messages, 600 characters each |
 | Quiz | 5 questions unless asked otherwise, at most 20; 4 options each |

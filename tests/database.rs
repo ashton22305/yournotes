@@ -1160,6 +1160,23 @@ async fn with_material(w: &World, name: &str, hash: u8) -> (User, Uuid, Uuid) {
 }
 
 #[tokio::test]
+async fn a_quiz_reads_a_files_own_words_and_nothing_read_from_its_pictures() {
+    let w = world().await;
+    let (a, file, _) = with_material(&w, "a", 1).await;
+    for (seq, kind) in [(1, "transcription"), (2, "description")] {
+        let insert = "INSERT INTO chunk (account_id, notebook_id, source_id, seq, location, body, kind)
+            VALUES ($1, $2, $3, $4, '{\"page\":1}', $5, $5)";
+        let query = sqlx::query(insert).bind(a.id).bind(a.notebook).bind(file).bind(seq).bind(kind);
+        query.execute(&w.owner).await.unwrap();
+    }
+    create_quiz(&w, &a, &[file], &[]).await.unwrap();
+    let (lease, _) = claim(&w).await.unwrap();
+    let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
+    let found: Vec<(String,)> = sqlx::query_as("SELECT body FROM quiz_passages()").fetch_all(&mut *tx).await.unwrap();
+    assert_eq!(found, [("text".to_owned(),)]);
+}
+
+#[tokio::test]
 async fn a_quiz_is_only_of_its_owners_ready_material() {
     let w = world().await;
     let (a, file, note) = with_material(&w, "a", 1).await;
@@ -1316,4 +1333,86 @@ async fn a_quiz_with_nothing_to_publish_or_no_worker_left_fails_in_words() {
     exec_tx(&mut tx, "SELECT release_job('failed')").await;
     tx.commit().await.unwrap();
     assert!(one_text(&w, error).await.starts_with("failed: This quiz couldn't be made"));
+}
+
+/// Records a picture as the worker holding `lease` does.
+async fn add_picture(w: &World, u: &User, source: Uuid, lease: &str, unit: i32) -> yournotes::error::Result<Uuid> {
+    let mut tx = db::as_lease(&w.worker, lease).await?;
+    let picture = Uuid::new_v4();
+    let insert = "INSERT INTO picture (id, account_id, notebook_id, source_id, unit, location, media_type, size_bytes)
+        VALUES ($1, $2, $3, $4, $5, jsonb_build_object('page', $5), 'image/png', 1)";
+    let query = sqlx::query(insert).bind(picture).bind(u.id).bind(u.notebook).bind(source).bind(unit);
+    query.execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(picture)
+}
+
+async fn cite_picture(w: &World, u: &User, source: Uuid, picture: Option<Uuid>) -> yournotes::error::Result<()> {
+    let message = an_answer(w, u).await;
+    let mut tx = db::as_session(&w.api, &u.token).await?;
+    let insert = "INSERT INTO citation
+        (account_id, notebook_id, message_id, number, source_id, source_title, location, picture_id)
+        VALUES ($1, $2, $3, 1, $4, '', '{\"page\":1}', $5)";
+    let query = sqlx::query(insert).bind(u.id).bind(u.notebook).bind(message).bind(source).bind(picture);
+    query.execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_live_lease_queues_pictures_and_not_for_removal_at_once() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    upload(&w, &a, 1).await.unwrap();
+    let (lease, _) = claim(&w).await.unwrap();
+    let queue = async |lease: &str| {
+        let mut tx = db::as_lease(&w.worker, lease).await.unwrap();
+        let call = sqlx::query("SELECT queue_pictures($1, 60)").bind(vec![Uuid::new_v4()]);
+        let done = call.execute(&mut *tx).await;
+        tx.commit().await.ok();
+        done.is_ok()
+    };
+    assert!(!queue("forged").await);
+    assert!(queue(&lease).await);
+    assert_eq!(count(&w, "SELECT count(*) FROM file_cleanup WHERE queued_at > now()").await, 1);
+    assert_eq!(count(&w, "SELECT count(*) FROM file_cleanup").await, 1);
+}
+
+#[tokio::test]
+async fn a_picture_is_its_owners_alone_and_only_its_own_file_cites_it() {
+    let w = world().await;
+    let (a, b) = (user(&w, "a").await, user(&w, "b").await);
+    let (file, _) = upload(&w, &a, 1).await.unwrap();
+    let (lease, _) = claim(&w).await.unwrap();
+    let picture = add_picture(&w, &a, file, &lease, 1).await.unwrap();
+    assert_eq!((seen(&w.api, &a.token, "picture").await, seen(&w.api, &b.token, "picture").await), (1, 0));
+    // A lease records pictures of its own file only, whoever's name it gives.
+    let (other, _) = upload(&w, &b, 2).await.unwrap();
+    assert!(add_picture(&w, &b, other, &lease, 1).await.is_err());
+    assert!(add_picture(&w, &a, other, &lease, 2).await.is_err());
+    make_ready(&w, &a, file, &lease).await;
+    // Another person's job, and the owner's next one, see none of this file's pictures.
+    let (theirs, _) = claim(&w).await.unwrap();
+    let (second, _) = upload(&w, &a, 3).await.unwrap();
+    let (next, _) = claim(&w).await.unwrap();
+    for other_lease in [&theirs, &next] {
+        let mut tx = db::as_lease(&w.worker, other_lease).await.unwrap();
+        let pictures: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM picture").fetch_all(&mut *tx).await.unwrap();
+        assert!(pictures.is_empty());
+    }
+
+    cite_picture(&w, &a, file, Some(picture)).await.unwrap();
+    // Ready, and citable without the picture: so it is the picture that is refused.
+    make_ready(&w, &b, other, &theirs).await;
+    cite_picture(&w, &b, other, None).await.unwrap();
+    assert!(cite_picture(&w, &b, other, Some(picture)).await.is_err(), "another person's picture");
+    make_ready(&w, &a, second, &next).await;
+    cite_picture(&w, &a, second, None).await.unwrap();
+    assert!(cite_picture(&w, &a, second, Some(picture)).await.is_err(), "another file's picture");
+
+    // However it goes, its stored bytes are queued for removal, and the citation forgets it.
+    call(&w, &a, "SELECT delete_source($1)", file).await.unwrap();
+    let queued = format!("SELECT count(*) FROM file_cleanup WHERE source_id = '{picture}'");
+    assert_eq!(count(&w, &queued).await, 1);
+    assert_eq!(count(&w, "SELECT count(*) FROM citation WHERE picture_id IS NOT NULL").await, 0);
 }
