@@ -26,7 +26,8 @@ use yn_api::api;
 use yn_core::config::Limits;
 use yn_core::error::Code;
 use yn_core::llm::{Chat, ChatRequest, Embedder};
-use yn_core::model_client::Model;
+use yn_core::model_client::{GatewayClient, Model};
+use yn_core::parsing::ParserClient;
 use yn_core::storage::{Account, BlobStore, Blobs, JobQueue, Queue};
 use yn_core::vault::Vault;
 use yn_core::web;
@@ -132,9 +133,8 @@ fn a_worker(w: &World, limits: &Limits, files: (Blobs, Queue), embedder: Embedde
         blobs: files.0,
         queue: files.1,
         embedder,
-        gateway_url: String::new(),
-        parser_url: format!("http://127.0.0.1:{parser}"),
-        http: reqwest::Client::new(),
+        gateway: GatewayClient { http: reqwest::Client::new(), url: String::new() },
+        parser: ParserClient { http: reqwest::Client::new(), url: format!("http://127.0.0.1:{parser}") },
         limits: limits.clone(),
     }
 }
@@ -235,7 +235,7 @@ async fn stack_with(parser: &[(&str, &str)], change: impl FnOnce(&mut Limits)) -
     let (ports, internal) = Parts { w: &w, limits: &limits, fake_url: &fake_url }.start(&files, &embedder).await;
     let (parser_child, parser) = parser_process(parser).await;
     let mut worker = a_worker(&w, &limits, files.clone(), embedder, parser);
-    worker.gateway_url = format!("http://127.0.0.1:{internal}");
+    worker.gateway.url = format!("http://127.0.0.1:{internal}");
     Stack { w, limits, _fake: fake, _parser: parser_child, fake_url, ports, worker, blobs: files.0, queue: files.1 }
 }
 
