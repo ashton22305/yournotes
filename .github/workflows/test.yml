@@ -69,7 +69,9 @@ jobs:
       - run: sed -i '/^COMPOSE_FILE=/s|$|:deploy/compose.ci.yaml|' .env
       - uses: docker/setup-buildx-action@v3
       # Built apart from `up`, to keep the layers between runs; the compiled dependencies most of all.
-      # The test provider's image is the services' image again, so it shares their cache.
+      # The test provider and the parser build from the same compiled stage as the services, so they
+      # read the services' cache. Only main saves: every branch can read what main saved, and a copy
+      # for each pull request would push main's out of the repository's 10 GB.
       - uses: docker/bake-action@v6
         with:
           source: .
@@ -81,12 +83,11 @@ jobs:
           load: true
           set: |
             migrate.cache-from=type=gha,scope=service
-            migrate.cache-to=type=gha,scope=service,mode=max
             fake.cache-from=type=gha,scope=service
-            parser.cache-from=type=gha,scope=parser
-            parser.cache-to=type=gha,scope=parser,mode=max
+            parser.cache-from=type=gha,scope=service
             web.cache-from=type=gha,scope=web
-            web.cache-to=type=gha,scope=web,mode=max
+            ${{ github.ref == 'refs/heads/main' && 'migrate.cache-to=type=gha,scope=service,mode=max' || '' }}
+            ${{ github.ref == 'refs/heads/main' && 'web.cache-to=type=gha,scope=web,mode=max' || '' }}
       - run: docker compose up -d
       - name: wait for the proxy
         run: |
