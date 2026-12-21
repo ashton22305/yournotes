@@ -7,6 +7,7 @@ use crate::db;
 use crate::error::{Code, Error, Result};
 use crate::llm::{Embedder, vector_text};
 use crate::location::{Location, Unit};
+use crate::log::{job as log_job, job_error as log_error};
 use crate::parsing;
 use crate::storage::{Blobs, Queue};
 use crate::web::Shutdown;
@@ -30,15 +31,33 @@ pub fn parse_timeout(limits: &Limits) -> Duration {
     Duration::from_secs(limits.parse_seconds + limits.parser_grace_seconds)
 }
 
+/// How long the worker waits for the gateway: for a free slot, then the model call itself.
+pub fn job_call_timeout(limits: &Limits) -> Duration {
+    Duration::from_secs(limits.job_model_call_seconds + limits.model_wait_seconds)
+}
+
 pub fn renew_every(limits: &Limits) -> Duration {
     Duration::from_secs(limits.job_renew_seconds)
 }
 
-/// What a job reads: an uploaded file, or a version of a note.
+/// What a job reads: an uploaded file, or a version of a note. Or the quiz it makes.
 #[derive(Clone, Copy)]
 struct Subject {
     id: Uuid,
     note: bool,
+    quiz: bool,
+}
+
+/// The id under the name logs give its kind.
+impl From<Subject> for (&'static str, Uuid) {
+    fn from(subject: Subject) -> Self {
+        let name = match (subject.note, subject.quiz) {
+            (true, _) => "note_version_id",
+            (_, true) => "quiz_id",
+            _ => "file_id",
+        };
+        (name, subject.id)
+    }
 }
 
 /// The account and notebook it belongs to.
@@ -48,21 +67,8 @@ struct Owner {
     subject: Subject,
 }
 
-fn log_job(event: &str, subject: Subject, job: Uuid, code: Option<Code>) {
-    let id_as = |note: bool| (subject.note == note).then_some(subject.id);
-    let fields =
-        serde_json::json!({"file_id": id_as(false), "note_version_id": id_as(true), "job_id": job, "error_code": code});
-    crate::log::info(event, fields);
-}
-
-fn log_error(subject: Subject, detail: &str) {
-    let id_as = |note: bool| (subject.note == note).then_some(subject.id);
-    let fields = serde_json::json!({"file_id": id_as(false), "note_version_id": id_as(true), "detail": detail});
-    crate::log::error("job_error", fields);
-}
-
-const FIND_JOB: &str =
-    "SELECT coalesce(source_id, note_version_id), note_version_id IS NOT NULL, request_id FROM job WHERE id = $1";
+const FIND_JOB: &str = "SELECT coalesce(source_id, note_version_id, quiz_id), note_version_id IS NOT NULL,
+    quiz_id IS NOT NULL, request_id FROM job WHERE id = $1";
 const INSERT_SEGMENT: &str =
     "INSERT INTO segment (account_id, notebook_id, source_id, unit, location, method, producer, body)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
@@ -85,17 +91,16 @@ impl Worker {
             return Ok(false);
         };
         let mut tx = db::as_lease(&self.db, &lease).await?;
-        let found: (Uuid, bool, String) = sqlx::query_as(FIND_JOB).bind(job).fetch_one(&mut *tx).await?;
+        let found: (Uuid, bool, bool, String) = sqlx::query_as(FIND_JOB).bind(job).fetch_one(&mut *tx).await?;
         drop(tx);
-        let (subject, request_id) = (Subject { id: found.0, note: found.1 }, found.2);
+        let (subject, request_id) = (Subject { id: found.0, note: found.1, quiz: found.2 }, found.3);
         crate::log::REQUEST_ID.scope(request_id, self.run(&lease, job, subject, stop)).await;
         Ok(true)
     }
 
     /// The model the leased job was queued with, through the gateway, within its owner's limits.
     pub fn model(&self, lease: &str) -> GatewayModel {
-        let wait = Duration::from_secs(self.limits.job_model_call_seconds + self.limits.model_wait_seconds);
-        GatewayModel::for_job(self.http.clone(), &self.gateway_url, lease, wait)
+        GatewayModel::for_job(self.http.clone(), &self.gateway_url, lease, job_call_timeout(&self.limits))
     }
 
     async fn run(&self, lease: &str, job: Uuid, subject: Subject, stop: &Shutdown) {
@@ -118,7 +123,7 @@ impl Worker {
     /// Runs the job while its lease is kept. None when told to stop, with the job released.
     async fn supervised(&self, lease: &str, subject: Subject, stop: &Shutdown) -> Option<Result<()>> {
         let result = tokio::select! {
-            r = self.ingest(lease, subject) => r,
+            r = self.work(lease, subject) => r,
             () = self.keep_lease(lease) => Err(Error::lease_lost()),
             () = stop.wait() => {
                 self.call(lease, "SELECT release_job('shutdown')").await.ok();
@@ -126,6 +131,17 @@ impl Worker {
             }
         };
         Some(result)
+    }
+
+    async fn work(&self, lease: &str, subject: Subject) -> Result<()> {
+        if !subject.quiz {
+            return self.ingest(lease, subject).await;
+        }
+        // A model that is gone or was never chosen will not come back for this quiz.
+        self.make_quiz(lease).await.map_err(|e| match e.code {
+            Code::Conflict => Error::invalid(e.message),
+            _ => e,
+        })
     }
 
     async fn keep_lease(&self, lease: &str) {
@@ -389,5 +405,17 @@ mod tests {
         assert_eq!(parse, Duration::from_secs(limits.parse_seconds + limits.parser_grace_seconds));
         assert!(parse > Duration::from_secs(limits.parse_seconds));
         assert_eq!(renew_every(&limits), Duration::from_secs(limits.job_renew_seconds));
+        let call = limits.job_model_call_seconds + limits.model_wait_seconds;
+        assert_eq!(job_call_timeout(&limits), Duration::from_secs(call));
+    }
+
+    #[test]
+    fn logs_name_what_a_job_is_about() {
+        let id = Uuid::from_u128(1);
+        for (note, quiz, name) in
+            [(false, false, "file_id"), (true, false, "note_version_id"), (false, true, "quiz_id")]
+        {
+            assert_eq!(<(&str, Uuid)>::from(Subject { id, note, quiz }), (name, id));
+        }
     }
 }

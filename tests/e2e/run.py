@@ -202,6 +202,43 @@ def notes(student, other, notebook):
     check(kept["note"] is None and kept["title"] == "Plant notes", f"citation outlives the note: {kept}")
 
 
+def wait_for_quiz(person, quiz_id):
+    for _ in range(90):
+        quiz = person.call("GET", f"/api/quizzes/{quiz_id}", expect=200)
+        if quiz["status"] != "processing":
+            check(quiz["status"] == "ready", f"quiz ended {quiz['status']}: {quiz['error']}")
+            return quiz
+        time.sleep(1)
+    check(False, "quiz was never made")
+
+
+def quizzes(student, other, notebook, file_id):
+    """Make one from a file, answer a question, and delete it."""
+    wanted = {"count": 5, "files": [file_id], "notes": []}
+    path = f"/api/notebooks/{notebook}/quizzes"
+    other.call("POST", path, wanted, expect=404)
+    quiz = student.call("POST", path, wanted, expect=202)["id"]
+    made = wait_for_quiz(student, quiz)
+    check(0 < made["questions"] < 5 and made["attempts"] == [], f"only what the file supports: {made}")
+    attempt = student.call("POST", f"/api/quizzes/{quiz}/attempts", expect=201)
+    question = attempt["questions"][0]
+    check(question["answer"] is None and "page" not in json.dumps(attempt["questions"]),
+          f"no key or source before answering: {attempt}")
+    answers = f"/api/attempts/{attempt['id']}/answers"
+    choice = {"question": question["id"], "choice": 0}
+    answer = student.call("POST", answers, choice, expect=200)["answer"]
+    check(answer["correct"] in range(4) and answer["citations"][0]["file"] == file_id, f"answered: {answer}")
+    student.call("POST", answers, choice, expect=409)
+    listed = student.call("GET", f"/api/quizzes/{quiz}", expect=200)["attempts"]
+    check(len(listed) == 1 and listed[0]["answered"] == 1, f"attempts: {listed}")
+    for method, target, body in [("GET", path, None), ("GET", f"/api/quizzes/{quiz}", None),
+                                 ("GET", f"/api/attempts/{attempt['id']}", None), ("POST", answers, choice),
+                                 ("POST", f"/api/quizzes/{quiz}/attempts", None),
+                                 ("DELETE", f"/api/quizzes/{quiz}", None)]:
+        other.call(method, target, body, expect=404)
+    student.call("DELETE", f"/api/quizzes/{quiz}", expect=204)
+
+
 def main():
     guest = Person()
     for _ in range(60):
@@ -302,6 +339,9 @@ def main():
 
     notes(student, other, notebook)
     step("a note is written, cited and edited; the old answer still opens the version it used")
+
+    quizzes(student, other, notebook, f["id"])
+    step("a quiz is made from a file and taken; the key comes only with an answer")
 
     student.call("DELETE", f"/api/sources/{f['id']}", expect=204)
     old = student.call("GET", f"/api/conversations/{conversation}/messages", expect=200)[1]["citations"][0]

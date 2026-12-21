@@ -68,6 +68,7 @@ async fn settings(State(app): State<Arc<Api>>, Session(token): Session) -> Resul
         "file_poll_seconds": l.file_poll_seconds,
         "deletion_days": l.deletion_days,
         "default_model": default_model,
+        "quiz_questions": {"default": l.quiz_default_questions, "max": l.quiz_max_questions},
     })))
 }
 

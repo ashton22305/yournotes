@@ -200,6 +200,7 @@ fieldset {
   /* Everything a finger has to hit is at least 44px each way. */
   button,
   .button,
+  .choice,
   input,
   select,
   textarea,
