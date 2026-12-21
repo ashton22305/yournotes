@@ -278,7 +278,7 @@ def main():
     step("the admin adds a student, who cannot use admin routes or an ungranted private address")
 
     notebook = student.call("POST", "/api/notebooks", {"name": "Biology"}, expect=201)["id"]
-    status, body = upload(student, notebook, "picture.png", b"\x89PNG\r\n\x1a\n\0\0\0")
+    status, body = upload(student, notebook, "picture.gif", b"GIF89a\0\0\0\0\0")
     check(status == 422, f"a type that cannot be added: {status} {body}")
     lecture = pdf(["Cell division", "Mitosis produces two genetically identical daughter cells."],
                   ["Respiration", "The mitochondrion is the main site of aerobic respiration."])
