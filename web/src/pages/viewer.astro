@@ -1,0 +1,12 @@
+---
+import Page from '../components/Page.astro';
+---
+
+<Page title="Text">
+  <div id="app"></div>
+</Page>
+<script>
+  import { mount } from 'svelte';
+  import Viewer from '../components/Viewer.svelte';
+  mount(Viewer, { target: document.getElementById('app')! });
+</script>

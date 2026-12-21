@@ -12,9 +12,14 @@
     type SourceFile,
     type Stage,
   } from '../lib/api';
+  import { Notes } from '../lib/notes.svelte';
   import Answer from './Answer.svelte';
+  import NoteEditor from './NoteEditor.svelte';
+  import NoteList from './NoteList.svelte';
 
   const id = new URLSearchParams(location.search).get('id') ?? '';
+  const notes = new Notes(id);
+  const FILE_TYPES = '.pdf,.docx,.doc,.pptx,.ppt,.txt,.md,.markdown';
 
   let notebook = $state<Notebook | null>(null);
   let files = $state<SourceFile[]>([]);
@@ -32,8 +37,8 @@
   let pollSeconds = $state<number | null>(null);
 
   const states = { uploading: 'Uploading', queued: 'Waiting', processing: 'Reading', ready: 'Ready', failed: '' };
-  const busy = $derived(files.some((f) => f.status === 'queued' || f.status === 'processing'));
-  const ready = $derived(files.some((f) => f.status === 'ready'));
+  const busy = $derived(notes.processing || files.some((f) => f.status === 'queued' || f.status === 'processing'));
+  const ready = $derived(notes.ready || files.some((f) => f.status === 'ready'));
 
   async function loadFiles() {
     files = await api('GET', `/api/notebooks/${id}/sources`);
@@ -42,7 +47,7 @@
     try {
       pollSeconds = (await api<{ file_poll_seconds: number }>('GET', '/api/settings')).file_poll_seconds;
       notebook = await api('GET', `/api/notebooks/${id}`);
-      await loadFiles();
+      await Promise.all([loadFiles(), notes.load()]);
       conversations = await api('GET', `/api/notebooks/${id}/conversations`);
       const models = await api<Models>('GET', '/api/endpoints');
       usable = models.choice === 'shared' ? models.shared !== null : models.choice !== null;
@@ -57,11 +62,11 @@
     messages = conversation ? await api('GET', `/api/conversations/${conversation}/messages`) : [];
   }
 
-  // While any file is being processed, look again every few seconds.
+  // While any file or note is being processed, look again every few seconds.
   $effect(() => {
     if (!busy || pollSeconds === null) return;
     const timer = setInterval(() => {
-      void loadFiles().catch(() => {});
+      void Promise.all([loadFiles(), notes.load()]).catch(() => {});
     }, pollSeconds * 1000);
     return () => clearInterval(timer);
   });
@@ -152,12 +157,14 @@
 {:else if notebook}
   <h1>{notebook.name}</h1>
   <div class="tabs row">
-    <button aria-pressed={tab === 'files'} onclick={() => (tab = 'files')}>Files</button>
-    <button aria-pressed={tab === 'conversation'} onclick={() => (tab = 'conversation')}>Conversation</button>
+    <button aria-pressed={tab === 'files'} onclick={() => (tab = 'files')}>Files and notes</button>
+    <button aria-pressed={tab === 'conversation'} onclick={() => (tab = 'conversation')}>
+      {notes.draft ? 'Note' : 'Conversation'}
+    </button>
   </div>
   <div class="columns">
-    <section class:hidden={tab !== 'files'} aria-label="Files">
-      <label class="file">Add file <input type="file" accept="application/pdf" multiple onchange={add} /></label>
+    <section class:hidden={tab !== 'files'} aria-label="Files and notes">
+      <label class="file">Add file <input type="file" accept={FILE_TYPES} multiple onchange={add} /></label>
       {#if fileError}<p class="error" role="alert">{fileError}</p>{/if}
       <ul class="list">
         {#each uploading as name, i (i)}<li>{name}<br /><span class="secondary">Uploading</span></li>{/each}
@@ -187,8 +194,15 @@
           <li class="secondary">No files yet.</li>
         {/each}
       </ul>
+      <NoteList {notes} opened={() => (tab = 'conversation')} />
     </section>
-    <section class:hidden={tab !== 'conversation'} aria-label="Conversation">
+    {#if notes.draft}
+      <section class:hidden={tab !== 'conversation'} aria-label="Note">
+        <NoteEditor {notes} />
+      </section>
+    {/if}
+    <!-- Only hidden while a note is open, so a half-typed question is still there afterwards. -->
+    <section class:hidden={tab !== 'conversation'} hidden={!!notes.draft} aria-label="Conversation">
       <div class="row">
         <label class="grow">
           Conversation
@@ -228,7 +242,7 @@
               }}></textarea>
           </label>
           <button class="primary" disabled={!ready || !!working}>Ask</button>
-          {#if !ready}<span class="secondary">Add a file and wait for it to be ready.</span>{/if}
+          {#if !ready}<span class="secondary">Add a file or a note and wait for it to be ready.</span>{/if}
         </form>
       {/if}
     </section>
