@@ -99,6 +99,10 @@ label {
   display: block;
   margin: 8px 0;
 }
+/* Some browsers give a file field a width of its own, wider than a narrow screen. */
+input[type='file'] {
+  max-width: 100%;
+}
 input:not([type='radio']):not([type='file']):not([type='checkbox']),
 textarea,
 select {
@@ -193,11 +197,44 @@ fieldset {
   .hidden {
     display: none;
   }
+  /* Everything a finger has to hit is at least 44px each way. */
   button,
   .button,
   input,
   select,
-  nav a {
+  textarea,
+  summary,
+  a,
+  label.row,
+  .choice {
     min-height: 44px;
+  }
+  button,
+  .button,
+  a {
+    min-width: 44px;
+  }
+  a,
+  summary {
+    padding-block: 10px;
+  }
+  a {
+    display: inline-block;
+  }
+  label.row,
+  .choice {
+    align-items: center;
+  }
+  /* A citation is then a line to itself, so it needs no brackets. */
+  .cite {
+    display: block;
+  }
+  .cite::before,
+  .cite::after {
+    content: none;
+  }
+  /* A name gets a line of its own, rather than what the buttons beside it leave. */
+  .list li.row .grow {
+    flex-basis: 100%;
   }
 }

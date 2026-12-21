@@ -934,23 +934,24 @@ so these are the tests that count the start-up code.
 
 ### Frontend
 
-What checks the web code today: `svelte-check`, ESLint with the same size and complexity limits as
-Rust, Prettier, `knip`, `jscpd`, a build that fails on anything the CSP forbids, unit and component
-tests of `web/src` with a coverage floor (`web/tests`, Vitest), and one Playwright
-script (`tests/e2e/browser.py`). The script clicks through the screens in Chromium against the test
-stack, fails on any console error and checks that a notebook does not scroll sideways at 320px.
+The web code is checked by `svelte-check`, ESLint with the same size and complexity limits as Rust,
+Prettier, `knip`, `jscpd`, a build that fails on anything the CSP forbids, unit and component tests
+of `web/src` with a coverage floor (`web/tests`, Vitest), and browser tests (Playwright,
+`tests/e2e/browser.py`) against the test stack.
 
-The script stops at its first failure and does not try what goes wrong. Decided, to be built before
-quizzes:
+The browser tests are split by screen (`tests/e2e/screens`), each test with cookies of its own, and
+all of them run even when one fails. Any console error fails a test, apart from the browser's own
+note of a request that a test failed on purpose.
 
-- **Browser tests** split by screen, including what the test stack does not produce on its own,
-  faked in Playwright: a failed upload, an answer stream that breaks midway, a reply that arrives
-  after the user has moved on.
-- **Accessibility:** an axe scan of each screen.
-- **Phone layout:** on every screen, no sideways scroll at 320px and touch targets of at least 44px.
-- **Browsers:** Chromium, Firefox and WebKit.
+- **Failures** the test stack does not produce are faked in Playwright: a failed upload, an answer
+  stream that breaks off midway, a reply that arrives after the user has moved on.
+- **Accessibility:** axe scans each screen, in the light and dark colours and at both sizes. No rule
+  is turned off. The scanner's version is pinned by `tests/e2e/package-lock.json`.
+- **Phone layout:** on every screen, no sideways scroll at 320px, and every link, button and field
+  is at least 44px each way, links in running text included.
+- **Browsers:** Chromium, Firefox and WebKit, one CI job each.
 
-Screenshots are not compared.
+Screenshots are kept when a test fails; they are not compared.
 
 The Rust floor has no exception either: the start-up code in `src/bin` counts towards it.
 
