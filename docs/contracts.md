@@ -12,7 +12,7 @@ of it. Links are in the MVP but not yet built.
 | auth | database, Entra External ID |
 | admin | database, Entra External ID |
 | api | database, file store, queue, embedding API, gateway |
-| worker | database, file store, queue, embedding API, parser, gateway (for scans, later) |
+| worker | database, file store, queue, embedding API, parser, gateway |
 | gateway | database, chat models |
 | maintenance | database, file store, queue |
 | parser | nothing |
@@ -179,8 +179,13 @@ one.
 
 | Call | Caller | Contract |
 |---|---|---|
-| gateway model | api | the context size of the user's chosen model |
-| gateway chat | api, worker | messages, max tokens, temperature, optional JSON schema; returns content and whether it was cut off. The api sends the session; the worker sends its lease |
+| gateway model | api, worker | the context size of the model, and whether it reads images |
+| gateway chat | api, worker | messages, max tokens, temperature, optional JSON schema; returns content and whether it was cut off. The shared model's per-user limits apply to both callers |
+
+On both gateway calls the api sends the user's session, and the user's chosen model is used. The
+worker sends its job's lease in the `x-job-lease` header: the account is the job's, and the model is
+the one that account had chosen when the job was queued. A lease reaches no other model, and stops
+working when the job stops.
 | parser | worker | file bytes and their media type; returns text per unit with its location, and whether a unit may hold more than its text |
 | embedding API | api, worker | OpenAI-compatible; returns vectors of whatever size the model uses |
 | queue message | api, maintenance to worker | the job id only |
@@ -212,6 +217,7 @@ defaults; the file lists them all, with comments.
 | Session | 30 days |
 | Whole answer | 60 s |
 | One model call, and waiting for a free slot | 20 s and 10 s, within the answer limit |
+| One model call made by a background job | 120 s |
 | A rate-limited model (429) | retried once after 2 s, within the one call's 20 s |
 | Embedding a question | 15 s |
 | Parsing one file | 240 s and 1,024 MB of memory; the worker waits 30 s longer than the parser |

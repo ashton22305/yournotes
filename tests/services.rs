@@ -20,7 +20,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use yournotes::config::Limits;
-use yournotes::llm::Embedder;
+use yournotes::error::Code;
+use yournotes::llm::{Chat, ChatRequest, Embedder};
 use yournotes::oidc::{Directory, Provider};
 use yournotes::services::{admin, api, auth, gateway, worker};
 use yournotes::storage::{Account, Blobs, Queue};
@@ -120,6 +121,7 @@ fn a_worker(w: &World, limits: &Limits, files: (Blobs, Queue), embedder: Embedde
         blobs: files.0,
         queue: files.1,
         embedder,
+        gateway_url: String::new(),
         parser_url: format!("http://127.0.0.1:{parser}"),
         http: reqwest::Client::new(),
         limits: limits.clone(),
@@ -191,10 +193,10 @@ impl Parts<'_> {
         self.serve(api::router(Arc::new(state)), Some(ORIGIN), self.limits.json_body_bytes()).await
     }
 
-    /// The ports of the auth, admin, api and gateway services.
-    async fn start(&self, files: &(Blobs, Queue), embedder: &Embedder) -> [u16; 4] {
+    /// The ports of the auth, admin, api and gateway services, and the gateway's internal one.
+    async fn start(&self, files: &(Blobs, Queue), embedder: &Embedder) -> ([u16; 4], u16) {
         let (gateway, internal) = self.gateway().await;
-        [self.auth().await, self.admin().await, self.api(files, embedder, internal).await, gateway]
+        ([self.auth().await, self.admin().await, self.api(files, embedder, internal).await, gateway], internal)
     }
 }
 
@@ -205,9 +207,10 @@ async fn stack() -> Stack {
     let fake_url = format!("http://127.0.0.1:{}", fake.port);
     let files = storage().await;
     let embedder = Embedder::new(&format!("{fake_url}/v1"), None, "fake-embedding");
-    let ports = Parts { w: &w, limits: &limits, fake_url: &fake_url }.start(&files, &embedder).await;
+    let (ports, internal) = Parts { w: &w, limits: &limits, fake_url: &fake_url }.start(&files, &embedder).await;
     let (parser_child, parser) = parser_process(&[]).await;
-    let worker = a_worker(&w, &limits, files.clone(), embedder, parser);
+    let mut worker = a_worker(&w, &limits, files.clone(), embedder, parser);
+    worker.gateway_url = format!("http://127.0.0.1:{internal}");
     Stack { w, limits, _fake: fake, _parser: parser_child, fake_url, ports, worker, blobs: files.0, queue: files.1 }
 }
 
@@ -784,4 +787,34 @@ async fn after_the_embedding_model_changes_a_file_is_embedded_again_and_answers(
     let models: Vec<(String,)> =
         sqlx::query_as("SELECT DISTINCT embedding_model FROM chunk").fetch_all(&s.w.owner).await.unwrap();
     assert_eq!(models, [("another-model".to_owned(),)]);
+}
+
+/// A claimed job: its lease and id.
+async fn claimed(s: &Stack) -> (String, uuid::Uuid) {
+    sqlx::query_as("SELECT lease, job_id FROM claim_job()").fetch_one(&s.w.worker).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_job_calls_the_model_it_was_queued_with_using_only_its_lease() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let notebook = id(&c.student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    c.student.upload(&notebook, "lecture.pdf", &lecture()).await;
+    let (lease, job) = claimed(&s).await;
+    let ask = || ChatRequest::new("Say OK.", "{}".into(), 20, None);
+    let model = s.worker.model(&lease);
+    let info = model.info().await.unwrap();
+    assert_eq!((info.context_size, info.vision), (16000, false));
+    assert!(model.chat(ask()).await.unwrap().content.contains("OK"));
+    // The call is counted against the student, as their own questions are.
+    let spent: (i64,) =
+        sqlx::query_as("SELECT sum(tokens)::bigint FROM shared_usage").fetch_one(&s.w.owner).await.unwrap();
+    assert_eq!(spent.0, 100);
+    sqlx::query("UPDATE shared_usage SET tokens = 2000000").execute(&s.w.owner).await.unwrap();
+    assert_eq!(model.chat(ask()).await.err().unwrap().code, Code::RateLimited);
+
+    // The model is the job's own, whatever is chosen afterwards; without it there is none.
+    sqlx::query("UPDATE job SET endpoint_id = NULL WHERE id = $1").bind(job).execute(&s.w.owner).await.unwrap();
+    assert_eq!(model.chat(ask()).await.err().unwrap().code, Code::Conflict);
+    assert_eq!(s.worker.model("not-a-lease").info().await.err().unwrap().code, Code::Unauthenticated);
 }

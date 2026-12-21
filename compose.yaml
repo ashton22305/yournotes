@@ -108,6 +108,7 @@ services:
       <<: [*storage, *embedding]
       DATABASE_URL: postgres://worker:${WORKER_DB_PASSWORD:-}@postgres/yournotes
       PARSER_URL: http://parser:8080
+      GATEWAY_URL: http://172.30.14.250:8081
     networks: [data, parse, embed, models]
     depends_on: *after
 

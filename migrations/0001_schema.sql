@@ -296,6 +296,7 @@ CREATE TABLE job (
   notebook_id uuid NOT NULL,
   source_id uuid,                        -- a job reads a file or a note version
   note_version_id uuid,
+  endpoint_id uuid REFERENCES endpoint ON DELETE SET NULL,   -- the model the job was queued with
   state text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'running', 'done', 'failed')),
   failures integer NOT NULL DEFAULT 0,
   waits integer NOT NULL DEFAULT 0,

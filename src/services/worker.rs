@@ -1,6 +1,7 @@
 //! Turns uploaded files and saved notes into searchable text. It reaches only the file or note
 //! version named by the job it holds.
 
+use super::model_client::GatewayModel;
 use crate::config::Limits;
 use crate::db;
 use crate::error::{Code, Error, Result};
@@ -19,6 +20,7 @@ pub struct Worker {
     pub queue: Queue,
     pub embedder: Embedder,
     pub parser_url: String,
+    pub gateway_url: String,
     pub http: reqwest::Client,
     pub limits: Limits,
 }
@@ -90,6 +92,12 @@ impl Worker {
         Ok(true)
     }
 
+    /// The model the leased job was queued with, through the gateway, within its owner's limits.
+    pub fn model(&self, lease: &str) -> GatewayModel {
+        let wait = Duration::from_secs(self.limits.job_model_call_seconds + self.limits.model_wait_seconds);
+        GatewayModel::for_job(self.http.clone(), &self.gateway_url, lease, wait)
+    }
+
     async fn run(&self, lease: &str, job: Uuid, subject: Subject, stop: &Shutdown) {
         log_job("job_started", subject, job, None);
         let Some(result) = self.supervised(lease, subject, stop).await else {
@@ -136,8 +144,8 @@ impl Worker {
             Code::LeaseLost => Ok(()), // Someone else's now; write nothing.
             // About the file: final, in the student's words.
             Code::Invalid => self.fail(lease, &outcome.message).await,
-            // An offline dependency never fails the job.
-            Code::Unavailable => self.call(lease, "SELECT release_job('waiting')").await,
+            // An offline dependency never fails the job, nor does its owner's limit running out.
+            Code::Unavailable | Code::RateLimited => self.call(lease, "SELECT release_job('waiting')").await,
             _ => self.call(lease, "SELECT release_job('failed')").await,
         };
         settled.err().map_or(outcome.code, |e| e.code)
