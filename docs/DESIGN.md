@@ -955,8 +955,6 @@ The Rust floor also loses its exception: the start-up code in `src/bin` will cou
 
 Audio is out of scope.
 
-Next: run the evaluation (section 17) before building the rest of step 7.
-
 ## 19. Possible later: paid subscriptions
 
 Not in the MVP and not yet designed. The idea is a Stripe-billed subscription that includes model
@@ -972,8 +970,7 @@ terms and privacy are to be worked out then.
 Decided for the cloud:
 
 - **Shared chat model.** A paid provider that does not train on what it is sent.
-- **Embedding provider.** Azure OpenAI. The local model stays for local use, so the evaluation has
-  to be run with both.
+- **Embedding provider.** Azure OpenAI. The local model stays for local use.
 - **First request after idle.** Scale to zero, measure, then decide whether to keep any app running.
 
 Still open:
