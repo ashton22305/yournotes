@@ -20,6 +20,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 const REFUSED: &str = "The model refused the request.";
+const RATE_LIMITED: &str = "The model is rate limited. Try again.";
 
 pub struct Gateway {
     pub db: PgPool,
@@ -204,13 +205,22 @@ fn paid(error: Error) -> Failed {
     Failed { error, billed: true }
 }
 
+/// A model that cannot answer now: rate limited is said as such, under the same code.
+fn busy(status: u16) -> Error {
+    let mut error = down();
+    if status == StatusCode::TOO_MANY_REQUESTS.as_u16() {
+        error.message = RATE_LIMITED.into();
+    }
+    error
+}
+
 /// What a status other than success means. Nothing for success.
 fn refusal_for(status: u16) -> Option<Error> {
     match status {
         200 => None,
         401 | 403 => Some(unusable("The model rejected the key.")),
         404 => Some(unusable("No model was found at that URL with that name.")),
-        429 | 500..=599 => Some(down()),
+        429 | 500..=599 => Some(busy(status)),
         400 | 422 => Some(unusable(REFUSED)),
         _ => Some(unusable("The model returned an unexpected response.")),
     }
@@ -227,11 +237,13 @@ async fn read_bounded(mut response: reqwest::Response, max_reply: usize) -> std:
     Ok(bytes)
 }
 
-/// How long a call may take, and how much reply is kept.
+/// How long a call may take, how much reply is kept, and how long to wait before trying a rate
+/// limited model again.
 #[derive(Clone, Copy)]
 struct Bounds {
     timeout: Duration,
     max_reply: usize,
+    retry_wait: Duration,
 }
 
 /// One request to the model, with the response bounded. Error bodies are never read into logs.
@@ -253,6 +265,26 @@ async fn post_model(
     }
     let bytes = read_bounded(response, bounds.max_reply).await?;
     serde_json::from_slice(&bytes).map_err(|_| paid(unusable("The model's reply couldn't be read.")))
+}
+
+/// A rate limited call is made once more after a short wait. Both tries and the wait fit within the
+/// call's one time limit, so the answer's limit is not stretched.
+async fn post_retrying(
+    client: &reqwest::Client,
+    base_url: &str,
+    key: Option<&str>,
+    body: &serde_json::Value,
+    bounds: Bounds,
+) -> std::result::Result<serde_json::Value, Failed> {
+    let started = Instant::now();
+    let first = post_model(client, base_url, key, body, bounds).await;
+    let left = bounds.timeout.saturating_sub(started.elapsed() + bounds.retry_wait);
+    let limited = first.as_ref().is_err_and(|f| f.error.message == RATE_LIMITED);
+    if !limited || left.is_zero() {
+        return first;
+    }
+    tokio::time::sleep(bounds.retry_wait).await;
+    post_model(client, base_url, key, body, Bounds { timeout: left, ..bounds }).await
 }
 
 fn content(reply: &serde_json::Value) -> Option<ChatReply> {
@@ -303,7 +335,7 @@ struct Target<'a> {
     reasoning: bool,
 }
 
-/// Sends the request once. Also gives the tokens spent.
+/// Sends the request, again if rate limited. Also gives the tokens spent.
 async fn complete(
     to: &Target<'_>,
     request: &ChatRequest,
@@ -313,7 +345,7 @@ async fn complete(
     let prompt = prompt_tokens(request);
     let cap = allowance(request, to.reasoning, headroom, to.context, prompt);
     let body = request_body(to.model, request, to.reasoning, cap);
-    match post_model(to.client, to.base_url, to.key, &body, bounds).await {
+    match post_retrying(to.client, to.base_url, to.key, &body, bounds).await {
         Ok(reply) => {
             let out = content(&reply);
             let estimate = prompt + out.as_ref().map_or(0, |o| estimate_tokens(&o.content));
@@ -335,8 +367,11 @@ async fn probe(to: &Target<'_>, limits: &crate::config::Limits) -> Result<()> {
         temperature: 0.0,
         schema: None,
     };
-    let bounds =
-        Bounds { timeout: Duration::from_secs(limits.model_probe_seconds), max_reply: limits.model_reply_max_bytes() };
+    let bounds = Bounds {
+        timeout: Duration::from_secs(limits.model_probe_seconds),
+        max_reply: limits.model_reply_max_bytes(),
+        retry_wait: Duration::from_secs(limits.model_retry_seconds),
+    };
     // No headroom: a reasoning model may spend all of this thinking, and an empty reply cut short is
     // still proof that the address, the key and the model name work.
     let reply = complete(to, &request, 0, bounds).await.0?;
@@ -691,7 +726,8 @@ impl Chatting {
         let (base_url, model) = (&self.route.base_url, &self.endpoint.model);
         let target = Target { client, base_url, key, model, context, reasoning: self.endpoint.reasoning };
         let limits = &self.app.limits;
-        let bounds = Bounds { timeout: self.app.call_timeout(), max_reply: limits.model_reply_max_bytes() };
+        let retry_wait = Duration::from_secs(limits.model_retry_seconds);
+        let bounds = Bounds { timeout: self.app.call_timeout(), max_reply: limits.model_reply_max_bytes(), retry_wait };
         complete(&target, &self.request, limits.reasoning_headroom_tokens, bounds).await
     }
 
@@ -768,7 +804,7 @@ mod tests {
         let url = netguard::normalize(&format!("http://{bounce}/v1")).unwrap().1;
         // The address is private, so the test holds a grant for it.
         let client = netguard::client(&url, true, &[]).await.unwrap();
-        let bounds = Bounds { timeout: Duration::from_secs(5), max_reply: 1 << 20 };
+        let bounds = Bounds { timeout: Duration::from_secs(5), max_reply: 1 << 20, retry_wait: Duration::ZERO };
         let reply = post_model(&client, &format!("http://{bounce}/v1"), None, &serde_json::json!({}), bounds).await;
         let Err(failed) = reply else { panic!("a redirect is not a reply") };
         assert_eq!(failed.error.code, Code::Upstream);
@@ -836,5 +872,72 @@ mod refusals {
         assert!(!unpaid(down()).billed);
         assert!(paid(down()).billed);
         assert_eq!(paid(unusable("x")).error.code, Code::Upstream);
+    }
+}
+
+#[cfg(test)]
+mod rate_limits {
+    use super::*;
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const REPLY: &str = r#"{"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}]}"#;
+
+    /// A model that answers 429 to its first `limited` calls, and the count of calls made.
+    async fn limiting(limited: usize) -> (String, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let answer = post(move || {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let status = if n < limited { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::OK };
+                (status, REPLY).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let router = Router::new().route("/v1/chat/completions", answer);
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (base, hits)
+    }
+
+    async fn call(limited: usize, timeout: u64, wait: u64) -> (Result<serde_json::Value>, usize) {
+        let (base, hits) = limiting(limited).await;
+        let client = netguard::client(&netguard::normalize(&base).unwrap().1, true, &[]).await.unwrap();
+        let bounds = Bounds {
+            timeout: Duration::from_millis(timeout),
+            max_reply: 1 << 20,
+            retry_wait: Duration::from_millis(wait),
+        };
+        let reply = post_retrying(&client, &base, None, &serde_json::json!({}), bounds).await;
+        (reply.map_err(|f| f.error), hits.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_model_is_tried_once_more() {
+        let (reply, hits) = call(1, 5000, 10).await;
+        assert!(reply.is_ok() && hits == 2, "{hits}");
+        let (reply, hits) = call(2, 5000, 10).await;
+        let error = reply.unwrap_err();
+        assert_eq!((error.code, error.message.as_str(), hits), (Code::Unavailable, RATE_LIMITED, 2));
+    }
+
+    #[tokio::test]
+    async fn there_is_no_retry_when_the_wait_would_pass_the_calls_time_limit() {
+        let (reply, hits) = call(1, 1000, 2000).await;
+        assert_eq!((reply.unwrap_err().message.as_str(), hits), (RATE_LIMITED, 1));
+    }
+
+    #[tokio::test]
+    async fn saving_a_rate_limited_model_says_it_is_rate_limited() {
+        let (base, hits) = limiting(usize::MAX).await;
+        let client = netguard::client(&netguard::normalize(&base).unwrap().1, true, &[]).await.unwrap();
+        let target =
+            Target { client: &client, base_url: &base, key: None, model: "m", context: 8000, reasoning: false };
+        let mut limits = crate::config::Limits::defaults().unwrap();
+        limits.model_retry_seconds = 0;
+        let error = probe(&target, &limits).await.unwrap_err();
+        assert_eq!((error.message.as_str(), hits.load(Ordering::SeqCst)), (RATE_LIMITED, 2));
+        assert_eq!(busy(StatusCode::SERVICE_UNAVAILABLE.as_u16()).message, down().message);
     }
 }

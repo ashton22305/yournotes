@@ -611,3 +611,21 @@ async fn a_queued_message_is_hidden_while_it_is_handled_and_gone_once_deleted() 
     queue.delete(&message).await.unwrap();
     queue.delete(&message).await.unwrap();
 }
+
+#[tokio::test]
+async fn after_the_embedding_model_changes_a_file_is_embedded_again_and_answers() {
+    let mut s = stack().await;
+    let c = cast(&s).await;
+    let notebook = id(&c.student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    let file = id(&c.student.upload(&notebook, "lecture.pdf", &lecture()).await.json());
+    process(&s).await;
+    s.worker.embedder.model = "another-model".into();
+    assert_eq!(yournotes::setup::reembed(&s.w.owner, "another-model").await.unwrap(), 1);
+    let path = format!("/api/sources/{file}");
+    assert_eq!(c.student.ok("GET", &path, None, 200).await["status"], "processing");
+    process(&s).await;
+    assert_eq!(c.student.ok("GET", &path, None, 200).await["status"], "ready");
+    let models: Vec<(String,)> =
+        sqlx::query_as("SELECT DISTINCT embedding_model FROM chunk").fetch_all(&s.w.owner).await.unwrap();
+    assert_eq!(models, [("another-model".to_owned(),)]);
+}

@@ -210,6 +210,7 @@ defaults; the file lists them all, with comments.
 | Session | 30 days |
 | Whole answer | 60 s |
 | One model call, and waiting for a free slot | 20 s and 10 s, within the answer limit |
+| A rate-limited model (429) | retried once after 2 s, within the one call's 20 s |
 | Embedding a question | 15 s |
 | Parsing one file | 240 s and 1,024 MB of memory; the worker waits 30 s longer than the parser |
 | Job lease | 120 s, renewed every 30 s |
@@ -253,6 +254,7 @@ defaults; the file lists them all, with comments.
 One JSON line per event: `time`, `level`, `service`, `event`, `request_id`, and where relevant
 `account_id`, `file_id`, `duration_ms`, `error_code`. Every line written while handling a signed-in
 request carries its `account_id`. Never document text, questions, answers,
-tokens or keys. The request id travels between services and in queue messages.
+tokens or keys. Search logs the ids of the passages it ranked best (`passages_found`), which the
+evaluation reads. The request id travels between services and in queue messages.
 
 Audit records: time, admin, action, account acted on.

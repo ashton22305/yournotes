@@ -23,7 +23,7 @@ x-storage: &storage
 
 x-embedding: &embedding
   EMBEDDING_URL: ${EMBEDDING_URL:-http://embedder:8080/v1}
-  EMBEDDING_MODEL: ${EMBEDDING_MODEL:-nomic-embed-text-v1.5}
+  EMBEDDING_MODEL: &embedding-model ${EMBEDDING_MODEL:-nomic-embed-text-v1.5}
   EMBEDDING_KEY: ${EMBEDDING_KEY:-}
 
 x-after-migrate: &after
@@ -141,6 +141,8 @@ services:
     environment:
       <<: *storage
       DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@postgres/yournotes
+      # For `migrate reembed`.
+      EMBEDDING_MODEL: *embedding-model
       AUTH_DB_PASSWORD: ${AUTH_DB_PASSWORD}
       ADMIN_DB_PASSWORD: ${ADMIN_DB_PASSWORD}
       API_DB_PASSWORD: ${API_DB_PASSWORD}
