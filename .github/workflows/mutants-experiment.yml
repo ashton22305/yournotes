@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [cargo, cargo-mold, nextest, nextest-mold]
+        variant: [cargo-incremental, nextest-incremental, nextest-mold-incremental]
         repeat: [1, 2]
     services:
       postgres:
@@ -48,7 +48,11 @@ jobs:
           readelf -p .comment "$RUNNER_TEMP/h"
           nproc
       - name: the same sample of mutants in every variant
+        # The toolchain action turns incremental builds off for the whole job.
+        env:
+          CARGO_INCREMENTAL: ${{ contains(matrix.variant, 'incremental') && '1' || '0' }}
         run: |
+          echo "CARGO_INCREMENTAL=$CARGO_INCREMENTAL"
           total=$(cargo mutants --list | wc -l)
           shards=$((total / 24))
           echo "$total mutants; taking shard 0 of $shards"
