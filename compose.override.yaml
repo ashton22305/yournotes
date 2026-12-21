@@ -63,6 +63,14 @@ services:
   parser:
     build: {args: {FEATURES: testkit}}
 
+  # Links may reach the test provider's pages, which are on a private address.
+  fetcher:
+    build: {args: {FEATURES: testkit}}
+    environment:
+      FETCH_PRIVATE: fake:8080
+    # Shared with the test provider alone, so that it reaches no more here than in production.
+    networks: [fakeweb]
+
   # Also sets the shared model: the test provider's, or OpenRouter's if there is a key.
   migrate:
     build: {args: {FEATURES: testkit}}
@@ -94,8 +102,9 @@ services:
       FAKE_URL: http://fake:8080
       FAKE_PUBLIC_URL: http://localhost:8090
     ports: ["127.0.0.1:8090:8080"]
-    networks: [faketest]
+    networks: [faketest, fakeweb]
 
 networks:
   # Outside the blocked Compose range, so the gateway may be granted access to the fake model.
   faketest: {ipam: {config: [{subnet: 10.213.0.0/24}]}}
+  fakeweb: {ipam: {config: [{subnet: 10.213.1.0/24}]}}

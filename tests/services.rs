@@ -24,7 +24,7 @@ use yournotes::config::Limits;
 use yournotes::error::Code;
 use yournotes::llm::{Chat, ChatRequest, Embedder};
 use yournotes::oidc::{Directory, Provider};
-use yournotes::services::{admin, api, auth, gateway, worker};
+use yournotes::services::{admin, api, auth, fetcher, gateway, worker};
 use yournotes::storage::{Account, Blobs, Queue};
 use yournotes::vault::Vault;
 use yournotes::web;
@@ -186,6 +186,13 @@ impl Parts<'_> {
         (management.await, self.serve(gateway::internal(gate), None, internal).await)
     }
 
+    /// Links may reach the test provider, which stands in for a public site.
+    async fn fetcher(&self) -> u16 {
+        let site = self.fake_url.strip_prefix("http://").unwrap();
+        let state = fetcher::Fetcher::new(self.limits, site).unwrap();
+        self.serve(fetcher::router(Arc::new(state)), None, self.limits.json_body_bytes()).await
+    }
+
     async fn api(&self, files: &(Blobs, Queue), embedder: &Embedder, gateway_port: u16) -> u16 {
         let state = api::Api {
             limits: self.limits.clone(),
@@ -194,6 +201,7 @@ impl Parts<'_> {
             queue: files.1.clone(),
             embedder: embedder.clone(),
             gateway_url: format!("http://127.0.0.1:{gateway_port}"),
+            fetcher_url: format!("http://127.0.0.1:{}", self.fetcher().await),
             http: reqwest::Client::new(),
         };
         self.serve(api::router(Arc::new(state)), Some(ORIGIN), self.limits.json_body_bytes()).await
@@ -803,6 +811,259 @@ async fn after_the_embedding_model_changes_a_file_is_embedded_again_and_answers(
     let models: Vec<(String,)> =
         sqlx::query_as("SELECT DISTINCT embedding_model FROM chunk").fetch_all(&s.w.owner).await.unwrap();
     assert_eq!(models, [("another-model".to_owned(),)]);
+}
+
+async fn set_page(s: &Stack, name: &str, body: &[u8]) -> String {
+    let url = format!("{}/pages/{name}", s.fake_url);
+    let done = reqwest::Client::new().put(&url).body(body.to_vec()).send().await.unwrap();
+    assert_eq!(done.status().as_u16(), 204);
+    url
+}
+
+const PAGE: &[u8] = b"<nav>Menu</nav><h1>Cells</h1><p>The mitochondrion is the main site of aerobic respiration.</p>";
+const CHANGED: &[u8] = b"<h1>Cells</h1><p>Aerobic respiration mostly happens inside the mitochondrion.</p>";
+const WHERE: &str = "Where does aerobic respiration happen?";
+
+struct Linked {
+    notebook: String,
+    links: String,
+    sources: String,
+}
+
+async fn linked(student: &Person) -> Linked {
+    let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
+    let at = |end: &str| format!("/api/notebooks/{notebook}/{end}");
+    Linked { links: at("links"), sources: at("sources"), notebook }
+}
+
+async fn text_of(student: &Person, file: &str) -> String {
+    let shown = student.ok("GET", &format!("/api/sources/{file}/text"), None, 200).await;
+    shown["units"][0]["text"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_link_is_read_cited_refreshed_and_its_old_copy_still_opens() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let at = linked(student).await;
+    let url = set_page(&s, "cells", PAGE).await;
+    let added = student.ok("POST", &at.links, Some(json!({"url": format!("{url}#top")})), 202).await;
+    let (first, link) = (id(&added), id(&added["link"]));
+    assert_eq!(
+        added["link"],
+        json!({"id": link, "url": url, "newer": false, "error": null, "searchable": false}),
+        "{added}"
+    );
+    assert_eq!((&added["type"], &added["status"]), (&json!("text/html"), &json!("queued")));
+    assert_eq!(added["title"], url.strip_prefix("http://").unwrap());
+    student.ok("POST", &at.links, Some(json!({"url": url})), 409).await;
+    let refresh = format!("/api/links/{link}/refresh");
+    student.ok("POST", &refresh, None, 409).await;
+    process(&s).await;
+    let path = format!("/api/notebooks/{}/conversations", at.notebook);
+    let conversation = id(&student.ok("POST", &path, None, 201).await);
+    let cited = ask_for_citation(student, &conversation, WHERE).await;
+    assert_eq!((&cited["file"], &cited["location"]), (&json!(first), &json!({"heading": "Cells", "paragraph": 1})));
+    assert!(!text_of(student, &first).await.contains("Menu"));
+    let (kind, disposition, body) = downloaded(student, &first).await;
+    assert_eq!((kind.as_str(), body.as_slice()), ("text/html", PAGE));
+    assert!(disposition.starts_with("attachment;"), "{disposition}");
+
+    // Unchanged, nothing new is kept.
+    let same = student.ok("POST", &refresh, None, 200).await;
+    assert_eq!((id(&same), &same["status"]), (first.clone(), &json!("ready")));
+
+    let title = json!({"title": "Cell page", "label": "week 2"});
+    student.ok("PATCH", &format!("/api/sources/{first}"), Some(title), 200).await;
+    set_page(&s, "cells", CHANGED).await;
+    let new = student.ok("POST", &refresh, None, 202).await;
+    let second = id(&new);
+    assert_ne!(first, second);
+    assert_eq!((&new["title"], &new["label"]), (&json!("Cell page"), &json!("week 2")));
+    process(&s).await;
+    let listed = student.ok("GET", &at.sources, None, 200).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(id(&listed[0]), second);
+    assert_eq!(ask_for_citation(student, &conversation, WHERE).await["file"], second.as_str());
+    // The first answer still opens the copy it used.
+    let history = student.ok("GET", &format!("/api/conversations/{conversation}/messages"), None, 200).await;
+    assert_eq!(history[1]["citations"][0]["file"], first.as_str());
+    assert!(text_of(student, &first).await.contains("main site"));
+    assert_eq!(student.ok("GET", &format!("/api/sources/{first}"), None, 200).await["link"]["newer"], true);
+    assert_eq!(student.ok("GET", &format!("/api/sources/{second}"), None, 200).await["link"]["newer"], false);
+
+    // Another person reaches none of it.
+    let other = Person::new(&s);
+    c.admin.ok("POST", "/api/admin/accounts", Some(json!({"email": "other@example.com"})), 201).await;
+    assert_eq!(other.sign_in("other@example.com").await, 303);
+    other.ok("POST", &refresh, None, 404).await;
+    other.ok("POST", &at.links, Some(json!({"url": url})), 404).await;
+    other.ok("GET", &format!("/api/sources/{second}"), None, 404).await;
+
+    // Deleting the listed copy deletes the link and every copy.
+    student.ok("DELETE", &format!("/api/sources/{second}"), None, 204).await;
+    student.ok("GET", &format!("/api/sources/{first}"), None, 404).await;
+    student.ok("POST", &refresh, None, 404).await;
+    student.ok("POST", &at.links, Some(json!({"url": url})), 202).await;
+}
+
+#[tokio::test]
+async fn a_link_that_cannot_be_fetched_leaves_nothing_and_files_are_read_as_uploads_are() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let at = linked(student).await;
+    let gone = format!("{}/pages/missing", s.fake_url);
+    let binary = set_page(&s, "data.pdf", b"MZ not a document").await;
+    for (url, status) in [
+        (gone.as_str(), 422),
+        (binary.as_str(), 422),
+        ("ftp://x.example/", 422),
+        ("http://127.0.0.1:1/", 403),
+        (&format!("https://x.example/{}", "a".repeat(s.limits.max_url_chars)), 422),
+    ] {
+        student.ok("POST", &at.links, Some(json!({"url": url})), status).await;
+    }
+    let listed = student.ok("GET", &at.sources, None, 200).await;
+    assert_eq!(listed, json!([]));
+    let (links, sources): (i64, i64) =
+        sqlx::query_as("SELECT (SELECT count(*) FROM link), (SELECT count(*) FROM source)")
+            .fetch_one(&s.w.owner)
+            .await
+            .unwrap();
+    assert_eq!((links, sources), (0, 0));
+
+    // A redirect is followed to a PDF, which is read page by page.
+    let pdf = set_page(&s, "lecture.pdf", &lecture()).await;
+    let to = format!("{}/redirect?to={pdf}", s.fake_url);
+    let file = student.ok("POST", &at.links, Some(json!({"url": to})), 202).await;
+    assert_eq!(file["type"], "application/pdf");
+    process(&s).await;
+    let done = student.ok("GET", &format!("/api/sources/{}", id(&file)), None, 200).await;
+    assert_eq!((&done["status"], &done["pages"]), (&json!("ready"), &json!(2)), "{done}");
+    // A page with nothing to read fails like any file, and can be refreshed once it has something.
+    let empty = set_page(&s, "app", b"<div id=app></div>").await;
+    let page = student.ok("POST", &at.links, Some(json!({"url": empty})), 202).await;
+    process(&s).await;
+    let failed = student.ok("GET", &format!("/api/sources/{}", id(&page)), None, 200).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let refresh = format!("/api/links/{}/refresh", id(&page["link"]));
+    student.ok("POST", &refresh, None, 202).await;
+    assert_eq!(student.ok("GET", &at.sources, None, 200).await.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_refresh_that_cannot_be_read_replaces_nothing() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let at = linked(student).await;
+    let url = set_page(&s, "cells", PAGE).await;
+    let added = student.ok("POST", &at.links, Some(json!({"url": url})), 202).await;
+    let (first, refresh) = (id(&added), format!("/api/links/{}/refresh", id(&added["link"])));
+    process(&s).await;
+    set_page(&s, "cells", b"<div id=app></div>").await;
+    let empty = student.ok("POST", &refresh, None, 202).await;
+    // The copy that was read goes on being searched while the new one waits.
+    assert_eq!(empty["link"]["searchable"], true, "{empty}");
+    process(&s).await;
+    let listed = student.ok("GET", &at.sources, None, 200).await;
+    assert_eq!((listed.as_array().unwrap().len(), id(&listed[0])), (1, first.clone()), "{listed}");
+    assert_eq!((&listed[0]["status"], &listed[0]["link"]["newer"]), (&json!("ready"), &json!(false)));
+    assert!(listed[0]["link"]["error"].as_str().unwrap().starts_with("No text was found"), "{listed}");
+    let path = format!("/api/notebooks/{}/conversations", at.notebook);
+    let conversation = id(&student.ok("POST", &path, None, 201).await);
+    assert_eq!(ask_for_citation(student, &conversation, WHERE).await["file"], first.as_str());
+
+    // As it was again, the failed copy goes and nothing else is kept.
+    set_page(&s, "cells", PAGE).await;
+    assert_eq!(id(&student.ok("POST", &refresh, None, 200).await), first);
+    let listed = student.ok("GET", &at.sources, None, 200).await;
+    assert_eq!(listed[0]["link"]["error"], Value::Null, "{listed}");
+    let (copies,): (i64,) = sqlx::query_as("SELECT count(*) FROM source").fetch_one(&s.w.owner).await.unwrap();
+    assert_eq!(copies, 1);
+}
+
+#[tokio::test]
+async fn a_link_given_up_on_is_still_saved_and_a_page_is_read_in_the_character_set_named_for_it() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let at = linked(student).await;
+    let url = set_page(&s, "slow.koi8", b"<p>\xc1\xc2\xd7</p>").await;
+    let asked = student.ok("POST", &at.links, Some(json!({"url": url})), 202);
+    assert!(tokio::time::timeout(Duration::from_millis(500), asked).await.is_err());
+    let mut file = Value::Null;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        file = student.ok("GET", &at.sources, None, 200).await[0].clone();
+        if file["status"] == "queued" {
+            break;
+        }
+    }
+    assert_eq!((&file["status"], &file["type"]), (&json!("queued"), &json!("text/html")), "{file}");
+    process(&s).await;
+    assert_eq!(text_of(student, &id(&file)).await, "аб\u{432}\n");
+}
+
+#[tokio::test]
+async fn an_image_link_is_read_as_a_picture_and_every_copys_pictures_go_with_the_link() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    with_vision(&c).await;
+    let student = &c.student;
+    let at = linked(student).await;
+    // What it is is told by its content: the address answers as a web page would.
+    let url = set_page(&s, "board.png", &drawing("Glycolysis splits glucose in the cytoplasm.", "A chart.")).await;
+    let first = student.ok("POST", &at.links, Some(json!({"url": url})), 202).await;
+    assert_eq!(first["type"], "image/png", "{first}");
+    process(&s).await;
+    let path = format!("/api/notebooks/{}/conversations", at.notebook);
+    let conversation = id(&student.ok("POST", &path, None, 201).await);
+    let cited = ask_for_citation(student, &conversation, "What splits glucose in the cytoplasm?").await;
+    assert_eq!(cited["file"], first["id"], "{cited}");
+    let old_picture = format!("/api/pictures/{}", cited["picture"].as_str().unwrap());
+
+    set_page(&s, "board.png", &drawing("Glycolysis yields two pyruvate molecules.", "A newer chart.")).await;
+    let refresh = format!("/api/links/{}/refresh", id(&first["link"]));
+    let second = student.ok("POST", &refresh, None, 202).await;
+    process(&s).await;
+    let asking = id(&student.ok("POST", &path, None, 201).await);
+    let newer = ask_for_citation(student, &asking, "What does glycolysis yield?").await;
+    assert_eq!(newer["file"], second["id"], "{newer}");
+    assert_eq!(student.call("GET", &old_picture, None).await.status, 200, "the cited copy's picture is kept");
+
+    student.ok("DELETE", &format!("/api/sources/{}", id(&second)), None, 204).await;
+    student.ok("GET", &old_picture, None, 404).await;
+    student.ok("GET", &format!("/api/pictures/{}", newer["picture"].as_str().unwrap()), None, 404).await;
+    yournotes::services::maintenance::run(&s.w.worker, &s.blobs, &s.queue).await.unwrap();
+    for gone in [&cited, &newer] {
+        assert!(s.blobs.get(gone["picture"].as_str().unwrap()).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn a_quiz_question_from_a_link_is_marked_changed_once_a_newer_copy_is_read() {
+    let s = stack().await;
+    let c = cast(&s).await;
+    let student = &c.student;
+    let at = linked(student).await;
+    let url = set_page(&s, "cells", PAGE).await;
+    let added = student.ok("POST", &at.links, Some(json!({"url": url})), 202).await;
+    process(&s).await;
+    let quizzes = format!("/api/notebooks/{}/quizzes", at.notebook);
+    let quiz = id(&student.ok("POST", &quizzes, asked(&[&id(&added)], &[], 1), 202).await);
+    process(&s).await;
+    let attempts = format!("/api/quizzes/{quiz}/attempts");
+    let before = student.ok("POST", &attempts, None, 201).await;
+    assert_eq!(before["questions"][0]["mark"], Value::Null, "{before}");
+
+    set_page(&s, "cells", CHANGED).await;
+    student.ok("POST", &format!("/api/links/{}/refresh", id(&added["link"])), None, 202).await;
+    process(&s).await;
+    let after = student.ok("POST", &attempts, None, 201).await;
+    assert_eq!(after["questions"][0]["mark"], "changed", "{after}");
 }
 
 /// A claimed job: its lease and id.

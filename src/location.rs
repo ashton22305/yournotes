@@ -57,10 +57,12 @@ pub fn heading_at<'a>(first: &'a str, second: &str) -> Option<(&'a str, usize)> 
 }
 
 /// Sections that share a heading go on numbering their paragraphs, so that a location names one.
-pub fn number_on(units: &mut [Unit]) {
+pub fn number_on(units: &mut [Unit], max_heading_chars: usize) {
     let mut next: HashMap<Option<String>, u32> = HashMap::new();
     for unit in units {
         let Location::Section { heading, paragraph } = &mut unit.location else { continue };
+        // A location is copied onto every passage, so a heading in one is bounded.
+        *heading = heading.as_deref().map(|h| h.chars().take(max_heading_chars).collect());
         let from = next.entry(heading.clone()).or_insert(1);
         *paragraph = *from;
         *from += paragraphs(&unit.text).len().max(1) as u32;
@@ -184,7 +186,7 @@ mod tests {
             Unit::new(Location::Section { heading: Some(heading.into()), paragraph: 1 }, text)
         };
         let mut units = [unit("a", "one\n\ntwo"), unit("b", "x"), unit("a", "# a\n"), unit("a", "three")];
-        number_on(&mut units);
+        number_on(&mut units, 200);
         let numbers: Vec<_> =
             units.iter().map(|u| serde_json::to_value(&u.location).unwrap()["paragraph"].clone()).collect();
         assert_eq!(numbers, [1, 1, 3, 4]);

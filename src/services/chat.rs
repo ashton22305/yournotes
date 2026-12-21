@@ -439,10 +439,7 @@ fn last_event(result: Result<Vec<Message>>) -> Event {
 
 /// Runs in the background with the request's id and account in its logs.
 fn spawn_logged(work: impl std::future::Future<Output = ()> + Send + 'static) {
-    let (request_id, account) = (crate::log::request_id(), crate::log::account());
-    tokio::spawn(
-        crate::log::REQUEST_ID.scope(request_id, crate::log::ACCOUNT.scope(std::cell::Cell::new(account), work)),
-    );
+    tokio::spawn(crate::log::scoped(work));
 }
 
 async fn ask(

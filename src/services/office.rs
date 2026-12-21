@@ -201,7 +201,7 @@ fn is_note(element: &Element) -> bool {
 }
 
 /// Each heading starts a unit.
-fn word(document: &DocumentIR) -> Vec<Unit> {
+fn word(document: &DocumentIR, max_heading_chars: usize) -> Vec<Unit> {
     let (mut units, mut part) = (vec![], Part::default());
     let elements = || document.sections.iter().flat_map(|s| &s.elements);
     for element in elements().filter(|e| !is_note(e)) {
@@ -216,7 +216,7 @@ fn word(document: &DocumentIR) -> Vec<Unit> {
     }
     units.extend(part.unit());
     units.extend(footnotes(elements()));
-    number_on(&mut units);
+    number_on(&mut units, max_heading_chars);
     units
 }
 
@@ -249,14 +249,19 @@ fn media_type(format: DocumentFormat) -> &'static str {
 }
 
 /// Runs in the child. `Err` is a reason about the file, in a student's words.
-pub fn read(bytes: &[u8], max_text_bytes: u64, limits: OfficeLimits) -> std::result::Result<Parsed, String> {
+pub fn read(
+    bytes: &[u8],
+    max_text_bytes: u64,
+    max_heading_chars: usize,
+    limits: OfficeLimits,
+) -> std::result::Result<Parsed, String> {
     let format = format_of(bytes, limits)?;
     let zipped = matches!(format, DocumentFormat::Docx | DocumentFormat::Pptx);
     let bytes = if zipped { without_charts(bytes)? } else { bytes.to_vec() };
     let document = open(bytes, format, max_text_bytes, limits)?;
     let units = match format {
         DocumentFormat::Pptx | DocumentFormat::Ppt => presentation(&document),
-        _ => word(&document.to_ir()),
+        _ => word(&document.to_ir(), max_heading_chars),
     };
     Ok(Parsed { producer: "office_oxide".into(), units, media_type: Some(media_type(format).into()), pictures: vec![] })
 }
@@ -279,7 +284,7 @@ mod tests {
     }
 
     fn refusal(bytes: &[u8]) -> String {
-        read(bytes, 1000, LIMITS).err().unwrap()
+        read(bytes, 1000, 200, LIMITS).err().unwrap()
     }
 
     #[test]

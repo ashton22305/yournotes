@@ -22,6 +22,27 @@ pub fn account() -> Option<uuid::Uuid> {
     ACCOUNT.try_with(std::cell::Cell::get).ok().flatten()
 }
 
+/// `work` with this request's id and account in its log lines, for a task of its own.
+pub fn scoped<F: Future>(work: F) -> impl Future<Output = F::Output> {
+    let (request_id, account) = (request_id(), account());
+    REQUEST_ID.scope(request_id, ACCOUNT.scope(std::cell::Cell::new(account), work))
+}
+
+/// Runs `work` in a task of its own, which goes on if the caller is dropped. An account learnt in it
+/// is the caller's too.
+pub async fn detached<F>(work: F) -> Result<F::Output, tokio::task::JoinError>
+where
+    F: Future + Send + 'static,
+    F::Output: Send,
+{
+    let task = tokio::spawn(scoped(async { (work.await, account()) }));
+    let (output, learnt) = task.await?;
+    if let Some(id) = learnt {
+        set_account(id);
+    }
+    Ok(output)
+}
+
 pub fn init(service: &'static str) {
     SERVICE.set(service).ok();
 }

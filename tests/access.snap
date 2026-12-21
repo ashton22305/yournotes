@@ -8,6 +8,7 @@ conversation rls=true forced=false
 endpoint rls=true forced=false
 file_cleanup rls=false forced=false
 job rls=true forced=false
+link rls=true forced=false
 message rls=true forced=false
 note rls=true forced=false
 note_version rls=true forced=false
@@ -33,7 +34,7 @@ admin account SELECT (blocked_at, created_at, deleted_at, email, entra_oid, id, 
 admin account UPDATE (blocked_at, deleted_at, quota_bytes)
 admin audit INSERT (action, admin_id, at, target_id)
 admin audit SELECT (action, admin_id, at, target_id)
-admin settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
+admin settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, heading_chars, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
 api account SELECT (email, id)
 api chunk SELECT (account_id, body, embedding, embedding_model, id, kind, location, note_version_id, notebook_id, search, seq, source_id)
 api citation INSERT (account_id, location, message_id, note_version_id, notebook_id, number, picture_id, source_id, source_title)
@@ -43,6 +44,7 @@ api conversation SELECT (account_id, created_at, id, next_seq, notebook_id, titl
 api conversation UPDATE (next_seq, title)
 api endpoint SELECT (account_id, context_tokens, id)
 api job SELECT (chunks_embedded, chunks_total, error, parsed, source_id)
+api link SELECT (account_id, created_at, id, notebook_id, url)
 api message INSERT (account_id, body, conversation_id, notebook_id, outcome, role, seq)
 api message SELECT (account_id, body, conversation_id, created_at, id, notebook_id, outcome, role, seq)
 api note SELECT (account_id, created_at, current_version, id, notebook_id, title, updated_at)
@@ -59,22 +61,22 @@ api quiz_question SELECT (account_id, body, correct, id, notebook_id, number, op
 api quiz_response INSERT (account_id, attempt_id, choice, notebook_id, question_id, quiz_id)
 api quiz_response SELECT (account_id, attempt_id, choice, notebook_id, question_id, quiz_id)
 api segment SELECT (account_id, body, location, method, notebook_id, producer, source_id, unit)
-api settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
-api source SELECT (account_id, created_at, error, id, label, media_type, notebook_id, notice, pages, sha256, size_bytes, status, title, touched_at)
+api settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, heading_chars, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
+api source SELECT (account_id, created_at, error, id, label, link_id, media_type, notebook_id, notice, pages, sha256, size_bytes, status, title, touched_at)
 api source UPDATE (label, title, touched_at)
 auth account INSERT (email, entra_oid)
 auth account SELECT (blocked_at, chosen_endpoint, created_at, deleted_at, email, entra_oid, id, model_choice, quota_bytes)
 auth account UPDATE (email)
 auth session INSERT (account_id, expires_at, is_admin, token_hash)
 auth session SELECT (account_id, expires_at, is_admin, signed_in_at, token_hash)
-auth settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
+auth settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, heading_chars, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
 gateway account SELECT (chosen_endpoint, id, model_choice)
 gateway account UPDATE (chosen_endpoint, model_choice)
 gateway endpoint INSERT (account_id, base_url, context_tokens, id, key_cipher, key_version, model, name, reasoning, vision)
 gateway endpoint SELECT (account_id, base_url, context_tokens, created_at, id, key_cipher, key_version, model, name, reasoning, revision, vision)
 gateway endpoint UPDATE (base_url, context_tokens, key_cipher, key_version, model, name, reasoning, revision, vision)
 gateway private_grant SELECT (account_id, host, port)
-gateway settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
+gateway settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, heading_chars, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
 gateway shared_usage INSERT (account_id, tokens)
 gateway shared_usage SELECT (account_id, id, tokens, used_at)
 worker chunk INSERT (account_id, body, kind, location, note_version_id, notebook_id, seq, source_id)
@@ -89,8 +91,8 @@ worker picture SELECT (account_id, id, location, media_type, notebook_id, refusa
 worker picture UPDATE (refusals, state, timeouts)
 worker segment INSERT (account_id, body, location, method, notebook_id, producer, source_id, unit)
 worker segment SELECT (account_id, body, location, method, notebook_id, producer, source_id, unit)
-worker settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
-worker source SELECT (account_id, created_at, error, id, label, media_type, notebook_id, notice, pages, sha256, size_bytes, status, title, touched_at)
+worker settings SELECT (admin_recent_seconds, backoff_base_seconds, backoff_max_seconds, claim_candidates, default_quota_bytes, deletion_days, heading_chars, jobs_per_user, lease_seconds, max_file_bytes, max_job_failures, note_version_keep_days, one, upload_abandon_seconds, uploads_per_user, usage_keep_days)
+worker source SELECT (account_id, created_at, error, id, label, link_id, media_type, notebook_id, notice, pages, sha256, size_bytes, status, title, touched_at)
 worker source UPDATE (media_type, notice, pages)
 
 # policies: table, name, kind, roles, command, using, with check
@@ -109,6 +111,7 @@ endpoint shared_write PERMISSIVE [gateway] ALL using(((account_id IS NULL) AND (
 job one_job RESTRICTIVE [worker] ALL using((id = ( SELECT live_lease.id
    FROM live_lease() live_lease(id, account_id, notebook_id, source_id, note_version_id, quiz_id, endpoint_id, state, failures, waits, run_after, lease_hash, lease_until, request_id, parsed, chunks_total, chunks_embedded, quiz_progress, error)))) check()
 job own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
+link own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 message own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 note own PERMISSIVE [public] ALL using((account_id = ( SELECT current_account() AS current_account))) check()
 note_version one_version RESTRICTIVE [worker] ALL using((id = ( SELECT live_lease.note_version_id
@@ -173,6 +176,7 @@ delete_quiz(uuid) definer=true [api]
 delete_source(uuid) definer=true [api]
 failed_wording() definer=false []
 fail_job(uuid,text) definer=true []
+finish_link(uuid,text,bytea,bigint,text) definer=true [api]
 finish_upload(uuid,bytea,bigint,text) definer=true [api]
 halfvec_accum(double precision[],halfvec) definer=false [admin, api, auth, gateway, worker]
 halfvec_add(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
@@ -206,6 +210,7 @@ hnsw_halfvec_support(internal) definer=false [admin, api, auth, gateway, worker]
 hnswhandler(internal) definer=false [admin, api, auth, gateway, worker]
 hnsw_sparsevec_support(internal) definer=false [admin, api, auth, gateway, worker]
 hold_lease() definer=true [worker]
+hold_publish_lease() definer=true []
 ingest_fail(text) definer=true [worker]
 ingest_publish() definer=true [worker]
 ingest_publish_text() definer=true [worker]
@@ -213,7 +218,7 @@ ingest_start() definer=true [worker]
 inner_product(halfvec,halfvec) definer=false [admin, api, auth, gateway, worker]
 inner_product(sparsevec,sparsevec) definer=false [admin, api, auth, gateway, worker]
 inner_product(vector,vector) definer=false [admin, api, auth, gateway, worker]
-in_note(jsonb,text) definer=false []
+in_note(jsonb,text,integer) definer=false []
 is_count(jsonb) definer=false [api, worker]
 is_location(jsonb) definer=false [api, worker]
 is_recent_admin() definer=true [admin, api, auth, gateway, worker]
@@ -233,6 +238,7 @@ l2_normalize(vector) definer=false [admin, api, auth, gateway, worker]
 l2_norm(halfvec) definer=false [admin, api, auth, gateway, worker]
 l2_norm(sparsevec) definer=false [admin, api, auth, gateway, worker]
 line_count(text) definer=false []
+link_emptied() definer=true []
 live_lease() definer=true [gateway, worker]
 live_session() definer=true [admin, api, auth, gateway, worker]
 location_within(jsonb,jsonb) definer=false []
@@ -271,6 +277,8 @@ sparsevec(sparsevec,integer,boolean) definer=false [admin, api, auth, gateway, w
 sparsevec_to_halfvec(sparsevec,integer,boolean) definer=false [admin, api, auth, gateway, worker]
 sparsevec_to_vector(sparsevec,integer,boolean) definer=false [admin, api, auth, gateway, worker]
 sparsevec_typmod_in(cstring[]) definer=false [admin, api, auth, gateway, worker]
+start_link(uuid,text,text) definer=true [api]
+start_refresh(uuid) definer=true [api]
 start_upload(uuid,text,text) definer=true [api]
 storage_used() definer=true [admin]
 subvector(halfvec,integer,integer) definer=false [admin, api, auth, gateway, worker]
@@ -278,6 +286,7 @@ subvector(vector,integer,integer) definer=false [admin, api, auth, gateway, work
 sum(halfvec) definer=false [admin, api, auth, gateway, worker]
 sum(vector) definer=false [admin, api, auth, gateway, worker]
 sweep() definer=true [worker]
+sweep_copies(integer) definer=true []
 sweep_versions(integer) definer=true []
 token_hash(text) definer=false [admin, api, auth, gateway, worker]
 usage_free_at(bigint,bigint) definer=true [gateway]

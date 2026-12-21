@@ -5,7 +5,7 @@
   let { question, busy, check }: { question: Question; busy: boolean; check: (choice: number) => void } = $props();
   let chosen = $state<number | null>(null);
   const marks = {
-    changed: 'A note this question came from has changed since it was made.',
+    changed: 'A note or link this question came from has changed since it was made.',
     deleted: 'A file or note this question came from has been deleted.',
   };
   const answer = $derived(question.answer);

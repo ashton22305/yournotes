@@ -21,9 +21,9 @@ const APPLY_LIMITS: &str = "UPDATE settings SET default_quota_bytes = $1, max_fi
     jobs_per_user = $4, lease_seconds = $5, max_job_failures = $6, admin_recent_seconds = $7,
     backoff_base_seconds = $8, backoff_max_seconds = $9, claim_candidates = $10,
     upload_abandon_seconds = $11, deletion_days = $12, usage_keep_days = $13,
-    note_version_keep_days = $14";
+    note_version_keep_days = $14, heading_chars = $15";
 
-async fn apply_limits(db: &PgPool, limits: &Limits) -> Result<()> {
+fn limits_query(limits: &Limits) -> sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments> {
     sqlx::query(APPLY_LIMITS)
         .bind((limits.storage_per_user_gb * 1024 * 1024 * 1024) as i64)
         .bind(limits.max_file_bytes() as i64)
@@ -39,8 +39,11 @@ async fn apply_limits(db: &PgPool, limits: &Limits) -> Result<()> {
         .bind(limits.deletion_days)
         .bind(limits.usage_keep_days)
         .bind(limits.note_version_keep_days)
-        .execute(db)
-        .await?;
+        .bind(limits.max_heading_chars as i32)
+}
+
+async fn apply_limits(db: &PgPool, limits: &Limits) -> Result<()> {
+    limits_query(limits).execute(db).await?;
     Ok(())
 }
 

@@ -7,6 +7,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod grounding;
+pub mod html;
 pub mod llm;
 pub mod location;
 pub mod log;

@@ -14,6 +14,7 @@ fn state(limits: &Limits) -> Result<Arc<Api>, Failure> {
         queue,
         embedder: Embedder::from_env()?,
         gateway_url: env("GATEWAY_URL")?,
+        fetcher_url: env("FETCHER_URL")?,
         http: reqwest::Client::new(),
     }))
 }

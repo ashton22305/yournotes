@@ -45,7 +45,7 @@ fn starting<'a>(lines: &[&'a str], n: usize, clear: bool) -> Option<&'a str> {
 
 /// Each heading starts a unit; what comes before the first is a unit with no heading. A heading
 /// inside a fenced block is not one.
-pub fn markdown(text: &str) -> Vec<Unit> {
+pub fn markdown(text: &str, max_heading_chars: usize) -> Vec<Unit> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let (mut out, mut heading, mut open) = (vec![], None, Vec::new());
     let (mut fenced, mut clear) = (None, true);
@@ -60,7 +60,7 @@ pub fn markdown(text: &str) -> Vec<Unit> {
         open.push(*line);
     }
     out.extend(section(heading, &open));
-    number_on(&mut out);
+    number_on(&mut out, max_heading_chars);
     out
 }
 
@@ -93,7 +93,7 @@ mod tests {
     #[test]
     fn markdown_is_cut_at_headings_outside_fences() {
         let text = "intro\n# One\na\n```\n# not one\n```\n## Two\nb";
-        let units = markdown(text);
+        let units = markdown(text, 200);
         assert_eq!(
             shown(&units),
             [
@@ -102,12 +102,12 @@ mod tests {
                 (r#"{"heading":"Two","paragraph":1}"#.to_owned(), "## Two\nb"),
             ]
         );
-        assert!(markdown("\n\n# Only\n").len() == 1, "a blank start is not a unit");
+        assert!(markdown("\n\n# Only\n", 200).len() == 1, "a blank start is not a unit");
     }
 
     #[test]
     fn underlined_headings_start_units_and_repeated_ones_go_on_counting() {
-        let units = markdown("Cells\n=====\none\n\nmore\ntext\n---\n\nParts\n-----\n# Cells\ntwo\n");
+        let units = markdown("Cells\n=====\none\n\nmore\ntext\n---\n\nParts\n-----\n# Cells\ntwo\n", 200);
         let at: Vec<_> = shown(&units).into_iter().map(|(location, _)| location).collect();
         assert_eq!(
             at,
@@ -121,7 +121,7 @@ mod tests {
 
     #[test]
     fn a_fence_is_closed_only_by_its_own_kind() {
-        let headings = |text| markdown(text).len();
+        let headings = |text| markdown(text, 200).len();
         assert_eq!(headings("~~~\n# install\n~~~\n"), 1);
         assert_eq!(headings("````\n```\n# inside\n````\n"), 1);
         assert_eq!(headings("```\n~~~\n```x\n# inside\n```\n"), 1);
@@ -137,5 +137,12 @@ mod tests {
             shown(&units),
             [(r#"{"lines":[1,2]}"#.to_owned(), "a\nb\n"), (r#"{"lines":[5,5]}"#.to_owned(), "c\n")]
         );
+    }
+
+    #[test]
+    fn a_long_heading_is_cut_in_the_location_and_left_in_the_text() {
+        let units = markdown("# éééé\nbody\n", 3);
+        assert_eq!(units[0].location, Location::Section { heading: Some("ééé".into()), paragraph: 1 });
+        assert_eq!(units[0].text, "# éééé\nbody\n");
     }
 }

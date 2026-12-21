@@ -167,9 +167,20 @@ struct Progress {
     chunks_embedded: i32,
 }
 
+/// The link a saved copy came from: whether a later copy has been saved, why the last refresh failed,
+/// and whether any copy of it can be searched.
 #[derive(Serialize)]
-struct FileView {
+struct Linked {
     id: Uuid,
+    url: String,
+    newer: bool,
+    error: Option<String>,
+    searchable: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct FileView {
+    pub(super) id: Uuid,
     notebook: Uuid,
     title: String,
     label: Option<String>,
@@ -184,6 +195,7 @@ struct FileView {
     pages: i32,
     #[serde(with = "time::serde::rfc3339")]
     created: time::OffsetDateTime,
+    link: Option<Linked>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -203,16 +215,23 @@ struct FileRow {
     chunks_total: i32,
     chunks_embedded: i32,
     created_at: time::OffsetDateTime,
+    link_id: Option<Uuid>,
+    url: Option<String>,
+    newer: bool,
+    refresh_error: Option<String>,
+    searchable: bool,
 }
 
 impl From<FileRow> for FileView {
     fn from(r: FileRow) -> Self {
+        let (newer, error, searchable) = (r.newer, r.refresh_error, r.searchable);
+        let link = r.link_id.zip(r.url).map(|(id, url)| Linked { id, url, newer, error, searchable });
         Self {
             id: r.id,
             notebook: r.notebook_id,
             title: r.title,
             label: r.label,
-            media_type: r.media_type,
+            media_type: media::split_charset(&r.media_type).0.to_owned(),
             size: r.size_bytes,
             status: r.status,
             progress: Progress { parsed: r.parsed, chunks_total: r.chunks_total, chunks_embedded: r.chunks_embedded },
@@ -221,21 +240,39 @@ impl From<FileRow> for FileView {
             pictures_pending: r.pictures_pending,
             pages: r.pages,
             created: r.created_at,
+            link,
         }
     }
 }
 
+/// A later copy of the same link, once it has arrived. One that could not be read replaces nothing.
+const NEWER: &str = "EXISTS (SELECT 1 FROM source n WHERE n.link_id = s.link_id
+    AND n.created_at > s.created_at AND n.status NOT IN ('uploading', 'failed'))";
+
+/// A copy that could not be read, of a link with one that is read or being read.
+const PASSED_OVER: &str = "(s.status = 'failed' AND EXISTS (SELECT 1 FROM source n
+    WHERE n.link_id = s.link_id AND n.status IN ('queued', 'processing', 'ready')))";
+
+/// Why the link's last refresh failed, and whether any of its copies can be searched.
+const OF_THE_LINK: &str = "(SELECT n.error FROM source n WHERE n.link_id = s.link_id
+        AND n.created_at > s.created_at AND n.status = 'failed'
+        ORDER BY n.created_at DESC LIMIT 1) AS refresh_error,
+    EXISTS (SELECT 1 FROM source n JOIN chunk c ON c.source_id = n.id
+        WHERE n.link_id = s.link_id AND n.status = 'ready') AS searchable";
+
 const FILE: &str = "SELECT s.id, s.notebook_id, s.title, s.label, s.media_type, s.size_bytes, s.status, s.error,
     s.notice, s.pages, coalesce(j.parsed, false) AS parsed, coalesce(j.chunks_total, 0) AS chunks_total,
-    coalesce(j.chunks_embedded, 0) AS chunks_embedded, s.created_at,
-    (SELECT count(*) FROM picture p WHERE p.source_id = s.id AND p.state = 'pending') AS pictures_pending
-    FROM source s LEFT JOIN job j ON j.source_id = s.id";
+    coalesce(j.chunks_embedded, 0) AS chunks_embedded, s.created_at, s.link_id, l.url,
+    (SELECT count(*) FROM picture p WHERE p.source_id = s.id AND p.state = 'pending') AS pictures_pending";
+const FROM: &str = "FROM source s LEFT JOIN job j ON j.source_id = s.id LEFT JOIN link l ON l.id = s.link_id";
 
-async fn read_file(tx: &mut Tx, id: Uuid) -> Result<FileView> {
-    let row: Option<FileRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("{FILE} WHERE s.id = $1")))
-        .bind(id)
-        .fetch_optional(&mut **tx)
-        .await?;
+fn files_where(condition: &str) -> String {
+    format!("{FILE}, {NEWER} AS newer, {OF_THE_LINK} {FROM} WHERE {condition}")
+}
+
+pub(super) async fn read_file(tx: &mut Tx, id: Uuid) -> Result<FileView> {
+    let row: Option<FileRow> =
+        sqlx::query_as(sqlx::AssertSqlSafe(files_where("s.id = $1"))).bind(id).fetch_optional(&mut **tx).await?;
     Ok(row.ok_or_else(Error::not_found)?.into())
 }
 
@@ -253,12 +290,11 @@ async fn list_files(
     let mut tx = db::as_session(&app.db, &token).await?;
     app.signed_in(&mut tx).await?;
     find_notebook(&mut tx, notebook).await?;
-    let rows: Vec<FileRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{FILE} WHERE s.notebook_id = $1 AND s.status <> 'uploading' ORDER BY s.created_at"
-    )))
-    .bind(notebook)
-    .fetch_all(&mut *tx)
-    .await?;
+    // A link is listed once, as its latest copy, where it was added.
+    let listed =
+        files_where(&format!("s.notebook_id = $1 AND s.status <> 'uploading' AND NOT {NEWER} AND NOT {PASSED_OVER}"));
+    let sql = sqlx::AssertSqlSafe(format!("{listed} ORDER BY coalesce(l.created_at, s.created_at)"));
+    let rows: Vec<FileRow> = sqlx::query_as(sql).bind(notebook).fetch_all(&mut *tx).await?;
     Ok(Json(rows.into_iter().map(FileView::from).collect()))
 }
 
@@ -311,7 +347,7 @@ async fn start_upload(app: &Api, token: &str, notebook: Uuid, title: &str, media
 }
 
 /// Best effort: maintenance sweeps what this misses.
-async fn abandon(app: &Api, token: &str, id: Uuid) -> Result<()> {
+pub(super) async fn abandon(app: &Api, token: &str, id: Uuid) -> Result<()> {
     let mut tx = db::as_session(&app.db, token).await?;
     sqlx::query("DELETE FROM source WHERE id = $1 AND status = 'uploading'").bind(id).execute(&mut *tx).await?;
     tx.commit().await?;
@@ -319,7 +355,7 @@ async fn abandon(app: &Api, token: &str, id: Uuid) -> Result<()> {
 }
 
 const STALLED: &str = "The upload stalled. Try again.";
-const INTERRUPTED: &str = "The upload was interrupted.";
+pub(super) const INTERRUPTED: &str = "The upload was interrupted.";
 const WRONG_KIND: &str = "Only PDF, Word, PowerPoint, PNG, JPEG, text and Markdown files can be added.";
 
 /// The next piece of an upload, or `None` at its end.
@@ -329,13 +365,13 @@ async fn next_part(body: &mut Fuse<BodyDataStream>, stall: Duration) -> Result<O
 }
 
 /// An upload of which only the start has arrived: enough to tell what kind of file it is.
-struct Started {
-    start: BytesMut,
+pub(super) struct Started {
+    pub(super) start: BytesMut,
     body: Fuse<BodyDataStream>,
 }
 
 impl Started {
-    async fn read(request: Request, stall: Duration) -> Result<Self> {
+    pub(super) async fn read(request: Request, stall: Duration) -> Result<Self> {
         let mut body = request.into_body().into_data_stream().fuse();
         let mut start = BytesMut::new();
         while start.len() < media::START_BYTES {
@@ -346,9 +382,9 @@ impl Started {
     }
 }
 
-/// Text, Markdown and images have limits of their own.
-fn max_bytes(limits: &Limits, media_type: &str) -> u64 {
-    if media::is_text(media_type) {
+/// Text, Markdown, web pages and images have limits of their own.
+pub(super) fn max_bytes(limits: &Limits, media_type: &str) -> u64 {
+    if media::is_text(media_type) || media_type == media::HTML {
         limits.max_text_file_bytes()
     } else if media::is_image(media_type) {
         limits.max_image_bytes()
@@ -402,12 +438,20 @@ async fn upload(
         abandon(&app, &token, id).await?;
     }
     let (job, view) = result?;
+    Ok((queued(&app, job, view.id).await, Json(view)))
+}
+
+/// Tells the worker of a new job, if there is one, and says how the request went.
+pub(super) async fn queued(app: &Api, job: Option<Uuid>, id: Uuid) -> StatusCode {
+    let Some(job) = job else {
+        return StatusCode::OK;
+    };
     // A lost message is sent again by maintenance, so a failure here is not the upload's.
     if let Err(e) = app.queue.send(&job.to_string()).await {
         crate::log::error("queue_send_failed", serde_json::json!({"file_id": id, "detail": e.detail}));
     }
     crate::log::info("job_queued", serde_json::json!({"file_id": id}));
-    Ok((StatusCode::ACCEPTED, Json(view)))
+    StatusCode::ACCEPTED
 }
 
 /// Still alive: only an upload with no activity is swept.
@@ -422,7 +466,7 @@ async fn touch(pool: &sqlx::PgPool, token: &str, id: Uuid) -> Result<()> {
 }
 
 /// What has arrived of one upload so far.
-struct Incoming<'a> {
+pub(super) struct Incoming<'a> {
     app: &'a Api,
     token: &'a str,
     id: Uuid,
@@ -432,12 +476,14 @@ struct Incoming<'a> {
     max: u64,
     blocks: u32,
     last_touch: std::time::Instant,
+    /// For a fetched link: the type it turned out to be.
+    pub(super) link_type: Option<String>,
 }
 
 impl<'a> Incoming<'a> {
-    fn new(app: &'a Api, token: &'a str, id: Uuid, max: u64) -> Self {
-        let (buffer, hash) = (BytesMut::new(), Sha256::new());
-        Self { app, token, id, buffer, hash, size: 0, max, blocks: 0, last_touch: std::time::Instant::now() }
+    pub(super) fn new(app: &'a Api, token: &'a str, id: Uuid, max: u64) -> Self {
+        let (buffer, hash, last_touch) = (BytesMut::new(), Sha256::new(), std::time::Instant::now());
+        Self { app, token, id, buffer, hash, size: 0, max, blocks: 0, last_touch, link_type: None }
     }
 
     fn stall(&self) -> Duration {
@@ -459,7 +505,7 @@ impl<'a> Incoming<'a> {
         }
     }
 
-    async fn receive(mut self, started: Started) -> Result<(Uuid, FileView)> {
+    pub(super) async fn receive(mut self, started: Started) -> Result<(Option<Uuid>, FileView)> {
         self.take(&started.start)?;
         self.read(started.body).await?;
         self.finish().await
@@ -500,24 +546,33 @@ impl<'a> Incoming<'a> {
         Ok(())
     }
 
-    async fn record(&self, tx: &mut Tx) -> Result<Uuid> {
-        let finish = "SELECT finish_upload($1, $2, $3, $4)";
-        let query = sqlx::query_as(finish).bind(self.id).bind(self.hash.clone().finalize().to_vec());
-        let (job,): (Uuid,) = query.bind(self.size as i64).bind(crate::log::request_id()).fetch_one(&mut **tx).await?;
-        Ok(job)
+    /// The job to run, and the file it is for. A link fetched unchanged has no job, and its file is
+    /// the copy already there.
+    async fn record(&self, tx: &mut Tx) -> Result<(Option<Uuid>, Uuid)> {
+        let hash = self.hash.clone().finalize().to_vec();
+        let (size, request) = (self.size as i64, crate::log::request_id());
+        let Some(media_type) = self.link_type.as_deref() else {
+            let finish = "SELECT finish_upload($1, $2, $3, $4)";
+            let query = sqlx::query_as(finish).bind(self.id).bind(hash).bind(size).bind(request);
+            let (job,): (Uuid,) = query.fetch_one(&mut **tx).await?;
+            return Ok((Some(job), self.id));
+        };
+        let finish = "SELECT job_id, source_id FROM finish_link($1, $2, $3, $4, $5)";
+        let query = sqlx::query_as(finish).bind(self.id).bind(media_type).bind(hash).bind(size).bind(request);
+        Ok(query.fetch_one(&mut **tx).await?)
     }
 
-    async fn finish(self) -> Result<(Uuid, FileView)> {
+    async fn finish(self) -> Result<(Option<Uuid>, FileView)> {
         self.app.blobs.commit(&self.id.to_string(), self.blocks).await?;
         let mut tx = db::as_session(&self.app.db, self.token).await?;
-        let job = match self.record(&mut tx).await {
-            Ok(job) => job,
+        let (job, id) = match self.record(&mut tx).await {
+            Ok(recorded) => recorded,
             Err(e) => {
                 self.app.blobs.delete(&self.id.to_string()).await.ok();
                 return Err(e);
             }
         };
-        let view = read_file(&mut tx, self.id).await?;
+        let view = read_file(&mut tx, id).await?;
         tx.commit().await?;
         Ok((job, view))
     }
@@ -601,6 +656,7 @@ mod tests {
     fn text_files_have_their_own_size_limit() {
         let limits = Limits::defaults().unwrap();
         assert_eq!(max_bytes(&limits, media::MARKDOWN), limits.max_text_file_bytes());
+        assert_eq!(max_bytes(&limits, media::HTML), limits.max_text_file_bytes());
         assert_eq!(max_bytes(&limits, media::PDF), limits.max_file_bytes());
         assert_eq!(max_bytes(&limits, media::JPEG), limits.max_image_bytes());
     }

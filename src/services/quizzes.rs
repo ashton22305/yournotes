@@ -151,7 +151,7 @@ struct QuestionRow {
     choice: Option<i32>,
     /// The key, which the query leaves out until there is a choice.
     correct: Option<i32>,
-    /// `deleted` or `changed` when a file or note it came from no longer is what it was.
+    /// `deleted` or `changed` when a file, link or note it came from no longer is what it was.
     mark: Option<String>,
 }
 
@@ -183,9 +183,12 @@ fn asked(row: QuestionRow, citations: &[Citation]) -> Asked {
 const QUESTIONS: &str = "SELECT q.id, q.number, q.body, q.options, r.choice,
     CASE WHEN r.choice IS NOT NULL THEN q.correct END AS correct,
     (SELECT CASE WHEN bool_or(num_nonnulls(c.source_id, c.note_version_id) = 0) THEN 'deleted'
-                 WHEN bool_or(v.id <> n.current_version) THEN 'changed' END
+                 WHEN bool_or(v.id <> n.current_version OR EXISTS (SELECT 1 FROM source later
+                      WHERE later.link_id = s.link_id AND later.created_at > s.created_at
+                        AND later.status = 'ready')) THEN 'changed' END
      FROM quiz_citation c LEFT JOIN note_version v ON v.id = c.note_version_id
-     LEFT JOIN note n ON n.id = v.note_id WHERE c.question_id = q.id) AS mark
+     LEFT JOIN note n ON n.id = v.note_id LEFT JOIN source s ON s.id = c.source_id
+     WHERE c.question_id = q.id) AS mark
     FROM quiz_attempt a JOIN quiz_question q ON q.quiz_id = a.quiz_id
     LEFT JOIN quiz_response r ON r.attempt_id = a.id AND r.question_id = q.id
     WHERE a.id = $1 ORDER BY q.number";

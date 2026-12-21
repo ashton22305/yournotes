@@ -1,9 +1,10 @@
 //! Stands in for Entra (sign-in and account management), a chat model and an embedding API in
 //! tests. Only built with the `testkit` feature. It trusts anyone who types an email address.
 
+use axum::body::Bytes;
 use axum::extract::{Form, Path, Query, State};
-use axum::http::HeaderMap;
-use axum::http::StatusCode;
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
@@ -30,6 +31,8 @@ struct Fake {
     codes: Mutex<HashMap<String, (String, String, String)>>,
     /// oid -> enabled
     users: Mutex<HashMap<String, bool>>,
+    /// Pages for links to fetch, as a test last set them.
+    pages: Mutex<HashMap<String, Bytes>>,
 }
 
 /// A lock that a panicking test elsewhere cannot make unusable.
@@ -366,6 +369,32 @@ async fn chat(headers: HeaderMap, Json(body): Json<Value>) -> Response {
         .into_response()
 }
 
+async fn set_page(State(f): State<Arc<Fake>>, Path(name): Path<String>, body: Bytes) -> StatusCode {
+    held(&f.pages).insert(name, body);
+    StatusCode::NO_CONTENT
+}
+
+/// A PDF by its name, and otherwise a web page, in the old Cyrillic set if the name says so. A name
+/// with `slow` in it is slow to answer.
+async fn page(State(f): State<Arc<Fake>>, Path(name): Path<String>) -> Response {
+    if name.contains("slow") {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    let said = match name.rsplit('.').next() {
+        Some("pdf") => "application/pdf",
+        Some("koi8") => "text/html; charset=koi8-r",
+        _ => "text/html; charset=utf-8",
+    };
+    match held(&f.pages).get(&name) {
+        Some(body) => ([(CONTENT_TYPE, said)], body.clone()).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn redirect(Query(q): Query<HashMap<String, String>>) -> Redirect {
+    Redirect::temporary(q.get("to").map_or("/", String::as_str))
+}
+
 type Failure = Box<dyn std::error::Error>;
 
 fn fake_provider() -> Result<Fake, Failure> {
@@ -379,6 +408,7 @@ fn fake_provider() -> Result<Fake, Failure> {
             "n": encode(private.n()), "e": encode(private.e())}),
         codes: Mutex::default(),
         users: Mutex::default(),
+        pages: Mutex::default(),
     })
 }
 
@@ -394,6 +424,8 @@ async fn main() -> Result<(), Failure> {
         .route("/graph/users/{id}", patch(update_user).delete(delete_user))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/chat/completions", post(chat))
+        .route("/pages/{name}", get(page).put(set_page))
+        .route("/redirect", get(redirect))
         .with_state(Arc::new(fake_provider()?));
     yournotes::web::serve(&yournotes::config::env_or("LISTEN", "0.0.0.0:8080")?, router).await?;
     Ok(())

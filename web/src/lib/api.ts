@@ -14,6 +14,12 @@ export type SourceFile = {
   /** What to know of a usable file, such as pictures not read. */
   notice?: string | null;
   pictures_pending?: number;
+  /**
+   * For a saved copy of a link: where from, whether a later copy has been saved, why the last refresh
+   * failed, and whether any copy of it can be searched.
+   */
+  link: { id: string; url: string; newer: boolean; error: string | null; searchable: boolean } | null;
+  created: string;
 };
 export type Conversation = { id: string; title: string | null; created: string };
 export type Location =

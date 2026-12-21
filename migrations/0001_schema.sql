@@ -37,10 +37,11 @@ CREATE TABLE settings (
   upload_abandon_seconds integer NOT NULL,
   deletion_days integer NOT NULL,
   usage_keep_days integer NOT NULL,
-  note_version_keep_days integer NOT NULL
+  note_version_keep_days integer NOT NULL,
+  heading_chars integer NOT NULL
 );
 -- Placeholders: `migrate` replaces every value from the configuration file.
-INSERT INTO settings VALUES (true, 2147483648, 104857600, 2, 2, 120, 5, 3600, 5, 300, 32, 3600, 30, 2, 30);
+INSERT INTO settings VALUES (true, 2147483648, 104857600, 2, 2, 120, 5, 3600, 5, 300, 32, 3600, 30, 2, 30, 200);
 
 -- ---- accounts and models
 
@@ -122,6 +123,18 @@ CREATE TABLE notebook (
 );
 CREATE INDEX notebook_account ON notebook (account_id, created_at);
 
+-- A page or file on the web. Each saved copy of it is a `source`, so a citation opens the copy it used.
+CREATE TABLE link (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  account_id uuid NOT NULL,
+  notebook_id uuid NOT NULL,
+  url text NOT NULL CHECK (url <> ''),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (notebook_id, account_id) REFERENCES notebook (id, account_id) ON DELETE CASCADE,
+  UNIQUE (notebook_id, url),
+  UNIQUE (id, notebook_id, account_id)
+);
+
 CREATE TABLE source (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),   -- also the file store key
   account_id uuid NOT NULL,
@@ -140,13 +153,17 @@ CREATE TABLE source (
   created_at timestamptz NOT NULL DEFAULT now(),
   -- Last sign of life of an upload, so only an idle one is swept.
   touched_at timestamptz NOT NULL DEFAULT now(),
+  link_id uuid,                          -- set for a saved copy of a link
+  FOREIGN KEY (link_id, notebook_id, account_id)
+    REFERENCES link (id, notebook_id, account_id) ON DELETE CASCADE,
   FOREIGN KEY (notebook_id, account_id) REFERENCES notebook (id, account_id) ON DELETE CASCADE,
   CHECK ((status = 'uploading') = (sha256 IS NULL)),
   CHECK ((status = 'failed') = (error IS NOT NULL)),
   UNIQUE (id, notebook_id, account_id)
 );
 CREATE UNIQUE INDEX source_live_file ON source (account_id, notebook_id, sha256)
-  WHERE status IN ('queued', 'processing', 'ready');
+  WHERE status IN ('queued', 'processing', 'ready') AND link_id IS NULL;
+CREATE INDEX source_link ON source (link_id) WHERE link_id IS NOT NULL;
 CREATE INDEX source_notebook ON source (account_id, notebook_id, created_at);
 
 -- Stored files whose records are gone. Filled by trigger, so every kind of delete is covered.

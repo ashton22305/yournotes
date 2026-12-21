@@ -3,6 +3,8 @@
 pub const PDF: &str = "application/pdf";
 pub const TEXT: &str = "text/plain";
 pub const MARKDOWN: &str = "text/markdown";
+/// A web page. Only a link brings one: it cannot be uploaded.
+pub const HTML: &str = "text/html";
 pub const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 pub const PPTX: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
 pub const DOC: &str = "application/msword";
@@ -63,6 +65,38 @@ pub fn of_upload(name: &str, start: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// What a fetched link holds, from the type the server gave, the end of its address and its first
+/// bytes. A server saying "this is a page" wins over a name that says text, such as a `.md` shown
+/// as a page; the content wins over both.
+pub fn of_link(path: &str, content_type: &str, start: &[u8]) -> Option<&'static str> {
+    let said = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let page = matches!(said.as_str(), HTML | "application/xhtml+xml");
+    match of_upload(path, start) {
+        Some(known) if !(page && is_text(known)) => Some(known),
+        _ if page => Some(HTML),
+        _ => [TEXT, MARKDOWN].into_iter().find(|known| *known == said),
+    }
+}
+
+/// A web page's stored type: with the character set the server named for it, if it is a known one.
+pub fn page_type(content_type: &str) -> String {
+    let parameters = content_type.split(';').skip(1).filter_map(|p| p.split_once('='));
+    let mut charsets = parameters.filter(|(name, _)| name.trim().eq_ignore_ascii_case("charset"));
+    let label = charsets.next().map(|(_, value)| value.trim().trim_matches('"'));
+    match label.and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes())) {
+        Some(encoding) => format!("{HTML};charset={}", encoding.name()),
+        None => HTML.to_owned(),
+    }
+}
+
+/// A stored type as its essence and the character set kept with it.
+pub fn split_charset(media_type: &str) -> (&str, Option<&str>) {
+    match media_type.split_once(";charset=") {
+        Some((essence, charset)) => (essence, Some(charset)),
+        None => (media_type, None),
+    }
+}
+
 /// The name a download is offered under: the title, with the type's extension if it was renamed
 /// without it.
 pub fn download_name(title: &str, media_type: &str) -> String {
@@ -74,6 +108,7 @@ pub fn download_name(title: &str, media_type: &str) -> String {
         PPT => &["ppt"],
         TEXT => &["txt"],
         MARKDOWN => &["md", "markdown"],
+        HTML => &["html", "htm"],
         PNG => &["png"],
         JPEG => &["jpg", "jpeg"],
         _ => &[],
@@ -122,6 +157,38 @@ mod tests {
         for (name, start, expected) in told {
             assert_eq!(of_upload(name, start), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn a_link_is_told_by_content_then_by_what_the_server_says() {
+        let told = [
+            ("/a", "text/html; charset=utf-8", b"<!doctyp".as_slice(), Some(HTML)),
+            ("/a", "Application/XHTML+XML", b"<html/>", Some(HTML)),
+            ("/a.pdf", "text/html", b"%PDF-1.7", Some(PDF)),
+            ("/a.md", "text/html", b"<html>", Some(HTML)),
+            ("/a.md", "text/plain", b"# A", Some(MARKDOWN)),
+            ("/a.pdf", "text/html", b"<html>", Some(HTML)),
+            ("/notes", "text/plain", b"hello", Some(TEXT)),
+            ("/notes", " text/markdown ", b"# A", Some(MARKDOWN)),
+            ("/talk.pptx", "application/octet-stream", ZIP_MAGIC, Some(PPTX)),
+            ("/a.bin", "application/octet-stream", b"MZ", None),
+            ("/", "", b"<html>", None),
+        ];
+        for (path, said, start, expected) in told {
+            assert_eq!(of_link(path, said, start), expected, "{path} {said}");
+        }
+        assert_eq!(download_name("x.example/a", HTML), "x.example/a.html");
+    }
+
+    #[test]
+    fn a_page_keeps_the_character_set_named_for_it_if_it_is_a_known_one() {
+        let kept = page_type(r#"text/html; boundary=x; Charset="koi8-r""#);
+        assert_eq!(kept, "text/html;charset=KOI8-R");
+        assert_eq!(split_charset(&kept), (HTML, Some("KOI8-R")));
+        for said in ["text/html", "text/html; charset=nonsense", "text/html; level=1"] {
+            assert_eq!(page_type(said), HTML, "{said}");
+        }
+        assert_eq!(split_charset(HTML), (HTML, None));
     }
 
     #[test]

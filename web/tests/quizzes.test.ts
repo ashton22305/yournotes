@@ -136,7 +136,7 @@ describe('taking a quiz', () => {
     await shown('Not right.');
     await shown('Your answer, wrong');
     await shown('Correct answer');
-    await shown('A note this question came from has changed since it was made.');
+    await shown('A note or link this question came from has changed since it was made.');
     await press('Back to the quiz');
     await shown('Past attempts');
   });

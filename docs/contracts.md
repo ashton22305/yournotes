@@ -1,8 +1,8 @@
 # Contracts
 
 What the services promise each other and the browser. [`DESIGN.md`](DESIGN.md) says why. The scope
-is the first two passes and quizzes, which are built. Values are starting points. The admin dashboard is part
-of it. Links are in the MVP but not yet built.
+is the first two passes, quizzes and links, which are built. Values are starting points. The admin
+dashboard is part of it.
 
 ## Who may call what
 
@@ -11,11 +11,12 @@ of it. Links are in the MVP but not yet built.
 | browser | auth, api, gateway management (all through the proxy); Entra External ID |
 | auth | database, Entra External ID |
 | admin | database, Entra External ID |
-| api | database, file store, queue, embedding API, gateway |
+| api | database, file store, queue, embedding API, gateway, fetcher |
 | worker | database, file store, queue, embedding API, parser, gateway |
 | gateway | database, chat models |
 | maintenance | database, file store, queue |
 | parser | nothing |
+| fetcher | the public addresses that links point to |
 
 ## Who owns each rule
 
@@ -29,6 +30,8 @@ Each check has one owner. Others rely on it and do not repeat it.
 | Request shape, size and unknown fields | the service that receives it |
 | Duplicate file, quota, uploads in flight | database |
 | Citation is in scope when saved | database |
+| Which addresses a link may reach, redirects included | fetcher |
+| The size of what a link brings | api, as for an upload |
 | Quote checks, verification and repair | the answering code in api |
 | Quiz questions: quote checks and verification | the quiz code in worker |
 | A quiz cites only a ready file or note of its notebook, at a place it has | database |
@@ -43,9 +46,9 @@ Every failure, public or internal, is `{code, message, retryable, dependency?, r
 | Code | Status | When | Retryable |
 |---|---|---|---|
 | `unauthenticated` | 401 | no valid session | no |
-| `forbidden` | 403 | wrong origin, or a blocked address | no |
+| `forbidden` | 403 | wrong origin, or a blocked address (of a model or a link) | no |
 | `not_found` | 404 | missing, or another user's | no |
-| `conflict` | 409 | duplicate, quota, too many uploads, already finished | no |
+| `conflict` | 409 | duplicate file or link, quota, too many uploads, already finished, a link still being read | no |
 | `lease_lost` | 409 | the worker no longer owns the job (internal) | no |
 | `too_large` | 413 | over a size limit | no |
 | `invalid` | 422 | bad input | no |
@@ -125,6 +128,42 @@ A citation of a picture, or of text read from one, is labelled as read from a pi
 `/api/pictures/{id}`. Any other PDF citation links to `/api/sources/{id}/original#page=<n>`, and any
 other citation opens the extracted text at the cited unit.
 
+### api: links
+
+| Route | Request | Result |
+|---|---|---|
+| `POST /api/notebooks/{id}/links` | url | 202 file: the first saved copy of the link |
+| `POST /api/links/{id}/refresh` | no body | 202 file: a new copy; or 200 with the latest copy if the content is byte for byte the same |
+
+A link is an `http` or `https` address without a user name; its query is kept and its `#` part
+dropped. The request waits while the address is fetched. It may lead to a web page or to any kind of
+file that can be added, and is held to the same size and storage limits; a web page is held to the
+text file's size limit. Where there are more than `fetch_max_redirects` redirects, the address answers
+with an error, it cannot be reached or takes too long, or what is there cannot be read, the result is
+`invalid`; a private address, at the first hop or a later one, is `forbidden`. Nothing is kept of a
+link whose first fetch fails. A notebook holds an address once.
+
+Each saved copy is a file, read, cited, shown and downloaded like an upload, with `link: {id, url,
+newer, error, searchable}` (`link` is null for an upload). `newer` says a later copy exists, `error`
+why a later one could not be read, and `searchable` that a copy of the link is ready. The list of a
+notebook's files shows a link once, as its latest copy; one that could not be read is passed over
+for an earlier one. Refreshing is refused with `conflict` while a copy is being read. Search uses the
+latest copy whose text is ready. Once a newer copy's text is, the earlier ones are no longer searched
+and any of their pictures not yet read stay unread. A quiz being made then can no longer draw on the
+earlier copy. A replaced copy no answer or quiz cites is removed after `note_version_keep_days`, with
+its pictures; a cited one is kept, so the citation opens it. A quiz question from a replaced copy is
+marked `changed`. Deleting any copy with `DELETE /api/sources/{id}` deletes the link, every copy and
+their pictures.
+
+A link to a PNG or JPEG image, or to a PDF, is read with its pictures like an upload. What it is
+is told by its content, whatever the server calls it.
+
+A web page is read as text, in the character set the server names for it, cut at its headings, and
+cited by heading and paragraph. Scripts, menus (`nav`), footers,
+asides and form controls are left out, and the images a page shows are not read. A page that shows
+its text only by running JavaScript cannot be read. It is downloaded as a `.html` file, never shown
+as a page of this site.
+
 ### api: notes
 
 | Route | Request | Result |
@@ -193,7 +232,7 @@ A filled diamond means "belongs to": deleting the owner deletes it. A citation o
 | account | | id, email, is admin |
 | model | account | id, name, base URL, model, context size, has key, capabilities (`vision`, `reasoning`), revision |
 | notebook | account | id, name, created |
-| file | notebook | id, title, label, type, size, status, progress (parsed, chunks total, chunks embedded), error, notice, pictures pending, pages (units read), created |
+| file | notebook | id, title, label, type, size, status, progress (parsed, chunks total, chunks embedded), error, notice, pictures pending, pages (units read), created, link (null, or id, url, newer, error and searchable) |
 | note | notebook | id, title, body, version, status (`processing`, `ready` or `failed`), error, updated |
 | unit | file or note version | location, text |
 | conversation | notebook | id, title, created |
@@ -218,6 +257,7 @@ one.
 | parser | worker | file bytes and their media type; returns text per unit with its location, whether a unit may hold more than its text, and the pictures of units that need one (without data where one could not be drawn) |
 | embedding API | api, worker | OpenAI-compatible; returns vectors of whatever size the model uses |
 | queue message | api, maintenance to worker | the job id only |
+| fetch | api to fetcher | a URL; returns the bytes as they arrive, the server's content type and, in `x-final-url`, the address they came from after redirects |
 
 On both gateway calls the api sends the user's session, and the user's chosen model is used. The
 worker sends its job's lease in the `x-job-lease` header: the account is the job's, and the model is
@@ -246,6 +286,9 @@ defaults; the file lists them all, with comments.
 | Uploads at once per user | 2 |
 | Jobs at once per user | 2 |
 | Question | 2,000 characters |
+| Link | 2,000 characters; fetched within 60 s, redirects included; at most 5 redirects, each address checked again |
+| Heading a passage is cited by | cut at 200 characters; the whole heading stays in the text |
+| Web page | refused if one tag or comment runs much past 512 KB |
 | Shared model, per user, per 5 hours and per day | 2,000,000 and 5,000,000 tokens, far above normal use |
 | Smallest model context | 4,096 tokens |
 | Session | 30 days |
@@ -301,6 +344,8 @@ defaults; the file lists them all, with comments.
 | File store and queue addresses | api, worker, maintenance |
 | Embedding URL, model and key | api, worker; migrate reads the model name for `reembed` |
 | Gateway and parser addresses | api, worker |
+| Fetcher address | api |
+| `FETCH_PRIVATE`: private `host:port` a link may reach, comma separated. Development only, for the test provider | fetcher |
 | Keys that encrypt model keys, blocked address ranges | gateway |
 
 ## Logs

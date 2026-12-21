@@ -50,13 +50,13 @@ DECLARE t text;
 BEGIN
   FOREACH t IN ARRAY ARRAY['notebook', 'source', 'segment', 'chunk', 'conversation', 'message',
                            'citation', 'job', 'shared_usage', 'private_grant', 'endpoint',
-                           'note', 'note_version', 'quiz', 'quiz_material', 'quiz_question',
+                           'note', 'note_version', 'link', 'quiz', 'quiz_material', 'quiz_question',
                            'quiz_citation', 'quiz_attempt', 'quiz_response', 'picture']
   LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
   END LOOP;
   FOREACH t IN ARRAY ARRAY['notebook', 'source', 'segment', 'chunk', 'conversation', 'message',
-                           'citation', 'job', 'shared_usage', 'note', 'note_version', 'quiz',
+                           'citation', 'job', 'shared_usage', 'note', 'note_version', 'link', 'quiz',
                            'quiz_material', 'quiz_question', 'quiz_citation', 'quiz_attempt',
                            'quiz_response', 'picture']
   LOOP
@@ -115,7 +115,8 @@ GRANT SELECT (source_id, parsed, chunks_total, chunks_embedded, error) ON job TO
 GRANT DELETE ON source TO api;
 CREATE POLICY only_uploads ON source AS RESTRICTIVE FOR DELETE TO api USING (status = 'uploading');
 GRANT SELECT ON segment, chunk, picture TO api;
--- Notes are written through functions below.
+-- Links and notes are written through functions below.
+GRANT SELECT ON link TO api;
 GRANT SELECT ON note, note_version TO api;
 GRANT SELECT ON note_version TO worker;
 GRANT SELECT, INSERT (account_id, notebook_id, title), UPDATE (title, next_seq), DELETE

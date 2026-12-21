@@ -62,6 +62,8 @@ fn rules(limits: &Limits) -> Rules {
         text_unit_lines: limits.text_unit_lines,
         flags,
         office,
+        max_heading_chars: limits.max_heading_chars,
+        max_tag_bytes: limits.max_tag_bytes(),
         pictures: pictures(limits),
     }
 }

@@ -34,6 +34,11 @@ pub struct Limits {
     pub default_model_id: String,
     pub default_model_context: i32,
     pub default_model_reasoning: bool,
+    pub max_url_chars: usize,
+    pub max_heading_chars: usize,
+    pub max_tag_kb: usize,
+    pub fetch_seconds: u64,
+    pub fetch_max_redirects: usize,
     pub upload_block_mb: usize,
     pub upload_stall_seconds: u64,
     pub upload_abandon_seconds: i32,
@@ -237,6 +242,10 @@ impl Limits {
 
     pub fn note_body_bytes(&self) -> usize {
         self.note_body_kb * 1024
+    }
+
+    pub fn max_tag_bytes(&self) -> usize {
+        self.max_tag_kb * 1024
     }
 
     pub fn max_text_file_bytes(&self) -> u64 {

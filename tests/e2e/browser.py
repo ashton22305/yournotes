@@ -21,10 +21,10 @@ from playwright.sync_api import sync_playwright
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from run import Person, check, compose
-from screens import admin, notebook, notebook_failures, notebooks, pictures, quizzes, settings, signin, viewer
+from screens import admin, links, notebook, notebook_failures, notebooks, pictures, quizzes, settings, signin, viewer
 from screens.common import ADMIN, Screen
 
-SCREENS = [signin, notebooks, notebook, notebook_failures, pictures, quizzes, viewer, settings, admin]
+SCREENS = [signin, notebooks, notebook, notebook_failures, links, pictures, quizzes, viewer, settings, admin]
 MODEL = {"name": "Shared", "base_url": "http://fake:8080/v1", "model": "fake", "context_size": 16000}
 
 

@@ -27,6 +27,7 @@ const WORKER: &str = env!("CARGO_BIN_EXE_worker");
 const MAINTENANCE: &str = env!("CARGO_BIN_EXE_maintenance");
 const MIGRATE: &str = env!("CARGO_BIN_EXE_migrate");
 const PARSER: &str = env!("CARGO_BIN_EXE_parser");
+const FETCHER: &str = env!("CARGO_BIN_EXE_fetcher");
 const FAKE: &str = env!("CARGO_BIN_EXE_fake-provider");
 
 type Env = Vec<(&'static str, String)>;
@@ -172,8 +173,14 @@ impl Install {
         env
     }
 
-    fn api(&self, port: u16, gateway: u16) -> Env {
+    /// The test provider is on a private address, which the fetcher is told it may reach.
+    fn fetcher(&self, port: u16) -> Env {
+        vec![listen(port), ("FETCH_PRIVATE", self.fake.replace("http://", ""))]
+    }
+
+    fn api(&self, port: u16, gateway: u16, fetcher: u16) -> Env {
         let mut env = self.embedding();
+        env.push(("FETCHER_URL", format!("http://127.0.0.1:{fetcher}")));
         env.extend(self.web("api", port));
         env.push(("GATEWAY_URL", format!("http://127.0.0.1:{gateway}")));
         env
@@ -192,26 +199,27 @@ impl Install {
         env
     }
 
-    /// The auth, admin, api and gateway programs, the ports they listen on, and the gateway's port
-    /// for other services.
+    /// The auth, admin, api, gateway and fetcher programs, the ports the first four listen on, and
+    /// the gateway's port for other services.
     async fn web_services(&self) -> (Vec<Child>, [u16; 4], u16) {
         for _ in 0..10 {
             let ports = [free_port(), free_port(), free_port(), free_port()];
-            let internal = free_port();
-            if let Some(services) = self.web_services_on(ports, internal).await {
+            let (internal, fetcher) = (free_port(), free_port());
+            if let Some(services) = self.web_services_on(ports, internal, fetcher).await {
                 return (services, ports, internal);
             }
         }
         panic!("the services would not start");
     }
 
-    async fn web_services_on(&self, ports: [u16; 4], internal: u16) -> Option<Vec<Child>> {
+    async fn web_services_on(&self, ports: [u16; 4], internal: u16, fetcher: u16) -> Option<Vec<Child>> {
         let [auth, admin, api, gateway] = ports;
         Some(vec![
             server(AUTH, &self.auth(auth), auth).await?,
             server(ADMIN, &self.admin(admin), admin).await?,
             server(GATEWAY, &self.gateway(gateway, internal), gateway).await?,
-            server(API, &self.api(api, internal), api).await?,
+            server(FETCHER, &self.fetcher(fetcher), fetcher).await?,
+            server(API, &self.api(api, internal, fetcher), api).await?,
         ])
     }
 }
@@ -268,10 +276,17 @@ async fn a_new_installation_answers_a_question_and_every_program_stops_cleanly()
     assert_eq!(shared["shared"]["name"], "Test provider", "migrate set the shared model: {shared}");
     let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
     let source = id(&student.upload(&notebook, "lecture.pdf", &lecture()).await.json());
+    // A link goes from the api to the fetcher program, which brings the page.
+    let page = format!("{}/pages/cells", install.fake);
+    let body = "<h1>Stomata</h1><p>Guard cells open and close the stomata.</p>";
+    assert!(reqwest::Client::new().put(&page).body(body).send().await.unwrap().status().is_success());
+    let links = format!("/api/notebooks/{notebook}/links");
+    let link = id(&student.ok("POST", &links, Some(json!({"url": page})), 202).await);
 
     let mut drain = install.worker(parser_port, internal);
     drain.push(("WORKER_DRAIN", "true".into()));
     succeeds(WORKER, &[], &drain).await;
+    until_ready(&student, &link).await;
     let path = format!("/api/notebooks/{notebook}/conversations");
     let conversation = id(&student.ok("POST", &path, None, 201).await);
     let (kind, result) = student.ask(&conversation, "Where does aerobic respiration happen?").await;
@@ -388,7 +403,7 @@ async fn a_program_without_a_setting_it_needs_says_which_and_does_not_start() {
         assert!(said.contains(&format!("{setting} is not set")), "{path}: {said}");
     }
     let lost = vec![("YN_CONFIG", "/nonexistent/yournotes.toml".to_owned())];
-    for path in [API, PARSER] {
+    for path in [API, PARSER, FETCHER] {
         assert!(fails(path, &[], &lost).await.contains("cannot read /nonexistent/yournotes.toml"), "{path}");
     }
 }
@@ -410,7 +425,16 @@ fn rules() -> Rules {
         max_image_side_px: 100,
         max_total_bytes: 1_000_000,
     };
-    Rules { max_pages: 2, max_text_bytes: 100, text_unit_lines: 2, flags, office, pictures }
+    Rules {
+        max_pages: 2,
+        max_text_bytes: 100,
+        text_unit_lines: 2,
+        flags,
+        office,
+        max_heading_chars: limits.max_heading_chars,
+        max_tag_bytes: limits.max_tag_bytes(),
+        pictures,
+    }
 }
 
 /// The parser reads each file in a child of itself, which is given no environment to speak of, so it

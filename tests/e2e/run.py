@@ -202,6 +202,44 @@ def notes(student, other, notebook):
     check(kept["note"] is None and kept["title"] == "Plant notes", f"citation outlives the note: {kept}")
 
 
+FAKE = "http://localhost:8090"  # the test provider, as published to this machine
+
+
+def set_page(name, html):
+    request = urllib.request.Request(f"{FAKE}/pages/{name}", html.encode(), method="PUT")
+    urllib.request.urlopen(request, timeout=30).close()
+    return f"http://fake:8080/pages/{name}"  # as the fetcher reaches it
+
+
+def links(student, other, notebook):
+    """Add a page as a link, ask about it, refresh it, and open what the old answer saw."""
+    name = f"stomata-{RUN}"
+    url = set_page(name, "<nav>Menu</nav><h1>Stomata</h1><p>Guard cells open and close the stomata.</p>")
+    add = f"/api/notebooks/{notebook}/links"
+    first = student.call("POST", add, {"url": f"http://fake:8080/redirect?to={url}"}, expect=202)
+    student.call("POST", add, {"url": f"http://fake:8080/redirect?to={url}"}, expect=409)
+    student.call("POST", add, {"url": "http://127.0.0.1:8080/"}, expect=403)
+    student.call("POST", add, {"url": "http://169.254.169.254/latest"}, expect=403)
+    wait_for(student, first["id"], "ready")
+    conversation, cited = first_citation(student, notebook, "What do guard cells open and close?")
+    check(cited["file"] == first["id"] and cited["location"] == {"heading": "Stomata", "paragraph": 1}, f"link: {cited}")
+
+    set_page(name, "<h1>Stomata</h1><p>Guard cells swell with water, so the stomata open.</p>")
+    refresh = f"/api/links/{first['link']['id']}/refresh"
+    other.call("POST", refresh, expect=404)
+    other.call("POST", add, {"url": url}, expect=404)
+    second = student.call("POST", refresh, expect=202)
+    wait_for(student, second["id"], "ready")
+    _, cited = first_citation(student, notebook, "Why do guard cells swell with water?")
+    check(cited["file"] == second["id"], f"search uses the newest copy: {cited}")
+    old = student.call("GET", f"/api/conversations/{conversation}/messages", expect=200)[1]["citations"][0]
+    shown = student.call("GET", f"/api/sources/{old['file']}/text", expect=200)
+    check(old["file"] == first["id"] and "open and close" in shown["units"][0]["text"], f"old copy: {shown}")
+    check(student.call("GET", f"/api/sources/{first['id']}", expect=200)["link"]["newer"], "a newer copy exists")
+    student.call("DELETE", f"/api/sources/{second['id']}", expect=204)
+    student.call("GET", f"/api/sources/{first['id']}", expect=404)
+
+
 def wait_for_quiz(person, quiz_id):
     for _ in range(90):
         quiz = person.call("GET", f"/api/quizzes/{quiz_id}", expect=200)
@@ -340,6 +378,8 @@ def main():
     notes(student, other, notebook)
     step("a note is written, cited and edited; the old answer still opens the version it used")
 
+    links(student, other, notebook)
+    step("a link is read, cited and refreshed; the old answer still opens the copy it used; private addresses are refused")
     quizzes(student, other, notebook, f["id"])
     step("a quiz is made from a file and taken; the key comes only with an answer")
 
@@ -394,8 +434,8 @@ def main():
     admin.call("DELETE", f"/api/admin/accounts/{me}", expect=409)
     step("storage limits, disabling and deleting work; an admin cannot delete themself")
 
-    logs = compose("logs", "--no-color", "api", "worker", "gateway", "auth", "admin", "parser").stdout
-    for leaked in [secret, "mitochondrion", "lecture.pdf", "Stomata", "Calvin", "guide.md", added["temporary_password"]]:
+    logs = compose("logs", "--no-color", "api", "worker", "gateway", "auth", "admin", "parser", "fetcher").stdout
+    for leaked in [secret, "mitochondrion", "lecture.pdf", "Stomata", "stomata", "Calvin", "guide.md", added["temporary_password"]]:
         check(leaked not in logs, f"logs contain {leaked!r}")
     check('"event":"model_call"' in logs and '"event":"job_done"' in logs, "expected events")
     step("logs hold events but no document text, questions, file names or passwords")
@@ -409,6 +449,11 @@ def main():
     def reaches(service, target):
         probe = f"timeout 3 bash -c '</dev/tcp/{target}' 2>/dev/null && echo yes || echo no"
         return compose("exec", "-T", service, "bash", "-c", probe).stdout.strip() == "yes"
+
+    for target in ["postgres/5432", "azurite/10000", "172.30.14.250/8081", "api/8080", "172.30.10.250/8080", "gateway/8080", "parser/8080"]:
+        check(not reaches("fetcher", target), f"the fetcher reached {target}")
+    check(reaches("api", "fetcher/8080") and not reaches("worker", "fetcher/8080"), "only the api asks the fetcher")
+    step("the fetcher cannot reach the database, file store or another service")
 
     check(reaches("api", "172.30.14.250/8081") and reaches("worker", "172.30.14.250/8081"), "api and worker reach model calls")
     for service in ["auth", "admin", "maintenance", "postgres"]:

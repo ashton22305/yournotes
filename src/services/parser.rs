@@ -34,7 +34,15 @@ pub struct Rules {
     pub text_unit_lines: usize,
     pub flags: Flags,
     pub office: OfficeLimits,
+    pub max_heading_chars: usize,
+    pub max_tag_bytes: usize,
     pub pictures: PictureRules,
+}
+
+impl Rules {
+    fn page_caps(&self) -> crate::html::Caps {
+        crate::html::Caps { heading_chars: self.max_heading_chars, tag_bytes: self.max_tag_bytes }
+    }
 }
 
 pub struct Parser {
@@ -168,8 +176,11 @@ async fn parse(State(app): State<Arc<Parser>>, Query(kind): Query<Kind>, file: B
 /// Text and Markdown: UTF-8 cut into units.
 fn read_text(media_type: &str, bytes: &[u8], rules: &Rules) -> std::result::Result<Parsed, String> {
     let text = units::decode(bytes).ok_or("This file isn't plain text. Save it as UTF-8 and try again.")?;
-    let units =
-        if media_type == media::MARKDOWN { units::markdown(&text) } else { units::plain(&text, rules.text_unit_lines) };
+    let units = if media_type == media::MARKDOWN {
+        units::markdown(&text, rules.max_heading_chars)
+    } else {
+        units::plain(&text, rules.text_unit_lines)
+    };
     Ok(Parsed { producer: "text".into(), units, media_type: None, pictures: vec![] })
 }
 
@@ -183,11 +194,15 @@ fn within_text(parsed: Parsed, max_text_bytes: u64) -> std::result::Result<Parse
 
 /// Runs in the child. `Err` is a reason about the file, in a student's words.
 pub fn read(media_type: &str, bytes: &[u8], rules: &Rules) -> std::result::Result<Parsed, String> {
+    let (media_type, charset) = media::split_charset(media_type);
     let parsed = match media_type {
         media::PDF => return read_pdf(bytes, rules),
         media::PNG | media::JPEG => read_image(media_type, bytes, &rules.pictures)?,
         media::TEXT | media::MARKDOWN => read_text(media_type, bytes, rules)?,
-        office_type if media::is_office(office_type) => office::read(bytes, rules.max_text_bytes, rules.office)?,
+        media::HTML => crate::html::read(bytes, charset, rules.page_caps())?,
+        office_type if media::is_office(office_type) => {
+            office::read(bytes, rules.max_text_bytes, rules.max_heading_chars, rules.office)?
+        }
         _ => return Err("This kind of file can't be read.".to_owned()),
     };
     within_text(parsed, rules.max_text_bytes)
@@ -299,6 +314,8 @@ mod tests {
             text_unit_lines: 2,
             flags: Flags { min_chars: 5, unreadable_percent: 40, image_percent: 12.5 },
             office: OfficeLimits { max_entries: 9, max_unpacked_bytes: 900, max_ratio: 50 },
+            max_heading_chars: 8,
+            max_tag_bytes: 600,
             pictures: PictureRules {
                 image_percent: 5.0,
                 min_shapes: 25,

@@ -12,6 +12,7 @@ const file = (id: string, over = {}) => ({
   status: 'ready',
   progress: { parsed: true, chunks_total: 0, chunks_embedded: 0 },
   error: null,
+  link: null,
   ...over,
 });
 const cited = {
@@ -120,6 +121,70 @@ describe('a notebook: files', () => {
   it('says why a usable file has pictures that were not read', async () => {
     open({ [SOURCES]: [file('a', { notice: "2 pictures in this file weren't read." })] });
     await shown("2 pictures in this file weren't read.");
+  });
+});
+
+describe('a notebook: links', () => {
+  const ADD = 'POST /api/notebooks/n/links';
+  const REFRESH = 'POST /api/links/l/refresh';
+  const linked = (over = {}) => file('w', { title: 'x.example/a', type: 'text/html', link: kept(), ...over });
+  const kept = (over = {}) => ({ id: 'l', url: 'https://x.example/a', error: null, searchable: false, ...over });
+  const address = () => screen.getByLabelText('Link to a page or file');
+  const refreshing = () => screen.getByRole('button', { name: 'Refresh' });
+
+  it('adds one, and says why when it is refused', async () => {
+    const s = open({ [SOURCES]: [], [ADD]: refusal('Not allowed.', 403) });
+    await shown('No files yet.');
+    await type('Link to a page or file', 'https://x.example/a');
+    await press('Add link');
+    await shown('Not allowed.');
+    s.routes[ADD] = linked();
+    s.routes[SOURCES] = [linked()];
+    await press('Add link');
+    await shown('x.example/a');
+    expect(s.sent(ADD)).toEqual([{ url: 'https://x.example/a' }, { url: 'https://x.example/a' }]);
+    expect((address() as HTMLInputElement).value).toBe('');
+    expect(gone('Not allowed.')).toBe(true);
+    expect(screen.getByRole('link', { name: 'x.example/a' }).getAttribute('href')).toBe('/viewer?file=w');
+    expect(screen.getByRole('link', { name: 'Original page' }).getAttribute('href')).toBe('https://x.example/a');
+  });
+
+  it('fetches it again when asked, and says when nothing changed or it fails', async () => {
+    const s = open({ [SOURCES]: [linked()], [REFRESH]: linked() });
+    await press('Refresh');
+    await shown('No change since it was saved.');
+    s.routes[REFRESH] = refusal('Gone.', 422);
+    await press('Refresh');
+    await shown('Gone.');
+    s.routes[REFRESH] = { ...linked(), id: 'x' };
+    s.routes[SOURCES] = [linked({ status: 'queued' })];
+    await press('Refresh');
+    await vi.waitFor(() => expect(refreshing().hasAttribute('disabled')).toBe(true));
+    expect(gone('No change since it was saved.')).toBe(true);
+  });
+
+  it('opens a linked file of another kind as it is, and can retry a failed one', async () => {
+    open({ [SOURCES]: [linked({ type: 'application/pdf', status: 'failed', error: 'Damaged.' })] });
+    await shown('Damaged.');
+    expect(screen.getByRole('link', { name: 'x.example/a' }).getAttribute('href')).toBe('/api/sources/w/original');
+    expect(refreshing().hasAttribute('disabled')).toBe(false);
+  });
+});
+
+describe('a notebook: a link with an older copy', () => {
+  const kept = { id: 'l', url: 'https://x.example/a', newer: false };
+
+  it('says why the last refresh failed beside the copy that is kept', async () => {
+    const link = { ...kept, error: 'No text was found.', searchable: true };
+    open({ 'GET /api/notebooks/n/sources': [file('w', { title: 'x.example/a', link })] });
+    await shown('The last refresh failed: No text was found.');
+  });
+
+  it('can be asked about while a newer copy is read', async () => {
+    const link = { ...kept, error: null, searchable: true };
+    open({ 'GET /api/notebooks/n/sources': [file('w', { title: 'x.example/a', status: 'queued', link })] });
+    await askable();
+    expect(gone('The last refresh failed')).toBe(true);
   });
 });
 

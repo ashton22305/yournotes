@@ -1,7 +1,9 @@
 # yournotes, third pass
 
-**Status: 21 Dec 2026. A plan, not built.** It follows `docs/DESIGN.md` (the design) and
-`docs/contracts.md` (the numbers). Where this file and the design disagree, this file wins for the
+**Status: 21 Dec 2026. Built, except pictures of `.docx` and `.pptx` pages and slides (D7):
+`office2pdf` fails `cargo deny` (licences and advisories), so those files are read as text only until
+that is decided. Nothing has been tried with a real model.** It follows `docs/DESIGN.md` (the design)
+and `docs/contracts.md` (the numbers). Where this file and the design disagree, this file wins for the
 third pass, and the design is updated when the step that changes it is done.
 
 The first two passes answer questions about files and notes, with checked citations. The third tests

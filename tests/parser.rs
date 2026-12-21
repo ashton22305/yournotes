@@ -70,7 +70,16 @@ fn rules() -> Rules {
         max_image_side_px: 1000,
         max_total_bytes: 1_000_000,
     };
-    Rules { max_pages: 100, max_text_bytes: 1_000_000, text_unit_lines: 60, flags: FLAGS, office, pictures }
+    Rules {
+        max_pages: 100,
+        max_text_bytes: 1_000_000,
+        text_unit_lines: 60,
+        flags: FLAGS,
+        office,
+        pictures,
+        max_heading_chars: 200,
+        max_tag_bytes: 500_000,
+    }
 }
 
 /// The units that have a picture.

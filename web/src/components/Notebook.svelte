@@ -15,6 +15,8 @@
   import { latest } from '../lib/latest';
   import { Notes } from '../lib/notes.svelte';
   import Answer from './Answer.svelte';
+  import LinkForm from './LinkForm.svelte';
+  import LinkRow from './LinkRow.svelte';
   import { isOffice, OFFICE_FACT } from '../lib/office';
   import NoteEditor from './NoteEditor.svelte';
   import NoteList from './NoteList.svelte';
@@ -56,7 +58,9 @@
   const unsettled = (f: SourceFile) => f.status === 'queued' || f.status === 'processing' || !!f.pictures_pending;
   const reading = $derived(files.some(unsettled));
   const busy = $derived(reading || notes.processing || quizzes.processing);
-  const ready = $derived(notes.ready || files.some((f) => f.status === 'ready'));
+  /** An older copy of a link goes on being searched while a newer one is read. */
+  const searchable = (f: SourceFile) => f.status === 'ready' || !!f.link?.searchable;
+  const ready = $derived(notes.ready || files.some(searchable));
 
   const loadFiles = latest(
     () => api<SourceFile[]>('GET', `/api/notebooks/${id}/sources`),
@@ -126,6 +130,10 @@
       fileError = message(e);
     }
   }
+  /** A saved web page is shown as its text; anything else opens as it is. */
+  const openHref = (f: SourceFile) =>
+    f.type === 'text/html' ? `/viewer?file=${f.id}` : `/api/sources/${f.id}/original`;
+
   function renameFile(f: SourceFile) {
     const title = prompt('Name', f.title);
     if (title) void fileAction(() => api('PATCH', `/api/sources/${f.id}`, { title }));
@@ -215,11 +223,12 @@
     <section class:hidden={tab !== 'files'} aria-label="Files and notes">
       <label class="file">Add file <input type="file" accept={FILE_TYPES} multiple onchange={add} /></label>
       {#if fileError}<p class="error" role="alert">{fileError}</p>{/if}
+      <LinkForm notebook={id} changed={loadFiles} />
       <ul class="list">
         {#each uploading as name, i (i)}<li>{name}<br /><span class="secondary">Uploading</span></li>{/each}
         {#each files as f (f.id)}
           <li>
-            <a href={`/api/sources/${f.id}/original`} target="_blank" rel="noopener">{f.title}</a>
+            <a href={openHref(f)} target="_blank" rel="noopener">{f.title}</a>
             {#if f.label}<span class="secondary">{f.label}</span>{/if}
             <br />
             {#if isOffice(f.type)}<span class="secondary">{OFFICE_FACT}</span><br />{/if}
@@ -239,6 +248,7 @@
                 <button onclick={() => labelFile(f)}>Label</button>
               {/if}
               <button onclick={() => removeFile(f)}>Delete</button>
+              {#if f.link}<LinkRow file={f} changed={loadFiles} />{/if}
             </div>
           </li>
         {:else}
