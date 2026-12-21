@@ -145,9 +145,9 @@ struct StoredClaim {
 }
 
 #[derive(Serialize, sqlx::FromRow)]
-struct Citation {
+pub(super) struct Citation {
     #[serde(skip)]
-    message_id: Uuid,
+    pub message_id: Uuid,
     number: i32,
     file: Option<Uuid>,
     note: Option<Uuid>,
@@ -180,7 +180,7 @@ const CITATIONS: &str = "SELECT c.message_id, c.number, c.source_id AS file, v.n
     LEFT JOIN note_version v ON v.id = c.note_version_id
     WHERE m.conversation_id = $1 AND m.seq >= $2 ORDER BY c.number";
 
-fn shown(c: &Citation) -> serde_json::Value {
+pub(super) fn shown(c: &Citation) -> serde_json::Value {
     let note = c.note.zip(c.version).map(|(id, version)| json!({"id": id, "version": version}));
     json!({"number": c.number, "file": c.file, "note": note, "title": c.title, "location": c.location.0})
 }

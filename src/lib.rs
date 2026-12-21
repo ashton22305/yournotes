@@ -14,6 +14,7 @@ pub mod media;
 pub mod netguard;
 pub mod oidc;
 pub mod parsing;
+pub mod quiz;
 pub mod quote;
 pub mod services;
 pub mod setup;
