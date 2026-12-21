@@ -12,7 +12,7 @@ good the answers are, and makes the project easier to start and to trust.
 
 In:
 
-- Housekeeping: mutation tests, a README that starts the app three ways, a re-embed command, clear
+- Housekeeping: mutation tests, a README that starts the app two ways, a re-embed command, clear
   handling of a rate-limited model.
 - Locations that are not pages: heading and line, heading and paragraph, slide.
 - Text and Markdown files.
@@ -45,20 +45,13 @@ Out, and left for the third pass or later:
 
 ## 3. Housekeeping (step 1)
 
-**README.** Three ways to start, each with its own short list of commands and a "you should see"
+**README.** Two ways to start, each with its own short list of commands and a "you should see"
 line:
 
-1. The fake provider: `scripts/setup --fake`, `docker compose up -d --build`, sign in as
-   `admin@example.com`. No key, nothing external.
-2. Local with a real model: as 1, then a key in `deploy/secrets/openrouter.key` and
-   `scripts/seed-model`, and the `local-embedder` profile for real search (the fake embedder cannot
-   match meaning).
-3. A real Entra tenant: the existing steps, marked not verified.
+1. The test provider: no Entra tenant, model or key.
+2. A real model: `scripts/setup` picks up an OpenRouter key and turns on the local embedding model.
 
-Troubleshooting entries, each from something that actually went wrong: a full disk and how to grow
-the partition; a free model answering 429; files uploaded under a different embedder not being
-found (see re-embed); a stored key unreadable after `scripts/setup` ran again (the `GATEWAY_KEYS`
-secret changed).
+Running against a real Entra tenant is left out until one has been tried.
 
 **Re-embed.** `migrate reembed` clears the vectors of chunks whose `embedding_model` differs from the
 current one, and puts those files back in the queue with parsing marked done, so the worker only
@@ -182,7 +175,7 @@ a location. No new service and no new image.
   answer's citation to see the version it used.
 - A student can add `.txt`, `.md`, `.docx` and `.pptx` files and get cited answers, with locations
   that open correctly.
-- The README starts the app all three ways, and the first two were followed from a clean checkout.
+- The README starts the app both ways, and both were followed from a clean checkout.
 - Access tests cover notes and note versions as user A against user B, the access snapshot is
   updated on purpose, and the new tables have row security like the others.
 

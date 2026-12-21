@@ -19,7 +19,8 @@ Each way needs Docker with Compose. `scripts/setup` writes `.env` once and will 
 ### 1. With the test provider
 
 No Entra tenant, AI model or key: a fake one stands in for both, **anyone can sign in as anyone**,
-and its "answers" only repeat lines from your files.
+and its "answers" only repeat lines from your files. (With a key in `deploy/secrets/openrouter.key`,
+setup prepares way 2 instead.)
 
 ```sh
 scripts/setup --fake
@@ -37,43 +38,22 @@ using its words is answered with a citation.
 
 ### 2. Locally, with a real model
 
-Start as in way 1 (the grant and the fake shared model are not needed). Search with the test provider
-only matches shared words, so also run the local embedding model: in `.env`, delete the
-`EMBEDDING_URL` and `EMBEDDING_MODEL` lines and add `COMPOSE_PROFILES=local-embedder`. Put an
-OpenRouter key in `deploy/secrets/openrouter.key` (ignored by git; use a separate key with a low spend
-limit). Then:
+Put an OpenRouter key in `deploy/secrets/openrouter.key` (ignored by git; use a separate key with a
+low spend limit) **before** running setup, which then sets up the local embedding model too:
 
 ```sh
-chmod 600 deploy/secrets/openrouter.key
+scripts/setup --fake
 docker compose up -d --build              # the first build downloads the embedding model (146 MB)
-docker compose run --rm migrate migrate reembed   # only needed if files were added before the change
 scripts/seed-model
 ```
 
-You should see `Shared model set: GLM 5.3 (free, OpenRouter)`. The model is the one in
-`config/yournotes.toml`; the script sends the key to the app's own admin endpoint, which encrypts it,
-and never prints it. It works with the fake sign-in only.
+You should see setup say it found the key, then `Shared model set: GLM 5.3 (free, OpenRouter)`.
+Sign-in is still the fake one. The model is the one in `config/yournotes.toml`; `seed-model` sends the
+key to the app's own admin endpoint, which encrypts it, and never prints it.
 
-### 3. With a real Entra tenant (not verified)
-
-These steps have not been run against a real tenant.
-
-1. In a Microsoft Entra External ID tenant:
-   - Register an app for sign-in with the redirect URI `https://localhost:8443/api/auth/callback`
-     and a client secret. Make sure ID tokens include the `email` claim.
-   - Add an app role named `admin` to it, and assign it to yourself.
-   - Register a second app for account management, with a client secret and the Microsoft Graph
-     application permission `User.ReadWrite.All`, with admin consent.
-   - On the user flow, turn sign-up off and the email one-time code on (for password reset).
-2. `scripts/setup`, then fill in the blanks in `.env`. The authority looks like
-   `https://<tenant-id>.ciamlogin.com/<tenant-id>/v2.0`, and the tenant domain like
-   `<tenant>.onmicrosoft.com`. `.env` already turns on the local embedding model.
-3. `docker compose up -d --build`. The first build downloads that model (146 MB).
-4. Sign in and set the shared model on the Admin page. The form starts as OpenRouter's free GLM 5.3
-   (`z-ai/glm-5.3:free`), so it asks only for your OpenRouter key; the defaults are in
-   `config/yournotes.toml`, and "Model and provider" changes them.
-
-You should see Microsoft's sign-in page, and after signing in, the Admin page in the app.
+If you already have an `.env` from way 1, keep it: delete its `EMBEDDING_URL` and `EMBEDDING_MODEL`
+lines, add `COMPOSE_PROFILES=local-embedder`, run the last two commands, then
+`docker compose run --rm migrate migrate reembed` for files already added.
 
 ### Also
 
