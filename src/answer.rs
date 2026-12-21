@@ -139,13 +139,6 @@ async fn add_neighbours(tx: &mut db::Tx, notebook: Uuid, kept: &mut Vec<Found>, 
     Ok(())
 }
 
-/// Which passages search ranked best, by id only, so the evaluation can say whether the right one
-/// was among them.
-fn log_found(kept: &[Found]) {
-    let chunks: Vec<Uuid> = kept.iter().map(|f| f.id).collect();
-    crate::log::info("passages_found", json!({"chunks": chunks}));
-}
-
 /// The passages for a question, or none when nothing is relevant enough (the gate).
 pub async fn retrieve(
     search: &Search<'_>,
@@ -164,7 +157,6 @@ pub async fn retrieve(
     // answer the question, and the checks after it catch anything unsupported.
     let ranked = fuse([&keyword, &semantic], search.limits.rrf_k);
     let mut kept = within_budget(ranked, search.limits.search_keep, budget);
-    log_found(&kept);
     add_neighbours(&mut tx, notebook, &mut kept, budget).await?;
     Ok(kept.into_iter().map(passage).collect())
 }
@@ -239,8 +231,5 @@ pub async fn answer<C: Chat>(
     // The verbatim question is the only source of given values.
     let material = Material { question: question.text, passages: &passages };
     let repairing = |n| progress(Stage::Repairing, Some(n));
-    let answer = grounding::ground(model, &rules, &material, draft, repairing).await?;
-    let (quotes, found) = answer.quotes();
-    crate::log::info("quotes_checked", json!({"quotes": quotes, "found": found}));
-    Ok(answer)
+    grounding::ground(model, &rules, &material, draft, repairing).await
 }

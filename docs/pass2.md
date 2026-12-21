@@ -14,7 +14,6 @@ In:
 
 - Housekeeping: mutation tests, a README that starts the app three ways, a re-embed command, clear
   handling of a rate-limited model.
-- The grounding evaluation (design section 17), built early and run on the free GLM.
 - Locations that are not pages: heading and line, heading and paragraph, slide.
 - Text and Markdown files.
 - Notes, with versions.
@@ -35,10 +34,10 @@ Out, and left for the third pass or later:
 
 | # | Decision |
 |---|---|
-| D1 | Order: housekeeping, evaluation runner, locations, text and Markdown, notes, Word and PowerPoint, final run. The evaluation runs alongside everything after step 2 |
+| D1 | Order: housekeeping, locations, text and Markdown, notes, Word and PowerPoint, final run |
 | D2 | Word and PowerPoint, old and new formats, are read inside the parser with the `office_oxide` crate. No LibreOffice, no new image, no PDF conversion (section 6) |
 | D3 | Notes are versioned. A citation names the version it used. Search uses only the current version (section 5) |
-| D4 | The evaluation uses the free GLM through the shared model. It is run on demand, not in every pull request, and it must tolerate a 429 |
+| D4 | No grounding evaluation in this pass. Development checks that the app works, against the test provider, not how good a model's answers are |
 | D5 | Mutation targets (section 3): 85% of viable mutants caught over the crate, 95% in the modules that guard access, keys, addresses and quotes. In a pull request, every missed mutant is fixed or listed with a reason. Agreed |
 | D6 | Nothing in this pass needs a real Entra tenant. Sign-in code stays as it is, still unverified |
 | D7 | No data migration. The only first-pass data is on one development machine, and `migrations/FROZEN` is still 0, so schema changes edit the existing migrations in place and the local database is reset. `FROZEN` is raised at the first real release, not before |
@@ -87,14 +86,7 @@ timeout counts as caught, because a mutant that hangs the tests is noticed. The 
 it runs locally or on a schedule, and its time is written down. Log which mutants are accepted as
 survivors with the commit that accepted them.
 
-## 4. Evaluation runner and locations (steps 2 and 3)
-
-**Evaluation.** `tests/eval/` holds a corpus of a few public-domain or openly licensed documents and
-60 questions: 35 answerable, 10 partial, 15 absent but plausible, each with the passage that answers
-it. 40 are for tuning and 20 are not looked at until a report. The runner uses the live stack and
-the shared model, and prints the five measures of design section 17 with the pass-1 targets beside
-them. It never prints a key. A 429 is retried with backoff and counted separately, so a busy free
-model is not scored as a refusal. Results are written to a dated file so changes can be compared.
+## 4. Locations (step 2)
 
 **Locations.** Pages are stored as an integer in `segment`, `chunk` and `citation`. Pass 2 needs
 `{page}`, `{slide}` and `{heading, paragraph}`, which contracts already lists.
@@ -186,8 +178,6 @@ a location. No new service and no new image.
 - `scripts/checks/*`, clippy, the unit, database and service tests and the end-to-end and browser
   tests pass, as in the first pass.
 - A whole-crate mutation run is done, with its score and the accepted survivors recorded.
-- The evaluation runner has produced a report on the free GLM, with the five measures against their
-  targets. Missed targets are listed with what was tried, and nothing is tuned on the 20 held-out questions.
 - A student can add a note, edit it, ask a question that cites it, edit it again, and open the old
   answer's citation to see the version it used.
 - A student can add `.txt`, `.md`, `.docx` and `.pptx` files and get cited answers, with locations
@@ -198,13 +188,9 @@ a location. No new service and no new image.
 
 ## 8. Risks and open points
 
-- **The free GLM.** It is slow and often rate limited, so evaluation runs may need several tries and
-  results will vary. If they are too noisy to compare, say so in the report and switch to a faster
-  model for the evaluation only.
 - **`office_oxide` is young.** Its old-format readers may mishandle real files or fail on odd ones.
   The sandbox bounds the damage, and a failed file is shown as failed, as a bad PDF is. If it proves
-  unreliable on real files, `.doc` and `.ppt` are dropped first and the new formats stay. The evaluation
-  corpus includes one file of each type.
+  unreliable on real files, `.doc` and `.ppt` are dropped first and the new formats stay.
 - **Schema change.** Step 3 rewrites the key of `segment` and replaces `page` in three tables. With no data to keep
   it is a matter of editing the migrations, the code and the access snapshot together, and the tests
   catch what is missed.

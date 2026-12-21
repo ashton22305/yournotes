@@ -139,10 +139,6 @@ tests/e2e/regressions.py                  # then this, for faults found earlier
 
 `tests/e2e/browser.py` clicks through the screens; its first lines say how to run it.
 
-`tests/eval/evaluate.py` measures how good the answers are, on a running stack with a real shared
-model (way 2): 40 questions for tuning, or with `--held-out` the 20 kept for reports. Its first lines
-say more; `tests/eval/check.py` checks the questions and scoring without a stack.
-
 CI also runs checks for unused and copied code, dependencies, Docker files and, on pull requests,
 mutation testing of the changed lines; DESIGN.md §17 lists them. If a change to who can reach what
 in the database is intended, `UPDATE_SNAPSHOT=1 scripts/dev cargo test --test database` rewrites

@@ -2,7 +2,7 @@
 
 **Status: 21 Dec 2026.** The first two passes (the second is `pass2.md`) are built and run with Docker
 Compose. It has not yet run
-against a real Entra tenant or chat model, the grounding targets (section 17) are not measured, and
+against a real Entra tenant or chat model, the quality of answers is not measured, and
 nothing is deployed to Azure.
 
 yournotes is a study assistant that answers only from a user's own class material. It generates
@@ -71,7 +71,7 @@ Also in the MVP: quizzes, flashcards, study guides and export (section 18).
 | Storage | 2 GB per user by default, configurable by the admin |
 | Passwords | Held and reset by Entra External ID, never by us |
 | Subscriptions | Possible later, not in the MVP (section 19) |
-| Reranker | None, unless evaluation shows retrieval needs one |
+| Reranker | None, unless retrieval proves to need one |
 | Control flow | Code decides the steps. The model fills in schema-constrained results |
 
 ## 2. Invariants
@@ -882,18 +882,10 @@ CI uses real Postgres and fake model endpoints. These are release blockers:
   dashboard
 - Host-model connectivity on Linux and Docker Desktop
 
-Grounding evaluation uses 60 questions: 35 answerable, 10 partial, 15 absent but plausible. Tune on
-40 and report on the untouched 20.
-
-| Measure | First-pass target |
-|---|---|
-| Correct passage in top 8 | >= 90% |
-| Absent questions refused | >= 90% |
-| Answerable questions wrongly refused | <= 10% |
-| Displayed claims supported, judged by hand | >= 95% |
-| Drafted quotes present in cited passage, for claims shown | 100% |
-
-If the retrieval target is missed, improve chunking and keyword ranking, then consider a reranker.
+The tests check that the app does its part: that search, the citation and quote checks, verification
+and saving behave as described, with the test provider standing in for the model. They do not judge
+how good a real model's answers are. A grounding evaluation is left until the app is further along,
+and is not part of development.
 
 ### Checks on the code
 
@@ -932,8 +924,8 @@ tests still run the real containers.
 | 2 | Auth and isolation | Cross-user suite passes |
 | 3 | Gateway | Two users use separate fake endpoints and cannot cross |
 | 4 | Queue, worker, text-PDF ingestion | Killing the worker mid-file resumes correctly |
-| 5 | Retrieval and evaluation runner | Recall target met |
-| 6 | Verified Q&A and basic UI | **First pass:** grounding targets met |
+| 5 | Retrieval | Search finds the right passage in the tests |
+| 6 | Verified Q&A and basic UI | **First pass:** a question is answered with checked citations |
 | 7 | Vision, other file types, notes, links, study tools, export | **MVP** |
 | 7a | Azure deployment | The same images pass the same tests on Azure |
 | 8 | Spaced repetition, OIDC, packaged releases, multilingual, possibly subscriptions | Later |

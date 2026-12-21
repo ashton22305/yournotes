@@ -256,7 +256,6 @@ defaults; the file lists them all, with comments.
 One JSON line per event: `time`, `level`, `service`, `event`, `request_id`, and where relevant
 `account_id`, `file_id`, `duration_ms`, `error_code`. Every line written while handling a signed-in
 request carries its `account_id`. Never document text, questions, answers,
-tokens or keys. Search logs the ids of the passages it ranked best (`passages_found`), and answering logs how many
-of the quotes it showed were found (`quotes_checked`); the evaluation reads both. The request id travels between services and in queue messages.
+tokens or keys. The request id travels between services and in queue messages.
 
 Audit records: time, admin, action, account acted on.
