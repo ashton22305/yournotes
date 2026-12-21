@@ -174,9 +174,10 @@ impl Install {
         env
     }
 
-    fn worker(&self, parser: u16) -> Env {
+    fn worker(&self, parser: u16, gateway: u16) -> Env {
         let mut env = self.embedding();
         env.extend([self.database("worker"), ("PARSER_URL", format!("http://127.0.0.1:{parser}"))]);
+        env.push(("GATEWAY_URL", format!("http://127.0.0.1:{gateway}")));
         env
     }
 
@@ -186,12 +187,14 @@ impl Install {
         env
     }
 
-    /// The auth, admin, api and gateway programs, and the ports they listen on.
-    async fn web_services(&self) -> (Vec<Child>, [u16; 4]) {
+    /// The auth, admin, api and gateway programs, the ports they listen on, and the gateway's port
+    /// for other services.
+    async fn web_services(&self) -> (Vec<Child>, [u16; 4], u16) {
         for _ in 0..10 {
             let ports = [free_port(), free_port(), free_port(), free_port()];
-            if let Some(services) = self.web_services_on(ports, free_port()).await {
-                return (services, ports);
+            let internal = free_port();
+            if let Some(services) = self.web_services_on(ports, internal).await {
+                return (services, ports, internal);
             }
         }
         panic!("the services would not start");
@@ -253,7 +256,7 @@ async fn stop_all(programs: Vec<Child>) {
 #[tokio::test]
 async fn a_new_installation_answers_a_question_and_every_program_stops_cleanly() {
     let (install, provider) = installed().await;
-    let (mut programs, ports) = install.web_services().await;
+    let (mut programs, ports, internal) = install.web_services().await;
     let (parser, parser_port) = parser_process(&[]).await;
     let (_admin, student) = people(ports).await;
     let shared = student.ok("GET", "/api/endpoints", None, 200).await;
@@ -261,7 +264,7 @@ async fn a_new_installation_answers_a_question_and_every_program_stops_cleanly()
     let notebook = id(&student.ok("POST", "/api/notebooks", Some(json!({"name": "Biology"})), 201).await);
     let source = id(&student.upload(&notebook, "lecture.pdf", &lecture()).await.json());
 
-    let mut drain = install.worker(parser_port);
+    let mut drain = install.worker(parser_port, internal);
     drain.push(("WORKER_DRAIN", "true".into()));
     succeeds(WORKER, &[], &drain).await;
     let path = format!("/api/notebooks/{notebook}/conversations");
@@ -275,7 +278,7 @@ async fn a_new_installation_answers_a_question_and_every_program_stops_cleanly()
     assert_eq!(queued["status"], "processing", "{queued}");
 
     // Without WORKER_DRAIN the worker stays, and reads what arrives later.
-    programs.push(start(WORKER, &install.worker(parser_port)));
+    programs.push(start(WORKER, &install.worker(parser_port, internal)));
     let later = id(&student.upload(&notebook, "week2.txt", b"Ribosomes make proteins.").await.json());
     until_ready(&student, &later).await;
     until_ready(&student, &source).await;
