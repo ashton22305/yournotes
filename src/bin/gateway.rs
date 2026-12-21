@@ -1,7 +1,7 @@
 use std::sync::Arc;
-use yournotes::config::{Limits, env, env_or};
-use yournotes::services::gateway::{Gateway, internal, management};
-use yournotes::{db, vault::Vault, web};
+use yn_core::config::{Limits, env, env_or};
+use yn_core::{db, vault::Vault, web};
+use yn_gateway::gateway::{Gateway, internal, management};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -12,7 +12,7 @@ fn state(limits: &Limits) -> Result<Arc<Gateway>, Failure> {
 
 #[tokio::main]
 async fn main() -> Result<(), Failure> {
-    yournotes::log::init("gateway");
+    yn_core::log::init("gateway");
     let limits = Limits::load()?;
     let origin = env("PUBLIC_ORIGIN")?;
     let state = state(&limits)?;

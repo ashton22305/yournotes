@@ -1,11 +1,11 @@
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
-use yournotes::config::{Limits, env_or};
-use yournotes::services::office::OfficeLimits;
-use yournotes::services::parser::{Flags, Parser, Rules, read, router};
-use yournotes::services::render::{PictureRules, draw};
-use yournotes::web;
+use yn_core::config::{Limits, env_or};
+use yn_core::web;
+use yn_parser::office::OfficeLimits;
+use yn_parser::parser::{Flags, Parser, Rules, read, router};
+use yn_parser::render::{PictureRules, draw};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -86,7 +86,7 @@ fn main() -> Result<(), Failure> {
         Some(("draw", rest)) => return draw_some(rest),
         _ => {}
     }
-    yournotes::log::init("parser");
+    yn_core::log::init("parser");
     let limits = Limits::load()?;
     let app = web::service(router(state(&limits)), None, limits.max_file_bytes() as usize, &limits);
     let runtime = tokio::runtime::Runtime::new()?;

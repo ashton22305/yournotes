@@ -84,7 +84,7 @@ async fn authorize(State(f): State<Arc<Fake>>, Query(q): Query<HashMap<String, S
     if held(&f.users).get(&oid(&email)) == Some(&false) {
         return (StatusCode::FORBIDDEN, "This account is disabled.").into_response();
     }
-    let (Ok(code), Ok(mut back)) = (yournotes::web::new_token(), url::Url::parse(&get("redirect_uri"))) else {
+    let (Ok(code), Ok(mut back)) = (yn_core::web::new_token(), url::Url::parse(&get("redirect_uri"))) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     held(&f.codes).insert(code.clone(), (email, get("nonce"), get("client_id")));
@@ -401,8 +401,8 @@ fn fake_provider() -> Result<Fake, Failure> {
     let private = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)?;
     let encode = |n: &rsa::BigUint| URL_SAFE_NO_PAD.encode(n.to_bytes_be());
     Ok(Fake {
-        internal: yournotes::config::env_or("FAKE_URL", "http://fake:8080")?,
-        public: yournotes::config::env_or("FAKE_PUBLIC_URL", "http://localhost:8090")?,
+        internal: yn_core::config::env_or("FAKE_URL", "http://fake:8080")?,
+        public: yn_core::config::env_or("FAKE_PUBLIC_URL", "http://localhost:8090")?,
         key: EncodingKey::from_rsa_der(private.to_pkcs1_der()?.as_bytes()),
         jwk: json!({"kty": "RSA", "kid": "test", "alg": "RS256", "use": "sig",
             "n": encode(private.n()), "e": encode(private.e())}),
@@ -414,7 +414,7 @@ fn fake_provider() -> Result<Fake, Failure> {
 
 #[tokio::main]
 async fn main() -> Result<(), Failure> {
-    yournotes::log::init("fake-provider");
+    yn_core::log::init("fake-provider");
     let router = Router::new()
         .route("/.well-known/openid-configuration", get(discovery))
         .route("/keys", get(keys))
@@ -427,6 +427,6 @@ async fn main() -> Result<(), Failure> {
         .route("/pages/{name}", get(page).put(set_page))
         .route("/redirect", get(redirect))
         .with_state(Arc::new(fake_provider()?));
-    yournotes::web::serve(&yournotes::config::env_or("LISTEN", "0.0.0.0:8080")?, router).await?;
+    yn_core::web::serve(&yn_core::config::env_or("LISTEN", "0.0.0.0:8080")?, router).await?;
     Ok(())
 }

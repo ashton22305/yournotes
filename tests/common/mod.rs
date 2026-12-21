@@ -4,8 +4,9 @@
 use sqlx::{AssertSqlSafe, PgPool};
 use std::time::Duration;
 use uuid::Uuid;
-use yournotes::config::Limits;
-use yournotes::{db, setup};
+use yn_core::config::Limits;
+use yn_core::db;
+use yn_setup::setup;
 
 /// Long enough for a busy test machine.
 const ACQUIRE_SECONDS: u64 = 30;

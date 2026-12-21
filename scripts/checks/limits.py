@@ -91,7 +91,7 @@ def allowed():
 
 def sources():
     """(path, text with comments and strings blanked, original text) for every file that ships."""
-    for path in sorted(glob.glob("src/**/*.rs", recursive=True)):
+    for path in sorted(glob.glob("src/**/*.rs", recursive=True) + glob.glob("crates/*/src/**/*.rs", recursive=True)):
         if path in SKIP:
             continue
         text = open(path).read()
@@ -132,7 +132,7 @@ def config_keys():
 
 
 def struct_keys():
-    text = open("src/config.rs").read()
+    text = open("crates/core/src/config.rs").read()
     body = re.search(r"pub struct Limits \{(.*?)\n\}", text, re.S).group(1)
     return re.findall(r"pub ([a-z_0-9]+):", body)
 

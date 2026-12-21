@@ -5,55 +5,55 @@
 # Unit conversions.
 src/bin/gateway.rs | * 1024 * 1024 | megabytes to bytes
 src/bin/parser.rs | * 1024 * 1024 | megabytes to bytes
-src/config.rs | * 1024 | kilobytes, megabytes and gigabytes to bytes
-src/services/parser.rs | * 1024 * 1024 | megabytes to bytes
-src/services/parser.rs | / 100.0 | percent to a fraction
-src/services/parser.rs | * 100 > chars | percent to a fraction
-src/setup.rs | * 1024 * 1024 * 1024 | gigabytes to bytes
-src/services/auth.rs | * 86_400 | days to seconds
+crates/core/src/config.rs | * 1024 | kilobytes, megabytes and gigabytes to bytes
+crates/parser/src/parser.rs | * 1024 * 1024 | megabytes to bytes
+crates/parser/src/parser.rs | / 100.0 | percent to a fraction
+crates/parser/src/parser.rs | * 100 > chars | percent to a fraction
+crates/setup/src/setup.rs | * 1024 * 1024 * 1024 | gigabytes to bytes
+crates/accounts/src/auth.rs | * 86_400 | days to seconds
 web/src/components/Admin.svelte | 1024 | bytes to megabytes and gigabytes
 web/src/components/Notebook.svelte | * 1000 | seconds to milliseconds
 
 # HTTP status codes: what the protocol says, not how much we allow.
-src/config.rs | -> [(bool, &'static str); 4] | how many rules each group has
-src/services/content.rs | -> [(header::HeaderName, String); 4] | how many headers are sent
-src/services/gateway.rs | 200 => None | HTTP status of a model's reply
-src/llm.rs | == 429 | HTTP "too many requests" from a model
-src/oidc.rs | == 429 | HTTP status from the identity provider
-src/oidc.rs | == 400 | HTTP status from the identity provider
-src/oidc.rs | == 404 | HTTP status from the identity provider
-src/services/gateway.rs | 401 | 403 | HTTP status of a model's reply
-src/services/gateway.rs | 404 => | HTTP status of a model's reply
-src/services/gateway.rs | 429 | 500 | HTTP status of a model's reply
-src/services/gateway.rs | 400 | 422 | HTTP status of a model's reply
-src/web.rs | == 413 | HTTP "payload too large" from the body limiter
+crates/core/src/config.rs | -> [(bool, &'static str); 4] | how many rules each group has
+crates/api/src/content.rs | -> [(header::HeaderName, String); 4] | how many headers are sent
+crates/gateway/src/gateway.rs | 200 => None | HTTP status of a model's reply
+crates/core/src/llm.rs | == 429 | HTTP "too many requests" from a model
+crates/accounts/src/oidc.rs | == 429 | HTTP status from the identity provider
+crates/accounts/src/oidc.rs | == 400 | HTTP status from the identity provider
+crates/accounts/src/oidc.rs | == 404 | HTTP status from the identity provider
+crates/gateway/src/gateway.rs | 401 | 403 | HTTP status of a model's reply
+crates/gateway/src/gateway.rs | 404 => | HTTP status of a model's reply
+crates/gateway/src/gateway.rs | 429 | 500 | HTTP status of a model's reply
+crates/gateway/src/gateway.rs | 400 | 422 | HTTP status of a model's reply
+crates/core/src/web.rs | == 413 | HTTP "payload too large" from the body limiter
 web/src/lib/api.ts | response.status | HTTP status of our own API's reply
 
 # Network and cryptography: fixed by the standards.
-src/netguard.rs | { 32 } else { 128 } | bits in an IPv4 and an IPv6 address
-src/netguard.rs | 32 - self.bits | bits in an IPv4 address
-src/netguard.rs | 128 - self.bits | bits in an IPv6 address
-src/netguard.rs | Ipv4Addr::new( | cloud metadata addresses
-src/netguard.rs | a >= 240 | reserved IPv4 range
-src/netguard.rs | a == 100 | carrier-grade NAT, IETF protocol and benchmarking ranges
-src/netguard.rs | unwrap_or(443) | the standard https port
-src/services/gateway.rs | unwrap_or(443) | the standard https port
-src/vault.rs | [0u8; 24] | XChaCha20 nonce size
-src/vault.rs | split_at_checked(24) | XChaCha20 nonce size
-src/vault.rs | [u8; 24] | XChaCha20 nonce size
-src/web.rs | [0u8; 32] | a session token is 32 random bytes
-src/config.rs | (1..=64) | a token is 64 hex characters, which a temporary password is cut from
+crates/core/src/netguard.rs | { 32 } else { 128 } | bits in an IPv4 and an IPv6 address
+crates/core/src/netguard.rs | 32 - self.bits | bits in an IPv4 address
+crates/core/src/netguard.rs | 128 - self.bits | bits in an IPv6 address
+crates/core/src/netguard.rs | Ipv4Addr::new( | cloud metadata addresses
+crates/core/src/netguard.rs | a >= 240 | reserved IPv4 range
+crates/core/src/netguard.rs | a == 100 | carrier-grade NAT, IETF protocol and benchmarking ranges
+crates/core/src/netguard.rs | unwrap_or(443) | the standard https port
+crates/gateway/src/gateway.rs | unwrap_or(443) | the standard https port
+crates/core/src/vault.rs | [0u8; 24] | XChaCha20 nonce size
+crates/core/src/vault.rs | split_at_checked(24) | XChaCha20 nonce size
+crates/core/src/vault.rs | [u8; 24] | XChaCha20 nonce size
+crates/core/src/web.rs | [0u8; 32] | a session token is 32 random bytes
+crates/core/src/config.rs | (1..=64) | a token is 64 hex characters, which a temporary password is cut from
 
 # Text handling.
-src/chunking.rs | div_ceil(ascii, 3) | estimate: ASCII text averages about 3 characters per token
-src/llm.rs | ascii.div_ceil(3) | estimate: ASCII text averages about 3 characters per token
-src/quote.rs | text[i - 3] | looks back over a thousands separator, "1,000"
-src/quote.rs | == 3 | a group of three digits after a thousands separator
+crates/core/src/chunking.rs | div_ceil(ascii, 3) | estimate: ASCII text averages about 3 characters per token
+crates/core/src/llm.rs | ascii.div_ceil(3) | estimate: ASCII text averages about 3 characters per token
+crates/answers/src/quote.rs | text[i - 3] | looks back over a thousands separator, "1,000"
+crates/answers/src/quote.rs | == 3 | a group of three digits after a thousands separator
 web/src/lib/api.ts | slice(6) | length of "event:" and "data:" in a server-sent event
 web/src/lib/api.ts | slice(5) | length of "event:" and "data:" in a server-sent event
 
 web/src/components/ModelForm.svelte | 127\.0\.0\.1 | the loopback address, in a pattern
 
 # Shape, not size.
-src/setup.rs | ROLES: [&str; 5] | the length of the list of roles beside it
+crates/setup/src/setup.rs | ROLES: [&str; 5] | the length of the list of roles beside it
 web/src/components/Notebook.svelte | rows="3" | height of the question box

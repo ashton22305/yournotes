@@ -3515,6 +3515,159 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
+name = "yn-accounts"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "jsonwebtoken",
+ "reqwest",
+ "rsa 0.9.10",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "time",
+ "tokio",
+ "url",
+ "uuid",
+ "yn-core",
+]
+
+[[package]]
+name = "yn-answers"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "getrandom 0.4.4",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "unicode-normalization",
+ "uuid",
+ "yn-core",
+]
+
+[[package]]
+name = "yn-api"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "time",
+ "tokio",
+ "url",
+ "uuid",
+ "yn-answers",
+ "yn-core",
+ "yn-fetcher",
+]
+
+[[package]]
+name = "yn-core"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "chacha20poly1305",
+ "encoding_rs",
+ "getrandom 0.4.4",
+ "hmac",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "thiserror",
+ "time",
+ "tokio",
+ "toml",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "yn-fetcher"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "reqwest",
+ "serde",
+ "tokio",
+ "url",
+ "yn-core",
+]
+
+[[package]]
+name = "yn-gateway"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "time",
+ "tokio",
+ "url",
+ "uuid",
+ "yn-core",
+]
+
+[[package]]
+name = "yn-parser"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "encoding_rs",
+ "html5ever",
+ "image",
+ "office_oxide",
+ "pdfium-render",
+ "serde",
+ "serde_json",
+ "tokio",
+ "yn-core",
+ "zip",
+]
+
+[[package]]
+name = "yn-setup"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sqlx",
+ "uuid",
+ "yn-core",
+]
+
+[[package]]
+name = "yn-worker"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "uuid",
+ "yn-answers",
+ "yn-core",
+]
+
+[[package]]
 name = "yoke"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3543,31 +3696,26 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
- "bytes",
- "chacha20poly1305",
- "encoding_rs",
  "futures",
- "getrandom 0.4.4",
- "hmac",
- "html5ever",
  "image",
  "jsonwebtoken",
- "office_oxide",
- "pdfium-render",
  "reqwest",
  "rsa 0.9.10",
- "serde",
  "serde_json",
  "sha2",
  "sqlx",
- "thiserror",
  "time",
  "tokio",
- "toml",
- "tower",
- "unicode-normalization",
  "url",
  "uuid",
+ "yn-accounts",
+ "yn-api",
+ "yn-core",
+ "yn-fetcher",
+ "yn-gateway",
+ "yn-parser",
+ "yn-setup",
+ "yn-worker",
  "zip",
 ]
 

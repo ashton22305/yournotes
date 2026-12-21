@@ -1,19 +1,23 @@
+# The programs and the tests that run them together. The code they run is in crates/, one crate for
+# each part, so that a change to one part rebuilds and tests only that part and what rests on it.
 [package]
 name = "yournotes"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[workspace]
+members = ["crates/*"]
+# So that a plain `cargo test` or `cargo clippy` still covers everything.
+default-members = [".", "crates/*"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 publish = false
 
-[features]
-# The fake sign-in, chat and embedding provider used by tests. Never in a release image.
-testkit = ["dep:rsa"]
-
-[[bin]]
-name = "fake-provider"
-path = "src/bin/fake_provider.rs"
-required-features = ["testkit"]
-
-[dependencies]
+[workspace.dependencies]
 axum = { version = "0.8", features = ["macros"] }
 base64 = "0.23"
 bytes = "1"
@@ -29,7 +33,7 @@ office_oxide = "=0.1.17"
 # Encoding rendered pages, and reading the size of an uploaded image. PDFium's crate already uses it.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 pdfium-render = "0.9"
-rsa = { version = "0.9", optional = true }
+rsa = { version = "0.9" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "form", "query"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -45,16 +49,52 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # Read only for its directory: the size of an Office file is checked before it is opened.
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
-[dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
+[features]
+# The fake sign-in, chat and embedding provider used by tests. Never in a release image.
+testkit = ["dep:rsa", "yn-accounts/testkit"]
 
-[lints.rust]
+[[bin]]
+name = "fake-provider"
+path = "src/bin/fake_provider.rs"
+required-features = ["testkit"]
+
+[dependencies]
+yn-accounts = { path = "crates/accounts", version = "0.1.0" }
+yn-api = { path = "crates/api", version = "0.1.0" }
+yn-core = { path = "crates/core", version = "0.1.0" }
+yn-fetcher = { path = "crates/fetcher", version = "0.1.0" }
+yn-gateway = { path = "crates/gateway", version = "0.1.0" }
+yn-parser = { path = "crates/parser", version = "0.1.0" }
+yn-setup = { path = "crates/setup", version = "0.1.0" }
+yn-worker = { path = "crates/worker", version = "0.1.0" }
+axum.workspace = true
+base64.workspace = true
+jsonwebtoken.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+time.workspace = true
+tokio.workspace = true
+url.workspace = true
+rsa = { workspace = true, optional = true }
+
+[dev-dependencies]
+futures.workspace = true
+image.workspace = true
+uuid.workspace = true
+zip.workspace = true
+
+[lints]
+workspace = true
+
+[workspace.lints.rust]
 unsafe_code = "forbid"
 unused_must_use = "deny"
 
 # Thresholds are in clippy.toml. CI runs clippy with -D warnings, so each of these fails the build.
 # A place that needs an exception says why: #[expect(clippy::name, reason = "...")].
-[lints.clippy]
+[workspace.lints.clippy]
 # A request must never be able to bring a service down.
 unwrap_used = "warn"
 expect_used = "warn"
@@ -63,7 +103,7 @@ todo = "warn"
 unimplemented = "warn"
 unreachable = "warn"
 string_slice = "warn"
-# Logs go through src/log.rs.
+# Logs go through crates/core/src/log.rs.
 print_stdout = "warn"
 print_stderr = "warn"
 dbg_macro = "warn"

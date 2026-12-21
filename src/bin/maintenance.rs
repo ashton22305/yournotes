@@ -2,11 +2,11 @@
 
 use sqlx::PgPool;
 use std::time::Duration;
-use yournotes::config::{Limits, env, env_opt};
-use yournotes::error::Error;
-use yournotes::services::maintenance;
-use yournotes::storage::{Blobs, Queue};
-use yournotes::{db, storage, web};
+use yn_core::config::{Limits, env, env_opt};
+use yn_core::error::Error;
+use yn_core::storage::{Blobs, Queue};
+use yn_core::{db, storage, web};
+use yn_worker::maintenance;
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -28,7 +28,7 @@ async fn run_once(pool: &PgPool, blobs: &Blobs, queue: &Queue, stop: &web::Shutd
 
 #[tokio::main]
 async fn main() -> Result<(), Failure> {
-    yournotes::log::init("maintenance");
+    yn_core::log::init("maintenance");
     let limits = Limits::load()?;
     let pool = db::pool(&env("DATABASE_URL")?, limits.db_connections_maintenance, limits.db_acquire_seconds)?;
     let (blobs, queue) = storage::from_env()?;
@@ -42,7 +42,7 @@ async fn main() -> Result<(), Failure> {
             return Ok(result?);
         };
         if let Err(e) = result {
-            yournotes::log::error("maintenance_failed", serde_json::json!({"detail": e.detail}));
+            yn_core::log::error("maintenance_failed", serde_json::json!({"detail": e.detail}));
         }
         if !pause(seconds, &stop).await {
             return Ok(());

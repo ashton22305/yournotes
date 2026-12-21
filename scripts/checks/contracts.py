@@ -21,7 +21,7 @@ def balanced(text, start):
 
 def code_routes():
     found = set()
-    for path in glob.glob("src/**/*.rs", recursive=True):
+    for path in glob.glob("src/**/*.rs", recursive=True) + glob.glob("crates/*/src/**/*.rs", recursive=True):
         if path.endswith("fake_provider.rs"):
             continue
         text = open(path).read()
@@ -68,7 +68,7 @@ HTTP = {
 
 
 def code_errors():
-    text = open("src/error.rs").read()
+    text = open("crates/core/src/error.rs").read()
     names = {}
     status = re.search(r"pub fn status_code\(&self\) -> [\w:]+ \{(.*?)\n    \}", text, re.S).group(1)
     for arm in re.finditer(r"((?:Code::\w+\s*\|?\s*)+)=>\s*StatusCode::(\w+)", status):

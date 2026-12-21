@@ -1,13 +1,13 @@
 use std::sync::Arc;
-use yournotes::config::{Limits, env_opt, env_or};
-use yournotes::services::fetcher::{Fetcher, router};
-use yournotes::web;
+use yn_core::config::{Limits, env_opt, env_or};
+use yn_core::web;
+use yn_fetcher::fetcher::{Fetcher, router};
 
 type Failure = Box<dyn std::error::Error>;
 
 #[tokio::main]
 async fn main() -> Result<(), Failure> {
-    yournotes::log::init("fetcher");
+    yn_core::log::init("fetcher");
     let limits = Limits::load()?;
     // Development only: `host:port` of the test provider, which is on a private address.
     let private = env_opt("FETCH_PRIVATE")?.unwrap_or_default();

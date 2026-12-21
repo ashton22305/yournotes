@@ -11,11 +11,12 @@ mod common;
 use common::{World, world};
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
-use yournotes::config::Limits;
-use yournotes::error::Code;
-use yournotes::setup::{Start, start_shared_model};
-use yournotes::vault::{Vault, model_key_binding};
-use yournotes::{db, setup};
+use yn_core::config::Limits;
+use yn_core::db;
+use yn_core::error::Code;
+use yn_core::vault::{Vault, model_key_binding};
+use yn_setup::setup;
+use yn_setup::setup::{Start, start_shared_model};
 
 struct User {
     id: Uuid,
@@ -28,7 +29,7 @@ async fn exec(pool: &PgPool, sql: &str) {
 }
 
 async fn session(w: &World, account: Uuid, admin: bool) -> String {
-    let token = yournotes::web::new_token().unwrap();
+    let token = yn_core::web::new_token().unwrap();
     sqlx::query(
         "INSERT INTO session (token_hash, account_id, is_admin, expires_at)
          VALUES (sha256(convert_to($1, 'UTF8')), $2, $3, now() + interval '1 day')",
@@ -59,7 +60,7 @@ async fn user(w: &World, name: &str) -> User {
     User { id, token, notebook }
 }
 
-async fn upload(w: &World, u: &User, hash: u8) -> yournotes::error::Result<(Uuid, Uuid)> {
+async fn upload(w: &World, u: &User, hash: u8) -> yn_core::error::Result<(Uuid, Uuid)> {
     let mut tx = db::as_session(&w.api, &u.token).await?;
     let (source,): (Uuid,) = sqlx::query_as("SELECT start_upload($1, 'f.pdf', 'application/pdf')")
         .bind(u.notebook)
@@ -160,7 +161,7 @@ async fn an_answer(w: &World, u: &User) -> Uuid {
     message
 }
 
-async fn create_note(w: &World, u: &User, body: &str) -> yournotes::error::Result<(Uuid, Uuid)> {
+async fn create_note(w: &World, u: &User, body: &str) -> yn_core::error::Result<(Uuid, Uuid)> {
     let mut tx = db::as_session(&w.api, &u.token).await?;
     let made = sqlx::query_as("SELECT note_id, job_id FROM create_note($1, 't', $2, 'req')")
         .bind(u.notebook)
@@ -172,7 +173,7 @@ async fn create_note(w: &World, u: &User, body: &str) -> yournotes::error::Resul
 }
 
 /// The new job, if the text changed.
-async fn save_note(w: &World, u: &User, note: Uuid, body: &str) -> yournotes::error::Result<Option<Uuid>> {
+async fn save_note(w: &World, u: &User, note: Uuid, body: &str) -> yn_core::error::Result<Option<Uuid>> {
     let mut tx = db::as_session(&w.api, &u.token).await?;
     let (job,): (Option<Uuid>,) =
         sqlx::query_as("SELECT save_note($1, 't2', $2, 'req')").bind(note).bind(body).fetch_one(&mut *tx).await?;
@@ -181,7 +182,7 @@ async fn save_note(w: &World, u: &User, note: Uuid, body: &str) -> yournotes::er
 }
 
 /// Runs one of the functions that takes an id, as this user.
-async fn call(w: &World, u: &User, sql: &'static str, id: Uuid) -> yournotes::error::Result<()> {
+async fn call(w: &World, u: &User, sql: &'static str, id: Uuid) -> yn_core::error::Result<()> {
     let mut tx = db::as_session(&w.api, &u.token).await?;
     sqlx::query(sql).bind(id).execute(&mut *tx).await?;
     tx.commit().await?;
@@ -227,7 +228,7 @@ async fn ready_note(w: &World, u: &User, version: Uuid) {
     publish(w, &lease).await;
 }
 
-async fn cite_note(w: &World, u: &User, message: Uuid, number: i32, version: Uuid) -> yournotes::error::Result<()> {
+async fn cite_note(w: &World, u: &User, message: Uuid, number: i32, version: Uuid) -> yn_core::error::Result<()> {
     let mut tx = db::as_session(&w.api, &u.token).await?;
     sqlx::query(
         "INSERT INTO citation (account_id, notebook_id, message_id, number, note_version_id, source_title, location)
@@ -450,11 +451,11 @@ async fn one_user_never_reaches_anothers_rows() {
     for (sql, id) in [("SELECT delete_source($1)", source), ("SELECT delete_notebook($1)", b.notebook)] {
         let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
         let r = sqlx::query(sql).bind(id).execute(&mut *tx).await;
-        assert_eq!(yournotes::error::Error::from(r.unwrap_err()).code, Code::NotFound);
+        assert_eq!(yn_core::error::Error::from(r.unwrap_err()).code, Code::NotFound);
     }
     let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
     let r = sqlx::query("SELECT start_upload($1, 'f', 't')").bind(b.notebook).execute(&mut *tx).await;
-    assert_eq!(yournotes::error::Error::from(r.unwrap_err()).code, Code::NotFound);
+    assert_eq!(yn_core::error::Error::from(r.unwrap_err()).code, Code::NotFound);
 }
 
 #[tokio::test]
@@ -584,7 +585,7 @@ async fn a_lease_reaches_one_file_and_a_lost_lease_writes_nothing() {
     sqlx::query("UPDATE account SET blocked_at = now() WHERE id = $1").bind(a.id).execute(&w.admin).await.unwrap();
     let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
     let r = sqlx::query("SELECT renew_lease()").execute(&mut *tx).await;
-    assert_eq!(yournotes::error::Error::from(r.unwrap_err()).code, Code::LeaseLost);
+    assert_eq!(yn_core::error::Error::from(r.unwrap_err()).code, Code::LeaseLost);
 }
 
 #[tokio::test]
@@ -636,7 +637,7 @@ async fn citations_must_point_at_a_ready_file_of_the_notebook() {
         if r.is_ok() {
             tx.commit().await.unwrap();
         }
-        r.map_err(yournotes::error::Error::from)
+        r.map_err(yn_core::error::Error::from)
     };
     assert_eq!(cite(r#"{"page":1}"#).await.unwrap_err().code, Code::Conflict, "not ready yet");
     let (lease, _) = claim(&w).await.unwrap();
@@ -658,7 +659,7 @@ async fn citations_must_point_at_a_ready_file_of_the_notebook() {
 #[tokio::test]
 async fn one_file_that_will_not_delete_does_not_stop_cleanup() {
     use axum::http::{StatusCode, Uri};
-    use yournotes::storage::{Account, Blobs, Queue};
+    use yn_core::storage::{Account, Blobs, Queue};
 
     let w = world().await;
     let (stuck, fine) = (Uuid::new_v4(), Uuid::new_v4());
@@ -676,7 +677,7 @@ async fn one_file_that_will_not_delete_does_not_stop_cleanup() {
     let blobs = Blobs::new(account.clone(), &url, "files");
     let queue = Queue::new(account, &url, "jobs");
 
-    let result = yournotes::services::maintenance::run(&w.worker, &blobs, &queue).await;
+    let result = yn_worker::maintenance::run(&w.worker, &blobs, &queue).await;
     assert!(result.is_err(), "the failure is still reported");
     let left: Vec<(Uuid,)> = sqlx::query_as("SELECT source_id FROM file_cleanup").fetch_all(&w.owner).await.unwrap();
     assert_eq!(left, vec![(stuck,)]);
@@ -1005,7 +1006,7 @@ async fn a_new_embedding_model_puts_files_and_notes_back_to_be_embedded_only() {
     assert_eq!(setup::reembed(&w.owner, "new").await.unwrap(), 2);
     let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
     let held = sqlx::query("SELECT renew_lease()").execute(&mut *tx).await;
-    assert_eq!(yournotes::error::Error::from(held.unwrap_err()).code, Code::LeaseLost);
+    assert_eq!(yn_core::error::Error::from(held.unwrap_err()).code, Code::LeaseLost);
 }
 
 #[tokio::test]
@@ -1039,7 +1040,7 @@ async fn development_starts_with_a_shared_model_and_keeps_an_admins_choice() {
 // ---- links
 
 /// A new link and the upload for its first copy.
-async fn add_link(w: &World, u: &User, url: &str) -> yournotes::error::Result<Uuid> {
+async fn add_link(w: &World, u: &User, url: &str) -> yn_core::error::Result<Uuid> {
     let mut tx = db::as_session(&w.api, &u.token).await?;
     let (source,): (Uuid,) =
         sqlx::query_as("SELECT start_link($1, $2, 't')").bind(u.notebook).bind(url).fetch_one(&mut *tx).await?;
@@ -1048,7 +1049,7 @@ async fn add_link(w: &World, u: &User, url: &str) -> yournotes::error::Result<Uu
 }
 
 /// The job, if the content is new, and the copy that is now the latest.
-async fn finish_link(w: &World, u: &User, source: Uuid, hash: u8) -> yournotes::error::Result<(Option<Uuid>, Uuid)> {
+async fn finish_link(w: &World, u: &User, source: Uuid, hash: u8) -> yn_core::error::Result<(Option<Uuid>, Uuid)> {
     let mut tx = db::as_session(&w.api, &u.token).await?;
     let done = sqlx::query_as("SELECT job_id, source_id FROM finish_link($1, 'application/pdf', $2, 10, 'req')")
         .bind(source)
@@ -1059,7 +1060,7 @@ async fn finish_link(w: &World, u: &User, source: Uuid, hash: u8) -> yournotes::
     Ok(done)
 }
 
-async fn refresh(w: &World, u: &User, link: Uuid) -> yournotes::error::Result<Uuid> {
+async fn refresh(w: &World, u: &User, link: Uuid) -> yn_core::error::Result<Uuid> {
     let mut tx = db::as_session(&w.api, &u.token).await?;
     let (source,): (Uuid,) = sqlx::query_as("SELECT start_refresh($1)").bind(link).fetch_one(&mut *tx).await?;
     tx.commit().await?;
@@ -1376,7 +1377,7 @@ async fn quiz_of(w: &World, u: &User, source: Uuid) -> Uuid {
     quiz
 }
 
-async fn create_quiz(w: &World, u: &User, files: &[Uuid], notes: &[Uuid]) -> yournotes::error::Result<(Uuid, Uuid)> {
+async fn create_quiz(w: &World, u: &User, files: &[Uuid], notes: &[Uuid]) -> yn_core::error::Result<(Uuid, Uuid)> {
     let mut tx = db::as_session(&w.api, &u.token).await?;
     let made = sqlx::query_as("SELECT quiz_id, job_id FROM create_quiz($1, $2, $3, 3, 80, 'req')")
         .bind(u.notebook)
@@ -1612,7 +1613,7 @@ async fn a_quiz_with_nothing_to_publish_or_no_worker_left_fails_in_words() {
 }
 
 /// Records a picture as the worker holding `lease` does.
-async fn add_picture(w: &World, u: &User, source: Uuid, lease: &str, unit: i32) -> yournotes::error::Result<Uuid> {
+async fn add_picture(w: &World, u: &User, source: Uuid, lease: &str, unit: i32) -> yn_core::error::Result<Uuid> {
     let mut tx = db::as_lease(&w.worker, lease).await?;
     let picture = Uuid::new_v4();
     let insert = "INSERT INTO picture (id, account_id, notebook_id, source_id, unit, location, media_type, size_bytes)
@@ -1623,7 +1624,7 @@ async fn add_picture(w: &World, u: &User, source: Uuid, lease: &str, unit: i32) 
     Ok(picture)
 }
 
-async fn cite_picture(w: &World, u: &User, source: Uuid, picture: Option<Uuid>) -> yournotes::error::Result<()> {
+async fn cite_picture(w: &World, u: &User, source: Uuid, picture: Option<Uuid>) -> yn_core::error::Result<()> {
     let message = an_answer(w, u).await;
     let mut tx = db::as_session(&w.api, &u.token).await?;
     let insert = "INSERT INTO citation

@@ -1,6 +1,6 @@
-use yournotes::config::{Limits, env, env_or};
-use yournotes::services::worker::Worker;
-use yournotes::{db, llm::Embedder, storage};
+use yn_core::config::{Limits, env, env_or};
+use yn_core::{db, llm::Embedder, storage};
+use yn_worker::worker::Worker;
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -20,8 +20,8 @@ fn worker(limits: Limits) -> Result<Worker, Failure> {
 
 #[tokio::main]
 async fn main() -> Result<(), Failure> {
-    yournotes::log::init("worker");
-    let stop = yournotes::web::Shutdown::listen()?;
+    yn_core::log::init("worker");
+    let stop = yn_core::web::Shutdown::listen()?;
     let worker = worker(Limits::load()?)?;
     worker.run_forever(env_or("WORKER_DRAIN", "false")? == "true", stop).await;
     Ok(())

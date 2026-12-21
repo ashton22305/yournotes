@@ -20,14 +20,18 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
-use yournotes::config::Limits;
-use yournotes::error::Code;
-use yournotes::llm::{Chat, ChatRequest, Embedder};
-use yournotes::oidc::{Directory, Provider};
-use yournotes::services::{admin, api, auth, fetcher, gateway, worker};
-use yournotes::storage::{Account, Blobs, Queue};
-use yournotes::vault::Vault;
-use yournotes::web;
+use yn_accounts::oidc::{Directory, Provider};
+use yn_accounts::{admin, auth};
+use yn_api::api;
+use yn_core::config::Limits;
+use yn_core::error::Code;
+use yn_core::llm::{Chat, ChatRequest, Embedder};
+use yn_core::storage::{Account, Blobs, Queue};
+use yn_core::vault::Vault;
+use yn_core::web;
+use yn_fetcher::fetcher;
+use yn_gateway::gateway;
+use yn_worker::worker;
 
 /// Azurite's well-known development account.
 const STORAGE_ACCOUNT: &str = "devstoreaccount1";
@@ -402,7 +406,7 @@ struct Cast {
 async fn cast(s: &Stack) -> Cast {
     // The shared model sits on a private address, so an operator has to allow it first.
     let port: u16 = s.fake_url.rsplit(':').next().unwrap().parse().unwrap();
-    yournotes::setup::grant(&s.w.owner, "shared", "127.0.0.1", port).await.unwrap();
+    yn_setup::setup::grant(&s.w.owner, "shared", "127.0.0.1", port).await.unwrap();
     let admin = Person::new(s);
     assert_eq!(admin.sign_in("admin@example.com").await, 303);
     let model =
@@ -502,7 +506,7 @@ async fn a_file_is_read_and_a_question_answered_from_it() {
     let old = &history[1]["citations"][0];
     assert_eq!((&old["file"], &old["title"]), (&Value::Null, &json!("Lecture 1")));
     student.ok("DELETE", &format!("/api/conversations/{conversation}"), None, 204).await;
-    yournotes::services::maintenance::run(&s.w.worker, &s.blobs, &s.queue).await.unwrap();
+    yn_worker::maintenance::run(&s.w.worker, &s.blobs, &s.queue).await.unwrap();
     student.ok("DELETE", &format!("/api/notebooks/{notebook}"), None, 204).await;
 }
 
@@ -644,7 +648,7 @@ async fn a_student_uses_their_own_model_until_it_is_removed_or_the_shared_one_ru
     process(&s).await;
     let conversation = id(&student.ok("POST", &format!("/api/notebooks/{notebook}/conversations"), None, 201).await);
 
-    yournotes::setup::grant(&s.w.owner, &c.email, "127.0.0.1", port).await.unwrap();
+    yn_setup::setup::grant(&s.w.owner, &c.email, "127.0.0.1", port).await.unwrap();
     let mut mine = c.model.clone();
     mine["name"] = json!("mine");
     mine["key"] = json!("sk-test-key");
@@ -766,7 +770,7 @@ async fn text_and_office_files_are_read_and_their_text_shown() {
     assert_eq!((kind.as_str(), body.as_slice()), ("text/markdown; charset=utf-8", markdown));
     assert!(disposition.starts_with("attachment;"), "{disposition}");
     let (kind, disposition, _) = downloaded(student, &files[1]).await;
-    assert_eq!(kind, yournotes::media::DOCX);
+    assert_eq!(kind, yn_core::media::DOCX);
     assert!(disposition.starts_with("attachment;"), "{disposition}");
     let other = Person::new(&s);
     c.admin.ok("POST", "/api/admin/accounts", Some(json!({"email": "other@example.com"})), 201).await;
@@ -803,7 +807,7 @@ async fn after_the_embedding_model_changes_a_file_is_embedded_again_and_answers(
     let file = id(&c.student.upload(&notebook, "lecture.pdf", &lecture()).await.json());
     process(&s).await;
     s.worker.embedder.model = "another-model".into();
-    assert_eq!(yournotes::setup::reembed(&s.w.owner, "another-model").await.unwrap(), 1);
+    assert_eq!(yn_setup::setup::reembed(&s.w.owner, "another-model").await.unwrap(), 1);
     let path = format!("/api/sources/{file}");
     assert_eq!(c.student.ok("GET", &path, None, 200).await["status"], "processing");
     process(&s).await;
@@ -1037,7 +1041,7 @@ async fn an_image_link_is_read_as_a_picture_and_every_copys_pictures_go_with_the
     student.ok("DELETE", &format!("/api/sources/{}", id(&second)), None, 204).await;
     student.ok("GET", &old_picture, None, 404).await;
     student.ok("GET", &format!("/api/pictures/{}", newer["picture"].as_str().unwrap()), None, 404).await;
-    yournotes::services::maintenance::run(&s.w.worker, &s.blobs, &s.queue).await.unwrap();
+    yn_worker::maintenance::run(&s.w.worker, &s.blobs, &s.queue).await.unwrap();
     for gone in [&cited, &newer] {
         assert!(s.blobs.get(gone["picture"].as_str().unwrap()).await.is_err());
     }
@@ -1394,7 +1398,7 @@ async fn an_image_is_read_cited_as_a_picture_and_removed_with_its_file() {
     student.ok("GET", &picture, None, 404).await;
     let stored = picture.rsplit('/').next().unwrap();
     assert!(s.blobs.get(stored).await.is_ok(), "still stored until maintenance runs");
-    yournotes::services::maintenance::run(&s.w.worker, &s.blobs, &s.queue).await.unwrap();
+    yn_worker::maintenance::run(&s.w.worker, &s.blobs, &s.queue).await.unwrap();
     assert!(s.blobs.get(stored).await.is_err());
 }
 
@@ -1647,7 +1651,7 @@ async fn pictures_stored_but_never_recorded_are_removed_later() {
     let stored = value(&s, "SELECT source_id::text FROM file_cleanup").await;
     // Even deleting the file meanwhile does not lose track of them.
     c.student.ok("DELETE", &source, None, 204).await;
-    let remove = || yournotes::services::maintenance::run(&s.w.worker, &s.blobs, &s.queue);
+    let remove = || yn_worker::maintenance::run(&s.w.worker, &s.blobs, &s.queue);
     remove().await.unwrap();
     assert!(s.blobs.get(&stored).await.is_ok(), "kept while they may still be being stored");
     sqlx::query("UPDATE file_cleanup SET queued_at = now()").execute(&s.w.owner).await.unwrap();
@@ -1661,7 +1665,7 @@ async fn a_question_takes_a_persons_own_model_from_the_job_reading_their_picture
     let c = cast(&s).await;
     let student = &c.student;
     let port: u16 = s.fake_url.rsplit(':').next().unwrap().parse().unwrap();
-    yournotes::setup::grant(&s.w.owner, &c.email, "127.0.0.1", port).await.unwrap();
+    yn_setup::setup::grant(&s.w.owner, &c.email, "127.0.0.1", port).await.unwrap();
     let mut mine = c.model.clone();
     (mine["name"], mine["vision"]) = (json!("mine"), json!(true));
     let own = id(&student.ok("POST", "/api/endpoints", Some(mine), 201).await);

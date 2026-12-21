@@ -6,11 +6,11 @@ mod common;
 use common::{image_stream, parser_process, pdf, pdf_of, text_stream};
 use serde_json::Value;
 use std::io::Write;
-use yournotes::media;
-use yournotes::parsing::Picture;
-use yournotes::services::office::OfficeLimits;
-use yournotes::services::parser::{Flags, Rules, read, read_pdf};
-use yournotes::services::render::{PictureRules, draw};
+use yn_core::media;
+use yn_core::parsing::Picture;
+use yn_parser::office::OfficeLimits;
+use yn_parser::parser::{Flags, Rules, read, read_pdf};
+use yn_parser::render::{PictureRules, draw};
 
 const FLAGS: Flags = Flags { min_chars: 50, unreadable_percent: 5, image_percent: 50.0 };
 
