@@ -1,6 +1,7 @@
 //! api: notebooks and files.
 
-use crate::api::Api;
+use crate::api::{Api, Live, Parts, TxOf};
+use crate::store::{Doomed, Store, Transaction};
 use axum::body::BodyDataStream;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
@@ -16,37 +17,34 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 use yn_core::config::Limits;
-use yn_core::db::{self, Tx};
 use yn_core::error::{Dependency, Error, Result};
 use yn_core::location::Location;
 use yn_core::media;
 use yn_core::storage::{BlobStore, JobQueue};
 use yn_core::web::{Body, Session, clean_line};
 
-pub fn routes() -> Router<Arc<Api>> {
+pub fn routes<P: Parts>() -> Router<Arc<Api<P>>> {
     Router::new()
-        .route("/api/notebooks", get(list_notebooks).post(add_notebook))
-        .route("/api/notebooks/{id}", get(notebook).patch(rename_notebook).delete(delete_notebook))
+        .route("/api/notebooks", get(list_notebooks::<P>).post(add_notebook::<P>))
+        .route("/api/notebooks/{id}", get(notebook::<P>).patch(rename_notebook::<P>).delete(delete_notebook::<P>))
         .route(
             "/api/notebooks/{id}/sources",
-            get(list_files).post(upload).layer(axum::extract::DefaultBodyLimit::disable()),
+            get(list_files::<P>).post(upload::<P>).layer(axum::extract::DefaultBodyLimit::disable()),
         )
-        .route("/api/sources/{id}", get(file).patch(change_file).delete(delete_file))
-        .route("/api/sources/{id}/original", get(original))
-        .route("/api/sources/{id}/text", get(text))
-        .route("/api/pictures/{id}", get(picture))
-        .route("/api/settings", get(settings))
+        .route("/api/sources/{id}", get(file::<P>).patch(change_file::<P>).delete(delete_file::<P>))
+        .route("/api/sources/{id}/original", get(original::<P>))
+        .route("/api/sources/{id}/text", get(text::<P>))
+        .route("/api/pictures/{id}", get(picture::<P>))
+        .route("/api/settings", get(settings::<P>))
 }
 
 #[derive(Serialize, sqlx::FromRow)]
-struct Notebook {
-    id: Uuid,
-    name: String,
+pub struct Notebook {
+    pub id: Uuid,
+    pub name: String,
     #[serde(with = "time::serde::rfc3339")]
-    created: time::OffsetDateTime,
+    pub created: time::OffsetDateTime,
 }
-
-const NOTEBOOK: &str = "SELECT id, name, created_at AS created FROM notebook";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,9 +53,11 @@ struct Named {
 }
 
 /// The few numbers the browser needs from the configuration.
-async fn settings(State(app): State<Arc<Api>>, Session(token): Session) -> Result<Json<serde_json::Value>> {
-    let mut tx = db::as_session(&app.db, &token).await?;
-    app.signed_in(&mut tx).await?;
+async fn settings<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
+    Session(token): Session,
+) -> Result<Json<serde_json::Value>> {
+    app.session(&token).await?;
     let l = &app.limits;
     let default_model = serde_json::json!({
         "name": l.default_model_name,
@@ -74,66 +74,54 @@ async fn settings(State(app): State<Arc<Api>>, Session(token): Session) -> Resul
     })))
 }
 
-async fn list_notebooks(State(app): State<Arc<Api>>, Session(token): Session) -> Result<Json<Vec<Notebook>>> {
-    let mut tx = db::as_session(&app.db, &token).await?;
-    app.signed_in(&mut tx).await?;
-    let rows =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!("{NOTEBOOK} ORDER BY created_at DESC"))).fetch_all(&mut *tx).await?;
-    Ok(Json(rows))
+async fn list_notebooks<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
+    Session(token): Session,
+) -> Result<Json<Vec<Notebook>>> {
+    let mut tx = app.session(&token).await?;
+    Ok(Json(tx.notebooks().await?))
 }
 
-pub async fn find_notebook(tx: &mut Tx, id: Uuid) -> Result<()> {
-    let found: Option<(i32,)> =
-        sqlx::query_as("SELECT 1 FROM notebook WHERE id = $1").bind(id).fetch_optional(&mut **tx).await?;
-    found.map(|_| ()).ok_or_else(Error::not_found)
+pub async fn find_notebook(tx: &mut impl Transaction, id: Uuid) -> Result<()> {
+    tx.has_notebook(id).await?.then_some(()).ok_or_else(Error::not_found)
 }
 
-async fn read_notebook(tx: &mut Tx, id: Uuid) -> Result<Notebook> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!("{NOTEBOOK} WHERE id = $1")))
-        .bind(id)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or_else(Error::not_found)
+async fn read_notebook(tx: &mut impl Transaction, id: Uuid) -> Result<Notebook> {
+    tx.notebook(id).await?.ok_or_else(Error::not_found)
 }
 
-async fn notebook(
-    State(app): State<Arc<Api>>,
+async fn notebook<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
     Session(token): Session,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Notebook>> {
-    let mut tx = db::as_session(&app.db, &token).await?;
-    app.signed_in(&mut tx).await?;
+    let mut tx = app.session(&token).await?;
     Ok(Json(read_notebook(&mut tx, id).await?))
 }
 
-async fn add_notebook(
-    State(app): State<Arc<Api>>,
+async fn add_notebook<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
     Session(token): Session,
     Body(body): Body<Named>,
 ) -> Result<(StatusCode, Json<Notebook>)> {
     let name = clean_line(&body.name, app.limits.name_chars)?;
-    let mut tx = db::as_session(&app.db, &token).await?;
+    let mut tx = app.store.begin(&token).await?;
     let me = app.signed_in(&mut tx).await?;
-    let (id,): (Uuid,) = sqlx::query_as("INSERT INTO notebook (account_id, name) VALUES ($1, $2) RETURNING id")
-        .bind(me)
-        .bind(name)
-        .fetch_one(&mut *tx)
-        .await?;
+    let id = tx.add_notebook(me, &name).await?;
     let made = read_notebook(&mut tx, id).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(made)))
 }
 
-async fn rename_notebook(
-    State(app): State<Arc<Api>>,
+async fn rename_notebook<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
     Session(token): Session,
     Path(id): Path<Uuid>,
     Body(body): Body<Named>,
 ) -> Result<Json<Notebook>> {
     let name = clean_line(&body.name, app.limits.name_chars)?;
-    let mut tx = db::as_session(&app.db, &token).await?;
-    app.signed_in(&mut tx).await?;
-    sqlx::query("UPDATE notebook SET name = $2 WHERE id = $1").bind(id).bind(name).execute(&mut *tx).await?;
+    let mut tx = app.session(&token).await?;
+    tx.rename_notebook(id, &name).await?;
     let renamed = read_notebook(&mut tx, id).await?;
     tx.commit().await?;
     Ok(Json(renamed))
@@ -141,24 +129,27 @@ async fn rename_notebook(
 
 /// Runs one of the delete functions. The stored files are queued in file_cleanup; maintenance
 /// removes them.
-pub(super) async fn delete(app: &Api, token: &str, sql: &'static str, id: Uuid) -> Result<StatusCode> {
-    let mut tx = db::as_session(&app.db, token).await?;
-    app.signed_in(&mut tx).await?;
-    sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+pub(super) async fn delete<P: Parts>(app: &Api<P>, token: &str, what: Doomed, id: Uuid) -> Result<StatusCode> {
+    let mut tx = app.session(token).await?;
+    tx.delete(what, id).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn delete_notebook(
-    State(app): State<Arc<Api>>,
+async fn delete_notebook<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
     Session(token): Session,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode> {
-    delete(&app, &token, "SELECT delete_notebook($1)", id).await
+    delete(&app, &token, Doomed::Notebook, id).await
 }
 
-async fn delete_file(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<StatusCode> {
-    delete(&app, &token, "SELECT delete_source($1)", id).await
+async fn delete_file<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
+    Session(token): Session,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode> {
+    delete(&app, &token, Doomed::File, id).await
 }
 
 #[derive(Serialize)]
@@ -200,27 +191,27 @@ pub(super) struct FileView {
 }
 
 #[derive(sqlx::FromRow)]
-struct FileRow {
-    id: Uuid,
-    notebook_id: Uuid,
-    title: String,
-    label: Option<String>,
-    media_type: String,
-    size_bytes: i64,
-    status: String,
-    error: Option<String>,
-    notice: Option<String>,
-    pictures_pending: i64,
-    pages: i32,
-    parsed: bool,
-    chunks_total: i32,
-    chunks_embedded: i32,
-    created_at: time::OffsetDateTime,
-    link_id: Option<Uuid>,
-    url: Option<String>,
-    newer: bool,
-    refresh_error: Option<String>,
-    searchable: bool,
+pub struct FileRow {
+    pub id: Uuid,
+    pub notebook_id: Uuid,
+    pub title: String,
+    pub label: Option<String>,
+    pub media_type: String,
+    pub size_bytes: i64,
+    pub status: String,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub pictures_pending: i64,
+    pub pages: i32,
+    pub parsed: bool,
+    pub chunks_total: i32,
+    pub chunks_embedded: i32,
+    pub created_at: time::OffsetDateTime,
+    pub link_id: Option<Uuid>,
+    pub url: Option<String>,
+    pub newer: bool,
+    pub refresh_error: Option<String>,
+    pub searchable: bool,
 }
 
 impl From<FileRow> for FileView {
@@ -246,57 +237,27 @@ impl From<FileRow> for FileView {
     }
 }
 
-/// A later copy of the same link, once it has arrived. One that could not be read replaces nothing.
-const NEWER: &str = "EXISTS (SELECT 1 FROM source n WHERE n.link_id = s.link_id
-    AND n.created_at > s.created_at AND n.status NOT IN ('uploading', 'failed'))";
-
-/// A copy that could not be read, of a link with one that is read or being read.
-const PASSED_OVER: &str = "(s.status = 'failed' AND EXISTS (SELECT 1 FROM source n
-    WHERE n.link_id = s.link_id AND n.status IN ('queued', 'processing', 'ready')))";
-
-/// Why the link's last refresh failed, and whether any of its copies can be searched.
-const OF_THE_LINK: &str = "(SELECT n.error FROM source n WHERE n.link_id = s.link_id
-        AND n.created_at > s.created_at AND n.status = 'failed'
-        ORDER BY n.created_at DESC LIMIT 1) AS refresh_error,
-    EXISTS (SELECT 1 FROM source n JOIN chunk c ON c.source_id = n.id
-        WHERE n.link_id = s.link_id AND n.status = 'ready') AS searchable";
-
-const FILE: &str = "SELECT s.id, s.notebook_id, s.title, s.label, s.media_type, s.size_bytes, s.status, s.error,
-    s.notice, s.pages, coalesce(j.parsed, false) AS parsed, coalesce(j.chunks_total, 0) AS chunks_total,
-    coalesce(j.chunks_embedded, 0) AS chunks_embedded, s.created_at, s.link_id, l.url,
-    (SELECT count(*) FROM picture p WHERE p.source_id = s.id AND p.state = 'pending') AS pictures_pending";
-const FROM: &str = "FROM source s LEFT JOIN job j ON j.source_id = s.id LEFT JOIN link l ON l.id = s.link_id";
-
-fn files_where(condition: &str) -> String {
-    format!("{FILE}, {NEWER} AS newer, {OF_THE_LINK} {FROM} WHERE {condition}")
+pub(super) async fn read_file(tx: &mut impl Transaction, id: Uuid) -> Result<FileView> {
+    Ok(tx.file(id).await?.ok_or_else(Error::not_found)?.into())
 }
 
-pub(super) async fn read_file(tx: &mut Tx, id: Uuid) -> Result<FileView> {
-    let row: Option<FileRow> =
-        sqlx::query_as(sqlx::AssertSqlSafe(files_where("s.id = $1"))).bind(id).fetch_optional(&mut **tx).await?;
-    Ok(row.ok_or_else(Error::not_found)?.into())
-}
-
-async fn file(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<Json<FileView>> {
-    let mut tx = db::as_session(&app.db, &token).await?;
-    app.signed_in(&mut tx).await?;
+async fn file<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
+    Session(token): Session,
+    Path(id): Path<Uuid>,
+) -> Result<Json<FileView>> {
+    let mut tx = app.session(&token).await?;
     Ok(Json(read_file(&mut tx, id).await?))
 }
 
-async fn list_files(
-    State(app): State<Arc<Api>>,
+async fn list_files<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
     Session(token): Session,
     Path(notebook): Path<Uuid>,
 ) -> Result<Json<Vec<FileView>>> {
-    let mut tx = db::as_session(&app.db, &token).await?;
-    app.signed_in(&mut tx).await?;
+    let mut tx = app.session(&token).await?;
     find_notebook(&mut tx, notebook).await?;
-    // A link is listed once, as its latest copy, where it was added.
-    let listed =
-        files_where(&format!("s.notebook_id = $1 AND s.status <> 'uploading' AND NOT {NEWER} AND NOT {PASSED_OVER}"));
-    let sql = sqlx::AssertSqlSafe(format!("{listed} ORDER BY coalesce(l.created_at, s.created_at)"));
-    let rows: Vec<FileRow> = sqlx::query_as(sql).bind(notebook).fetch_all(&mut *tx).await?;
-    Ok(Json(rows.into_iter().map(FileView::from).collect()))
+    Ok(Json(tx.files(notebook).await?.into_iter().map(FileView::from).collect()))
 }
 
 #[derive(Deserialize)]
@@ -307,27 +268,34 @@ struct FileChange {
     label: Option<String>,
 }
 
-async fn change_file(
-    State(app): State<Arc<Api>>,
+/// A change to a file as it is stored.
+#[derive(Debug)]
+pub struct Retitle {
+    pub title: Option<String>,
+    /// Whether the label is to be set, if only to nothing.
+    pub relabel: bool,
+    pub label: Option<String>,
+}
+
+impl FileChange {
+    fn cleaned(self, limits: &Limits) -> Result<Retitle> {
+        let title = self.title.map(|t| clean_line(&t, limits.name_chars)).transpose()?;
+        let relabel = self.label.is_some();
+        let label =
+            self.label.filter(|l| !l.trim().is_empty()).map(|l| clean_line(&l, limits.label_chars)).transpose()?;
+        Ok(Retitle { title, relabel, label })
+    }
+}
+
+async fn change_file<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
     Session(token): Session,
     Path(id): Path<Uuid>,
     Body(body): Body<FileChange>,
 ) -> Result<Json<FileView>> {
-    let title = body.title.map(|t| clean_line(&t, app.limits.name_chars)).transpose()?;
-    let relabel = body.label.is_some();
-    let label =
-        body.label.filter(|l| !l.trim().is_empty()).map(|l| clean_line(&l, app.limits.label_chars)).transpose()?;
-    let mut tx = db::as_session(&app.db, &token).await?;
-    app.signed_in(&mut tx).await?;
-    sqlx::query(
-        "UPDATE source SET title = coalesce($2, title), label = CASE WHEN $3 THEN $4 ELSE label END WHERE id = $1",
-    )
-    .bind(id)
-    .bind(title)
-    .bind(relabel)
-    .bind(label)
-    .execute(&mut *tx)
-    .await?;
+    let change = body.cleaned(&app.limits)?;
+    let mut tx = app.session(&token).await?;
+    tx.change_file(id, &change).await?;
     let changed = read_file(&mut tx, id).await?;
     tx.commit().await?;
     Ok(Json(changed))
@@ -338,21 +306,19 @@ struct Upload {
     filename: String,
 }
 
-async fn start_upload(app: &Api, token: &str, notebook: Uuid, title: &str, media_type: &str) -> Result<Uuid> {
-    let mut tx = db::as_session(&app.db, token).await?;
-    app.signed_in(&mut tx).await?;
-    let start = "SELECT start_upload($1, $2, $3)";
-    let (id,): (Uuid,) = sqlx::query_as(start).bind(notebook).bind(title).bind(media_type).fetch_one(&mut *tx).await?;
+async fn start_upload<P: Parts>(app: &Api<P>, token: &str, notebook: Uuid, named: (&str, &str)) -> Result<Uuid> {
+    let mut tx = app.session(token).await?;
+    let (title, media_type) = named;
+    let id = tx.start_upload(notebook, title, media_type).await?;
     tx.commit().await?;
     Ok(id)
 }
 
 /// Best effort: maintenance sweeps what this misses.
-pub(super) async fn abandon(app: &Api, token: &str, id: Uuid) -> Result<()> {
-    let mut tx = db::as_session(&app.db, token).await?;
-    sqlx::query("DELETE FROM source WHERE id = $1 AND status = 'uploading'").bind(id).execute(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(())
+pub(super) async fn abandon(store: &impl Store, token: &str, id: Uuid) -> Result<()> {
+    let mut tx = store.begin(token).await?;
+    tx.abandon_upload(id).await?;
+    tx.commit().await
 }
 
 const STALLED: &str = "The upload stalled. Try again.";
@@ -400,30 +366,29 @@ fn declared_length(request: &Request) -> Option<u64> {
 }
 
 /// What kind of file is arriving, refusing one that cannot be added or is said to be too large.
-async fn begin(app: &Api, name: &str, request: Request) -> Result<(&'static str, Started)> {
+async fn begin(limits: &Limits, name: &str, request: Request) -> Result<(&'static str, Started)> {
     let declared = declared_length(&request);
-    if declared.is_some_and(|n| n > app.limits.max_file_bytes()) {
+    if declared.is_some_and(|n| n > limits.max_file_bytes()) {
         return Err(Error::too_large());
     }
-    let started = Started::read(request, Duration::from_secs(app.limits.upload_stall_seconds)).await?;
+    let started = Started::read(request, Duration::from_secs(limits.upload_stall_seconds)).await?;
     let media_type = media::of_upload(name, &started.start).ok_or_else(|| Error::invalid(WRONG_KIND))?;
-    if declared.is_some_and(|n| n > max_bytes(&app.limits, media_type)) {
+    if declared.is_some_and(|n| n > max_bytes(limits, media_type)) {
         return Err(Error::too_large());
     }
     Ok((media_type, started))
 }
 
 /// Asked before the body is read, so a dead session or another's notebook is told so.
-async fn may_add(app: &Api, token: &str, notebook: Uuid) -> Result<()> {
-    let mut tx = db::as_session(&app.db, token).await?;
-    app.signed_in(&mut tx).await?;
+async fn may_add<P: Parts>(app: &Api<P>, token: &str, notebook: Uuid) -> Result<()> {
+    let mut tx = app.session(token).await?;
     find_notebook(&mut tx, notebook).await
 }
 
 /// The body is the file itself. It goes to the file store in blocks; then one transaction applies
 /// the duplicate rule and quota and records the job.
-async fn upload(
-    State(app): State<Arc<Api>>,
+async fn upload<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
     Session(token): Session,
     Path(notebook): Path<Uuid>,
     Query(q): Query<Upload>,
@@ -431,24 +396,24 @@ async fn upload(
 ) -> Result<(StatusCode, Json<FileView>)> {
     let title = clean_line(&q.filename, app.limits.name_chars)?;
     may_add(&app, &token, notebook).await?;
-    let (media_type, started) = begin(&app, &q.filename, request).await?;
-    let id = start_upload(&app, &token, notebook, &title, media_type).await?;
+    let (media_type, started) = begin(&app.limits, &q.filename, request).await?;
+    let id = start_upload(&app, &token, notebook, (&title, media_type)).await?;
     let incoming = Incoming::new(&app, &token, id, max_bytes(&app.limits, media_type));
     let result = incoming.receive(started).await;
     if result.is_err() {
-        abandon(&app, &token, id).await?;
+        abandon(&app.store, &token, id).await?;
     }
     let (job, view) = result?;
-    Ok((queued(&app, job, view.id).await, Json(view)))
+    Ok((queued(&app.queue, job, view.id).await, Json(view)))
 }
 
 /// Tells the worker of a new job, if there is one, and says how the request went.
-pub(super) async fn queued(app: &Api, job: Option<Uuid>, id: Uuid) -> StatusCode {
+pub(super) async fn queued(queue: &impl JobQueue, job: Option<Uuid>, id: Uuid) -> StatusCode {
     let Some(job) = job else {
         return StatusCode::OK;
     };
     // A lost message is sent again by maintenance, so a failure here is not the upload's.
-    if let Err(e) = app.queue.send(&job.to_string()).await {
+    if let Err(e) = queue.send(&job.to_string()).await {
         yn_core::log::error("queue_send_failed", serde_json::json!({"file_id": id, "detail": e.detail}));
     }
     yn_core::log::info("job_queued", serde_json::json!({"file_id": id}));
@@ -456,19 +421,21 @@ pub(super) async fn queued(app: &Api, job: Option<Uuid>, id: Uuid) -> StatusCode
 }
 
 /// Still alive: only an upload with no activity is swept.
-async fn touch(pool: &sqlx::PgPool, token: &str, id: Uuid) -> Result<()> {
-    let mut tx = db::as_session(pool, token).await?;
-    sqlx::query("UPDATE source SET touched_at = now() WHERE id = $1 AND status = 'uploading'")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(())
+async fn touch(store: &impl Store, token: &str, id: Uuid) -> Result<()> {
+    let mut tx = store.begin(token).await?;
+    tx.touch_upload(id).await?;
+    tx.commit().await
+}
+
+/// A file that has arrived whole.
+pub struct Arrived {
+    pub hash: Vec<u8>,
+    pub size: i64,
 }
 
 /// What has arrived of one upload so far.
-pub(super) struct Incoming<'a> {
-    app: &'a Api,
+pub(super) struct Incoming<'a, P: Parts = Live> {
+    app: &'a Api<P>,
     token: &'a str,
     id: Uuid,
     buffer: BytesMut,
@@ -481,8 +448,8 @@ pub(super) struct Incoming<'a> {
     pub(super) link_type: Option<String>,
 }
 
-impl<'a> Incoming<'a> {
-    pub(super) fn new(app: &'a Api, token: &'a str, id: Uuid, max: u64) -> Self {
+impl<'a, P: Parts> Incoming<'a, P> {
+    pub(super) fn new(app: &'a Api<P>, token: &'a str, id: Uuid, max: u64) -> Self {
         let (buffer, hash, last_touch) = (BytesMut::new(), Sha256::new(), std::time::Instant::now());
         Self { app, token, id, buffer, hash, size: 0, max, blocks: 0, last_touch, link_type: None }
     }
@@ -513,7 +480,7 @@ impl<'a> Incoming<'a> {
     }
 
     async fn touch(&mut self) -> Result<()> {
-        touch(&self.app.db, self.token, self.id).await?;
+        touch(&self.app.store, self.token, self.id).await?;
         self.last_touch = std::time::Instant::now();
         Ok(())
     }
@@ -549,23 +516,18 @@ impl<'a> Incoming<'a> {
 
     /// The job to run, and the file it is for. A link fetched unchanged has no job, and its file is
     /// the copy already there.
-    async fn record(&self, tx: &mut Tx) -> Result<(Option<Uuid>, Uuid)> {
-        let hash = self.hash.clone().finalize().to_vec();
-        let (size, request) = (self.size as i64, yn_core::log::request_id());
+    async fn record(&self, tx: &mut TxOf<P>) -> Result<(Option<Uuid>, Uuid)> {
+        let arrived = Arrived { hash: self.hash.clone().finalize().to_vec(), size: self.size as i64 };
         let Some(media_type) = self.link_type.as_deref() else {
-            let finish = "SELECT finish_upload($1, $2, $3, $4)";
-            let query = sqlx::query_as(finish).bind(self.id).bind(hash).bind(size).bind(request);
-            let (job,): (Uuid,) = query.fetch_one(&mut **tx).await?;
+            let job = tx.finish_upload(self.id, &arrived).await?;
             return Ok((Some(job), self.id));
         };
-        let finish = "SELECT job_id, source_id FROM finish_link($1, $2, $3, $4, $5)";
-        let query = sqlx::query_as(finish).bind(self.id).bind(media_type).bind(hash).bind(size).bind(request);
-        Ok(query.fetch_one(&mut **tx).await?)
+        tx.finish_link(self.id, media_type, &arrived).await
     }
 
     async fn finish(self) -> Result<(Option<Uuid>, FileView)> {
         self.app.blobs.commit(&self.id.to_string(), self.blocks).await?;
-        let mut tx = db::as_session(&self.app.db, self.token).await?;
+        let mut tx = self.app.store.begin(self.token).await?;
         let (job, id) = match self.record(&mut tx).await {
             Ok(recorded) => recorded,
             Err(e) => {
@@ -594,9 +556,12 @@ fn file_headers(title: &str, media_type: &str) -> [(header::HeaderName, String);
     ]
 }
 
-async fn original(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<Response> {
-    let mut tx = db::as_session(&app.db, &token).await?;
-    app.signed_in(&mut tx).await?;
+async fn original<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
+    Session(token): Session,
+    Path(id): Path<Uuid>,
+) -> Result<Response> {
+    let mut tx = app.session(&token).await?;
     let view = read_file(&mut tx, id).await?;
     drop(tx);
     if view.status == "uploading" {
@@ -610,10 +575,10 @@ async fn original(State(app): State<Arc<Api>>, Session(token): Session, Path(id)
 }
 
 #[derive(Serialize, sqlx::FromRow)]
-struct TextUnit {
+pub struct TextUnit {
     #[sqlx(json)]
-    location: Location,
-    text: String,
+    pub location: Location,
+    pub text: String,
 }
 
 #[derive(Serialize)]
@@ -623,13 +588,15 @@ struct FileText {
 }
 
 /// The picture of a page, or an uploaded image, shown in the browser. Another's is not found.
-async fn picture(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<Response> {
-    let mut tx = db::as_session(&app.db, &token).await?;
-    app.signed_in(&mut tx).await?;
-    let find = "SELECT media_type FROM picture WHERE id = $1 AND media_type IS NOT NULL";
-    let found: Option<(String,)> = sqlx::query_as(find).bind(id).fetch_optional(&mut *tx).await?;
+async fn picture<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
+    Session(token): Session,
+    Path(id): Path<Uuid>,
+) -> Result<Response> {
+    let mut tx = app.session(&token).await?;
+    let found = tx.picture_type(id).await?;
     drop(tx);
-    let (media_type,) = found.ok_or_else(Error::not_found)?;
+    let media_type = found.ok_or_else(Error::not_found)?;
     let stored = app.blobs.get(&id.to_string()).await?;
     let headers = [
         (header::CONTENT_TYPE, media_type),
@@ -640,12 +607,14 @@ async fn picture(State(app): State<Arc<Api>>, Session(token): Session, Path(id):
 }
 
 /// What was read from a file, unit by unit.
-async fn text(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<Json<FileText>> {
-    let mut tx = db::as_session(&app.db, &token).await?;
-    app.signed_in(&mut tx).await?;
+async fn text<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
+    Session(token): Session,
+    Path(id): Path<Uuid>,
+) -> Result<Json<FileText>> {
+    let mut tx = app.session(&token).await?;
     let title = read_file(&mut tx, id).await?.title;
-    let units = "SELECT location, body AS text FROM segment WHERE source_id = $1 ORDER BY unit";
-    let units = sqlx::query_as(units).bind(id).fetch_all(&mut *tx).await?;
+    let units = tx.segments(id).await?;
     Ok(Json(FileText { title, units }))
 }
 

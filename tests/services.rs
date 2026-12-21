@@ -22,15 +22,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use yn_accounts::oidc::{Directory, Provider};
 use yn_accounts::{admin, auth};
+use yn_api::answering::Searcher;
 use yn_api::api;
+use yn_api::store::PgStore;
 use yn_core::config::Limits;
 use yn_core::error::Code;
 use yn_core::llm::{Chat, ChatRequest, Embedder};
-use yn_core::model_client::Model;
+use yn_core::model_client::{GatewayClient, Model};
 use yn_core::storage::{Account, BlobStore, Blobs, JobQueue, Queue};
 use yn_core::vault::Vault;
 use yn_core::web;
-use yn_fetcher::fetcher;
+use yn_fetcher::fetcher::{self, FetcherClient};
 use yn_gateway::gateway;
 use yn_worker::worker;
 
@@ -199,15 +201,16 @@ impl Parts<'_> {
     }
 
     async fn api(&self, files: &(Blobs, Queue), embedder: &Embedder, gateway_port: u16) -> u16 {
+        let (http, gateway) = (reqwest::Client::new(), format!("http://127.0.0.1:{gateway_port}"));
+        let fetcher = format!("http://127.0.0.1:{}", self.fetcher().await);
         let state = api::Api {
             limits: self.limits.clone(),
-            db: self.w.api.clone(),
+            store: PgStore(self.w.api.clone()),
             blobs: files.0.clone(),
             queue: files.1.clone(),
-            embedder: embedder.clone(),
-            gateway_url: format!("http://127.0.0.1:{gateway_port}"),
-            fetcher_url: format!("http://127.0.0.1:{}", self.fetcher().await),
-            http: reqwest::Client::new(),
+            gateway: GatewayClient { http: http.clone(), url: gateway },
+            fetcher: FetcherClient { http, url: fetcher },
+            answers: Searcher { db: self.w.api.clone(), blobs: files.0.clone(), embedder: embedder.clone() },
         };
         self.serve(api::router(Arc::new(state)), Some(ORIGIN), self.limits.json_body_bytes()).await
     }

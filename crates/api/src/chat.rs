@@ -1,8 +1,10 @@
 //! api: conversations and answers. A question, its answer and its citations are saved together,
 //! or nothing is.
 
-use crate::api::Api;
+use crate::answering::{Answers, Asking};
+use crate::api::{Api, Parts};
 use crate::content::find_notebook;
+use crate::store::{Store, Transaction};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -15,79 +17,63 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
-use yn_answers::answer::{self, Question, Search, Stage};
+use yn_answers::answer::{Question, Stage};
 use yn_answers::grounding::{Claim, Doc, Kind, Outcome, Place, Refusal, Unread, VerifiedAnswer};
-use yn_core::db::{self, Tx};
 use yn_core::error::{Error, Result};
 use yn_core::location::Location;
-use yn_core::model_client::Model;
-use yn_core::model_client::{GatewayModel, ModelInfo};
+use yn_core::model_client::{Model, ModelGateway, ModelInfo};
 use yn_core::web::{Body, Session, clean_line};
 
-pub fn routes() -> Router<Arc<Api>> {
+pub fn routes<P: Parts>() -> Router<Arc<Api<P>>> {
     Router::new()
-        .route("/api/notebooks/{id}/conversations", get(list).post(add))
-        .route("/api/conversations/{id}", get(one).patch(rename).delete(remove))
-        .route("/api/conversations/{id}/messages", get(messages).post(ask))
+        .route("/api/notebooks/{id}/conversations", get(list::<P>).post(add::<P>))
+        .route("/api/conversations/{id}", get(one::<P>).patch(rename::<P>).delete(remove::<P>))
+        .route("/api/conversations/{id}/messages", get(messages::<P>).post(ask::<P>))
 }
 
 #[derive(Serialize, sqlx::FromRow)]
-struct Conversation {
-    id: Uuid,
-    notebook: Uuid,
-    title: Option<String>,
+pub struct Conversation {
+    pub id: Uuid,
+    pub notebook: Uuid,
+    pub title: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
-    created: time::OffsetDateTime,
+    pub created: time::OffsetDateTime,
 }
 
-const CONVERSATION: &str = "SELECT id, notebook_id AS notebook, title, created_at AS created FROM conversation";
-
-async fn read(tx: &mut Tx, id: Uuid) -> Result<Conversation> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!("{CONVERSATION} WHERE id = $1")))
-        .bind(id)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or_else(Error::not_found)
+async fn read(tx: &mut impl Transaction, id: Uuid) -> Result<Conversation> {
+    tx.conversation(id).await?.ok_or_else(Error::not_found)
 }
 
-async fn list(
-    State(app): State<Arc<Api>>,
+async fn list<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
     Session(token): Session,
     Path(notebook): Path<Uuid>,
 ) -> Result<Json<Vec<Conversation>>> {
-    let mut tx = db::as_session(&app.db, &token).await?;
-    app.signed_in(&mut tx).await?;
+    let mut tx = app.session(&token).await?;
     find_notebook(&mut tx, notebook).await?;
-    let rows =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!("{CONVERSATION} WHERE notebook_id = $1 ORDER BY created_at DESC")))
-            .bind(notebook)
-            .fetch_all(&mut *tx)
-            .await?;
-    Ok(Json(rows))
+    Ok(Json(tx.conversations(notebook).await?))
 }
 
-async fn add(
-    State(app): State<Arc<Api>>,
+async fn add<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
     Session(token): Session,
     Path(notebook): Path<Uuid>,
 ) -> Result<(StatusCode, Json<Conversation>)> {
-    let mut tx = db::as_session(&app.db, &token).await?;
+    let mut tx = app.store.begin(&token).await?;
     let me = app.signed_in(&mut tx).await?;
     find_notebook(&mut tx, notebook).await?;
-    let (id,): (Uuid,) =
-        sqlx::query_as("INSERT INTO conversation (account_id, notebook_id) VALUES ($1, $2) RETURNING id")
-            .bind(me)
-            .bind(notebook)
-            .fetch_one(&mut *tx)
-            .await?;
+    let id = tx.add_conversation(me, notebook).await?;
     let made = read(&mut tx, id).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(made)))
 }
 
-async fn one(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<Json<Conversation>> {
-    let mut tx = db::as_session(&app.db, &token).await?;
-    app.signed_in(&mut tx).await?;
+async fn one<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
+    Session(token): Session,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Conversation>> {
+    let mut tx = app.session(&token).await?;
     Ok(Json(read(&mut tx, id).await?))
 }
 
@@ -97,26 +83,27 @@ struct Titled {
     title: String,
 }
 
-async fn rename(
-    State(app): State<Arc<Api>>,
+async fn rename<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
     Session(token): Session,
     Path(id): Path<Uuid>,
     Body(body): Body<Titled>,
 ) -> Result<Json<Conversation>> {
     let title = clean_line(&body.title, app.limits.name_chars)?;
-    let mut tx = db::as_session(&app.db, &token).await?;
-    app.signed_in(&mut tx).await?;
-    sqlx::query("UPDATE conversation SET title = $2 WHERE id = $1").bind(id).bind(title).execute(&mut *tx).await?;
+    let mut tx = app.session(&token).await?;
+    tx.rename_conversation(id, &title).await?;
     let renamed = read(&mut tx, id).await?;
     tx.commit().await?;
     Ok(Json(renamed))
 }
 
-async fn remove(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<StatusCode> {
-    let mut tx = db::as_session(&app.db, &token).await?;
-    app.signed_in(&mut tx).await?;
-    let done = sqlx::query("DELETE FROM conversation WHERE id = $1").bind(id).execute(&mut *tx).await?;
-    if done.rows_affected() == 0 {
+async fn remove<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
+    Session(token): Session,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode> {
+    let mut tx = app.session(&token).await?;
+    if tx.delete_conversation(id).await? == 0 {
         return Err(Error::not_found());
     }
     tx.commit().await?;
@@ -125,7 +112,7 @@ async fn remove(State(app): State<Arc<Api>>, Session(token): Session, Path(id): 
 
 /// What `message.body` holds. Citations are rows of their own.
 #[derive(Serialize, Deserialize, Default)]
-struct Stored {
+pub struct Stored {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text: Option<String>,
     #[serde(default)]
@@ -140,7 +127,7 @@ struct Stored {
 }
 
 #[derive(Serialize, Deserialize)]
-struct StoredClaim {
+pub struct StoredClaim {
     id: String,
     text: String,
     kind: Kind,
@@ -149,16 +136,16 @@ struct StoredClaim {
 }
 
 #[derive(Serialize, sqlx::FromRow)]
-pub(super) struct Citation {
+pub struct Citation {
     #[serde(skip)]
     pub message_id: Uuid,
-    number: i32,
-    file: Option<Uuid>,
-    note: Option<Uuid>,
-    version: Option<Uuid>,
-    title: String,
-    location: sqlx::types::Json<Location>,
-    picture: Option<Uuid>,
+    pub number: i32,
+    pub file: Option<Uuid>,
+    pub note: Option<Uuid>,
+    pub version: Option<Uuid>,
+    pub title: String,
+    pub location: sqlx::types::Json<Location>,
+    pub picture: Option<Uuid>,
 }
 
 #[derive(Serialize)]
@@ -176,15 +163,7 @@ struct Message {
     created: time::OffsetDateTime,
 }
 
-type MessageRow = (Uuid, String, Option<String>, sqlx::types::Json<Stored>, time::OffsetDateTime);
-
-const MESSAGES: &str =
-    "SELECT id, role, outcome, body, created_at FROM message WHERE conversation_id = $1 AND seq >= $2 ORDER BY seq";
-const CITATIONS: &str = "SELECT c.message_id, c.number, c.source_id AS file, v.note_id AS note,
-    c.note_version_id AS version, c.source_title AS title, c.location, c.picture_id AS picture
-    FROM citation c JOIN message m ON m.id = c.message_id
-    LEFT JOIN note_version v ON v.id = c.note_version_id
-    WHERE m.conversation_id = $1 AND m.seq >= $2 ORDER BY c.number";
+pub type MessageRow = (Uuid, String, Option<String>, sqlx::types::Json<Stored>, time::OffsetDateTime);
 
 pub(super) fn shown(c: &Citation) -> serde_json::Value {
     let note = c.note.zip(c.version).map(|(id, version)| json!({"id": id, "version": version}));
@@ -213,20 +192,18 @@ fn to_message(row: MessageRow, citations: &[Citation]) -> Message {
     }
 }
 
-async fn read_messages(tx: &mut Tx, conversation: Uuid, from_seq: i32) -> Result<Vec<Message>> {
-    let rows: Vec<MessageRow> = sqlx::query_as(MESSAGES).bind(conversation).bind(from_seq).fetch_all(&mut **tx).await?;
-    let found = sqlx::query_as(CITATIONS).bind(conversation).bind(from_seq).fetch_all(&mut **tx).await?;
-    let citations: Vec<Citation> = found;
+async fn read_messages(tx: &mut impl Transaction, conversation: Uuid, from_seq: i32) -> Result<Vec<Message>> {
+    let rows = tx.messages(conversation, from_seq).await?;
+    let citations = tx.citations(conversation, from_seq).await?;
     Ok(rows.into_iter().map(|row| to_message(row, &citations)).collect())
 }
 
-async fn messages(
-    State(app): State<Arc<Api>>,
+async fn messages<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
     Session(token): Session,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<Message>>> {
-    let mut tx = db::as_session(&app.db, &token).await?;
-    app.signed_in(&mut tx).await?;
+    let mut tx = app.session(&token).await?;
     read(&mut tx, id).await?;
     Ok(Json(read_messages(&mut tx, id, 0).await?))
 }
@@ -247,31 +224,21 @@ fn history_start(next: i32, keep: i64) -> i32 {
     next - keep as i32
 }
 
-/// Only ready files and notes are searched; the others are left out without a word.
-async fn any_ready(tx: &mut Tx, notebook: Uuid) -> Result<bool> {
-    let ready = "SELECT EXISTS (SELECT 1 FROM source WHERE notebook_id = $1 AND status = 'ready')
-        OR EXISTS (SELECT 1 FROM note n JOIN note_version v ON v.id = n.current_version
-                   WHERE n.notebook_id = $1 AND v.ready)";
-    let (any,): (bool,) = sqlx::query_as(ready).bind(notebook).fetch_one(&mut **tx).await?;
-    Ok(any)
-}
-
 /// An earlier message as the model is shown it, cut short.
 fn history_line(m: Message, chars: usize) -> Option<String> {
     let text = m.text.unwrap_or_else(|| m.claims.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" "));
     (!text.is_empty()).then(|| format!("{}: {}", m.role, text.chars().take(chars).collect::<String>()))
 }
 
-/// Everything that can refuse a question before any work is done.
-async fn prepare(app: &Api, token: &str, conversation: Uuid) -> Result<Ready> {
-    let mut tx = db::as_session(&app.db, token).await?;
-    app.signed_in(&mut tx).await?;
+/// Everything that can refuse a question before any work is done. Only ready files and notes are
+/// searched; the others are left out without a word.
+async fn prepare<P: Parts>(app: &Api<P>, token: &str, conversation: Uuid) -> Result<Ready> {
+    let mut tx = app.session(token).await?;
     let notebook = read(&mut tx, conversation).await?.notebook;
-    if !any_ready(&mut tx, notebook).await? {
+    if !tx.any_ready(notebook).await? {
         return Err(Error::conflict("Add a file or a note, or wait for one to be ready, before asking."));
     }
-    let next = "SELECT next_seq FROM conversation WHERE id = $1";
-    let (next,): (i32,) = sqlx::query_as(next).bind(conversation).fetch_one(&mut *tx).await?;
+    let next = tx.next_seq(conversation).await?;
     let from = history_start(next, app.limits.history_messages);
     let recent = read_messages(&mut tx, conversation, from).await?;
     let history = recent.into_iter().filter_map(|m| history_line(m, app.limits.history_chars)).collect();
@@ -286,30 +253,34 @@ struct Exchange<'a> {
 }
 
 /// Where one message goes: whose it is and its place in the conversation.
-#[derive(Clone, Copy)]
-struct Slot {
-    account: Uuid,
-    notebook: Uuid,
-    conversation: Uuid,
-    seq: i32,
+#[derive(Clone, Copy, Debug)]
+pub struct Slot {
+    pub account: Uuid,
+    pub notebook: Uuid,
+    pub conversation: Uuid,
+    pub seq: i32,
 }
 
-const TAKE_NUMBERS: &str =
-    "UPDATE conversation SET next_seq = next_seq + 2, title = coalesce(title, $2) WHERE id = $1 RETURNING next_seq - 2";
-const INSERT_MESSAGE: &str = "INSERT INTO message (account_id, notebook_id, conversation_id, seq, role, outcome, body)
-    VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id";
-const INSERT_CITATION: &str = "INSERT INTO citation
-    (account_id, notebook_id, message_id, number, source_id, note_version_id, source_title, location, picture_id)
-    VALUES ($1, $2, $3, $4, $5, $6, '', $7, $8)";
+/// A message to be saved.
+pub struct NewMessage {
+    pub role: &'static str,
+    pub outcome: Option<&'static str>,
+    pub body: Stored,
+}
+
+/// A citation to be saved: of a file, or of a version of a note.
+#[derive(Debug)]
+pub struct NewCitation {
+    /// Counted from 1.
+    pub number: i32,
+    pub file: Option<Uuid>,
+    pub version: Option<Uuid>,
+    pub location: Location,
+    pub picture: Option<Uuid>,
+}
 
 fn title_of(question: &str, chars: usize) -> String {
     question.lines().next().unwrap_or(question).chars().take(chars).collect()
-}
-
-async fn take_numbers(tx: &mut Tx, conversation: Uuid, title: String) -> Result<i32> {
-    let row: Option<(i32,)> =
-        sqlx::query_as(TAKE_NUMBERS).bind(conversation).bind(title).fetch_optional(&mut **tx).await?;
-    Ok(row.ok_or_else(Error::not_found)?.0)
 }
 
 fn stored_claim(c: &Claim) -> StoredClaim {
@@ -336,40 +307,47 @@ fn outcome_name(outcome: Outcome) -> &'static str {
     }
 }
 
-async fn insert_message(tx: &mut Tx, at: Slot, role: &str, outcome: Option<&str>, body: Stored) -> Result<Uuid> {
-    let query = sqlx::query_as(INSERT_MESSAGE).bind(at.account).bind(at.notebook).bind(at.conversation).bind(at.seq);
-    let (id,): (Uuid,) = query.bind(role).bind(outcome).bind(sqlx::types::Json(body)).fetch_one(&mut **tx).await?;
-    Ok(id)
+fn new_citation(number: i32, place: &Place) -> NewCitation {
+    let (file, version) = match place.doc {
+        Doc::File(id) => (Some(id), None),
+        Doc::Note(id) => (None, Some(id)),
+    };
+    NewCitation { number, file, version, location: place.location.clone(), picture: place.picture }
 }
 
 /// The database checks each file is still ready and in this notebook, and takes its title.
-async fn insert_citations(tx: &mut Tx, at: Slot, message: Uuid, places: &[Place]) -> Result<()> {
-    for (n, place) in places.iter().enumerate() {
-        let (file, version) = match place.doc {
-            Doc::File(id) => (Some(id), None),
-            Doc::Note(id) => (None, Some(id)),
-        };
-        let query = sqlx::query(INSERT_CITATION).bind(at.account).bind(at.notebook).bind(message);
-        let query = query.bind(n as i32 + 1).bind(file).bind(version);
-        query.bind(sqlx::types::Json(&place.location)).bind(place.picture).execute(&mut **tx).await?;
+async fn insert_citations(tx: &mut impl Transaction, at: Slot, message: Uuid, places: &[Place]) -> Result<()> {
+    for (number, place) in (1..).zip(places) {
+        tx.insert_citation(at, message, new_citation(number, place)).await?;
     }
     Ok(())
 }
 
+/// The question, then the answer with its citations.
+async fn insert_exchange(tx: &mut impl Transaction, question: Slot, text: &str, answer: &VerifiedAnswer) -> Result<()> {
+    let body = Stored { text: Some(text.to_owned()), ..Stored::default() };
+    tx.insert_message(question, NewMessage { role: "user", outcome: None, body }).await?;
+    let reply = Slot { seq: question.seq + 1, ..question };
+    let outcome = Some(outcome_name(answer.outcome()));
+    let message = NewMessage { role: "assistant", outcome, body: stored_answer(answer) };
+    let message = tx.insert_message(reply, message).await?;
+    insert_citations(tx, reply, message, answer.citations()).await
+}
+
 /// Saves both messages and the citations in one transaction, or nothing.
-async fn save(app: &Api, token: &str, asked: &Exchange<'_>, answer: &VerifiedAnswer) -> Result<Vec<Message>> {
-    let mut tx = db::as_session(&app.db, token).await?;
+async fn save<P: Parts>(
+    app: &Api<P>,
+    token: &str,
+    asked: &Exchange<'_>,
+    answer: &VerifiedAnswer,
+) -> Result<Vec<Message>> {
+    let mut tx = app.store.begin(token).await?;
     let account = app.signed_in(&mut tx).await?;
     // Taking the numbers locks the conversation, so exchanges never interleave.
     let title = title_of(asked.question, app.limits.title_chars);
-    let seq = take_numbers(&mut tx, asked.conversation, title).await?;
+    let seq = tx.take_numbers(asked.conversation, &title).await?.ok_or_else(Error::not_found)?;
     let question = Slot { account, notebook: asked.notebook, conversation: asked.conversation, seq };
-    let text = Stored { text: Some(asked.question.to_owned()), ..Stored::default() };
-    insert_message(&mut tx, question, "user", None, text).await?;
-    let reply = Slot { seq: seq + 1, ..question };
-    let outcome = outcome_name(answer.outcome());
-    let message = insert_message(&mut tx, reply, "assistant", Some(outcome), stored_answer(answer)).await?;
-    insert_citations(&mut tx, reply, message, answer.citations()).await?;
+    insert_exchange(&mut tx, question, asked.question, answer).await?;
     let saved = read_messages(&mut tx, asked.conversation, seq).await?;
     tx.commit().await?;
     Ok(saved)
@@ -391,27 +369,25 @@ fn check_question(question: &str, max: usize) -> Result<()> {
 }
 
 /// One question being answered in the background, as the browser watches.
-struct Turn {
-    app: Arc<Api>,
+struct Turn<P: Parts> {
+    app: Arc<Api<P>>,
     token: String,
     conversation: Uuid,
     ready: Ready,
     question: String,
-    model: GatewayModel,
+    model: <P::Gateway as ModelGateway>::Model,
     info: ModelInfo,
 }
 
-impl Turn {
+impl<P: Parts> Turn<P> {
     async fn run(&self, events: &tokio::sync::mpsc::UnboundedSender<Event>) -> Result<Vec<Message>> {
         let progress = |stage: Stage, count: Option<usize>| {
             events.send(event("progress", &json!({"stage": stage, "count": count}))).ok();
         };
-        let (db, blobs) = (&self.app.db, &self.app.blobs);
-        let (embedder, limits, sees) = (&self.app.embedder, &self.app.limits, self.info.vision);
-        let search = Search { db, blobs, embedder, limits, sees };
         let (notebook, history) = (self.ready.notebook, self.ready.history.clone());
-        let asked = Question { session: &self.token, notebook, text: &self.question, history };
-        let found = answer::answer(&search, &self.model, self.info.context_size, asked, progress).await?;
+        let question = Question { session: &self.token, notebook, text: &self.question, history };
+        let asking = Asking { limits: &self.app.limits, info: &self.info, question };
+        let found = self.app.answers.answer(asking, &self.model, progress).await?;
         let exchange = Exchange { conversation: self.conversation, notebook, question: &self.question };
         save(&self.app, &self.token, &exchange, &found).await
     }
@@ -443,8 +419,8 @@ fn spawn_logged(work: impl std::future::Future<Output = ()> + Send + 'static) {
     tokio::spawn(yn_core::log::scoped(work));
 }
 
-async fn ask(
-    State(app): State<Arc<Api>>,
+async fn ask<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
     Session(token): Session,
     Path(id): Path<Uuid>,
     Body(body): Body<Ask>,
@@ -452,7 +428,7 @@ async fn ask(
     let question = body.question.trim().to_owned();
     check_question(&question, app.limits.max_question_chars)?;
     let ready = prepare(&app, &token, id).await?;
-    let model = GatewayModel::for_session(app.http.clone(), &app.gateway_url, &token);
+    let model = app.gateway.for_session(&token);
     // Also refuses now, with a proper status, when no model is chosen.
     let info = model.info().await?;
     let keepalive = Duration::from_secs(app.limits.stream_keepalive_seconds);
