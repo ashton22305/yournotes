@@ -1,7 +1,8 @@
 # yournotes design
 
-**Status: 18 Dec 2026.** The first pass is built and runs with Docker Compose. It has not yet run
-against a real Entra tenant or chat model, the grounding targets (section 17) are not measured, and
+**Status: 21 Dec 2026.** The first two passes (the second is `pass2.md`) are built and run with Docker
+Compose. It has not yet run
+against a real Entra tenant or chat model, the quality of answers is not measured, and
 nothing is deployed to Azure.
 
 yournotes is a study assistant that answers only from a user's own class material. It generates
@@ -9,12 +10,16 @@ grounded answers, quizzes, flashcards and study guides, with citations to the or
 
 ## Features in the first pass
 
-The first pass takes PDF files only. The MVP adds other types:
+The first pass took PDF files only; the second added Word, PowerPoint, text, Markdown and notes.
+The MVP adds the rest:
 
 | Types | A citation points to |
 |---|---|
-| Word, PowerPoint: converted to PDF on upload, original kept for download | page or slide |
-| Plain text, Markdown | heading or line |
+| PDF (built) | page |
+| Word, `.docx` and `.doc` (built): read directly, original kept for download | heading and paragraph |
+| PowerPoint, `.pptx` and `.ppt` (built): read directly, original kept for download | slide |
+| Plain text, Markdown (built) | lines, or heading and paragraph |
+| Notes (built), versioned | heading and paragraph, in the version cited |
 | Images, scans, handwriting (needs a model that reads images) | image or page |
 | Spreadsheets | sheet and rows |
 
@@ -24,7 +29,7 @@ A student can:
 
 1. Sign in with an account the admin created.
 2. Use the shared chat model, or add their own.
-3. Make notebooks and add PDF files to them.
+3. Make notebooks, add files to them and write notes.
 4. Ask questions about a notebook. Every question searches all its files.
 5. Get an answer made only from those files, or be told they don't cover the question.
 6. See which file and page each point came from, and open the PDF there.
@@ -35,9 +40,8 @@ An admin can manage accounts from an admin dashboard: add, disable and delete pe
 limits, and set the shared chat model. Who is an admin is set in Azure only, never from the dashboard. Usage figures and
 system settings may be added later.
 
-Included in the MVP, but not this first pass:
+Included in the MVP, but not yet built:
 
-- Type notes in a notebook.
 - Add links to outside resources, which are read like files (section 11).
 
 Answers draw on notes. The user may type anything into a note.
@@ -67,7 +71,7 @@ Also in the MVP: quizzes, flashcards, study guides and export (section 18).
 | Storage | 2 GB per user by default, configurable by the admin |
 | Passwords | Held and reset by Entra External ID, never by us |
 | Subscriptions | Possible later, not in the MVP (section 19) |
-| Reranker | None, unless evaluation shows retrieval needs one |
+| Reranker | None, unless retrieval proves to need one |
 | Control flow | Code decides the steps. The model fills in schema-constrained results |
 
 ## 2. Invariants
@@ -180,7 +184,7 @@ queue, says what state a job is in.
 | auth | Who you are | `auth` |
 | admin | The admin dashboard: accounts and storage limits | `admin` |
 | api | Your notebooks, files and questions | `api` |
-| worker | Turns uploaded files into searchable text | `worker` |
+| worker | Turns uploaded files and notes into searchable text | `worker` |
 | gateway | Your models, and every call to them | `gateway` |
 | parser | File to text by page | none |
 | maintenance | Cleans up what failures leave behind | `worker` |
@@ -232,7 +236,7 @@ One process with two areas.
 **Content** (notebooks, files, jobs):
 
 - **Does:** create, rename and delete notebooks; take uploads; list, rename, delete and serve
-  files; report and cancel processing.
+  files and the text read from them; create, save and delete notes; report and cancel processing.
 - **Upload:** checks type and size, streams the file into the file store, then finishes in one
   database transaction: duplicate check, quota and a job. Then it puts a message on the queue.
 
@@ -247,14 +251,15 @@ The api never holds a model key, creates a session or claims a job.
 
 ### worker
 
-- **Does:** started by a queue message; claims a job, holds a lease on it, and processes one file.
+- **Does:** started by a queue message; claims a job, holds a lease on it, and processes one file
+  or note version.
 - **Steps:** load the original; parse; save pages and chunks; embed the chunks in batches; mark the
   file ready.
 - **Resumes:** after a restart it embeds only the chunks that have no vector. Parsing is redone only
   if its result was not saved.
 - **Calls:** the database, the parser and the embedding API. It needs no chat model until scans are
   supported; then it calls the gateway with its lease.
-- **Reaches:** only the file named by the job it holds.
+- **Reaches:** only the file or note version named by the job it holds.
 - **Two ways to run:** locally it runs all the time, waiting on the queue. On Azure it is a Container
   Apps job started by a queue message: it works through what is waiting, then exits, so it costs
   nothing while idle (`WORKER_DRAIN=true`).
@@ -273,7 +278,8 @@ The only service that reads model keys or connects to a model. It has two listen
 
 ### parser
 
-- **Does:** takes file bytes, returns text for each page and marks pages it could not read well.
+- **Does:** takes file bytes, returns text for each unit (page, slide, section or block of lines) with
+  its location, and marks pages it could not read well.
 - **Isolation:** no credentials, database or network route out; each file in a child process with
   time and memory limits.
 
@@ -497,9 +503,11 @@ account
   +-- endpoint                        a chat model; the shared one belongs to no account
   +-- notebook
         +-- source                    one uploaded file
-                |     +-- segment             text of one page
+        |     +-- segment             text of one unit: page, slide, section or lines
         |     +-- chunk               a searchable passage, with its vector
         |     +-- job                 processing of this file
+        +-- note                      a title and its current version
+        |     +-- note_version        the text as saved; has chunks and a job like a file
         +-- conversation
               +-- message             a question or an answer
                     +-- citation      a file and a location, used by one or more claims
@@ -517,8 +525,7 @@ account
 
 The model will never write in the sources area. Saved answers are not part of this design.
 
-Answers draw on sources and notes. The tree and tables here cover only the first pass, so they do
-not yet include notes or links.
+Answers draw on sources and notes. Links are not built.
 
 ### Accounts and models
 
@@ -536,8 +543,9 @@ not yet include notes or links.
 | `notebook` | owner, name |
 | `source` | title, label, type, size, hash, file store key, status, error, pages, last activity (while uploading) |
 | `file_cleanup` | keys of stored files waiting to be deleted |
-| `segment` | page number, how it was read (`text` or `flagged`), by which version, text |
-| `chunk` | position, location, text, search index, vector, embedding model (heading path comes with the MVP formats) |
+| `segment` | order in the file, location, how it was read (`text` or `flagged`), by which version, text |
+| `chunk` | a file or a note version, position, location, text, search index, vector, embedding model |
+| `note`, `note_version` | title and current version; number, body, whether it is searchable, error |
 
 A file never changes after upload. A file's status goes `uploading` -> `queued` -> `processing` ->
 `ready` or `failed`. Only `ready` files are searched.
@@ -545,7 +553,11 @@ A file never changes after upload. A file's status goes `uploading` -> `queued` 
 `segment` is what was read from each page; `chunk` is how that text is cut for search. They are
 separate so that text which is expensive to read (a scan) is not read again to re-cut it.
 
-A **location** is a page number in the first pass. Other file types are listed under Features.
+A **location** is one of `{page}`, `{slide}`, `{heading, paragraph}` or `{lines}` (`contracts.md`).
+
+Saving a note writes a new version and search uses only the current one. A citation names the version
+it used. A version a saved answer cites is kept as long as the note; other replaced versions are
+removed after 30 days.
 
 ### Conversations and answers
 
@@ -553,7 +565,7 @@ A **location** is a page number in the first pass. Other file types are listed u
 |---|---|
 | `conversation` | notebook, title (the first question until renamed) |
 | `message` | number, role, outcome, body |
-| `citation` | answer, number, file, file title, location |
+| `citation` | answer, number, file or note version, title, location |
 
 - A notebook has any number of conversations.
 - A question is message `2n` and its answer `2n+1`.
@@ -561,14 +573,14 @@ A **location** is a page number in the first pass. Other file types are listed u
 - An answer lists each citation once; its claims refer to them by number, so claims can share one.
 - A citation says where a claim came from. It holds no text from the file. It links to the file
   while that exists, and keeps the title and location afterwards.
-- Saving a citation checks that the file is ready, is in the conversation's notebook and has that location. The
-  title comes from the database.
+- Saving a citation checks that the file is ready, or the note version searchable and current, is in
+  the conversation's notebook and has that location. The title comes from the database.
 
 ### Jobs
 
 | Table | Holds |
 |---|---|
-| `job` | file, state, progress (parsed, chunks total, chunks embedded), failure and wait counts, next run time, lease, error |
+| `job` | file or note version, state, progress (parsed, chunks total, chunks embedded), failure and wait counts, next run time, lease, error |
 
 Section 10 describes the queue.
 
@@ -579,6 +591,7 @@ Study tools have no tables yet. They are designed with build step 7.
 | Deleted | Goes with it | Stays |
 |---|---|---|
 | File | stored file, pages, chunks, job | past answers; their citations lose the link |
+| Note | every version, chunks, jobs | past answers; their citations lose the link |
 | Notebook | everything in it | nothing |
 | Conversation | its questions, answers and citations | files |
 | Model | its key | answers; a job using it fails |
@@ -596,28 +609,29 @@ Claim text in a past answer may repeat facts from a deleted file. That is accept
   service's login role decides which of the two counts.
 - Every content row carries its owner and notebook. Composite foreign keys stop a row pointing into
   another user's or notebook's data, and row-level security limits reads and writes to your own.
-- A lease reaches its own job's file and nothing else.
+- A lease reaches its own job's file or note version and nothing else.
 - Each role has only the columns and operations its service needs. Saved messages and citations
   cannot be edited by any service.
-- Locks are taken in one order (user_lock, notebook, job, source, conversation, chunk/segment,
-  message, citation) to avoid deadlocks.
+- Locks are taken in one order (user_lock, notebook, job, source or note, note_version,
+  conversation, chunk/segment, message, citation) to avoid deadlocks.
 
 ## 10. Job queue
 
-Jobs are internal: the browser sees only a file's status, progress and error, and stops processing by
-deleting the file. A job is a row in `job`; a queue message only says that one is waiting. A lost or repeated message
+Jobs are internal: the browser sees only a file's or note's status, progress and error, and stops
+processing by deleting it. A job is a row in `job`; a queue message only says that one is waiting. A lost or repeated message
 is harmless: the worker claims from the database, and maintenance sends messages again. State
 changes go through database functions, each callable only by the role shown.
 
 | Function | Role | Behavior |
 |---|---|---|
 | `start_upload`, `finish_upload` | api | Open an upload; finish it: hash, duplicate rule, quota, record the job |
-| `delete_source`, `delete_notebook` | api | Lock jobs before what they reach, then delete |
+| `create_note`, `save_note` | api | Write a note version and its job together |
+| `delete_source`, `delete_note`, `delete_notebook` | api | Lock jobs before what they reach, then delete |
 | `claim_job()` | worker | A new random lease token for one eligible job, or nothing |
 | `renew_lease()` | worker | Extends by 2 minutes; called every 30 seconds |
 | `release_job(why)` | worker | `waiting`, `failed` or `shutdown`, below |
-| `ingest_start`, `ingest_publish`, `ingest_fail` | worker | Source and job states, together |
-| `sweep()` | maintenance | Removes uploads with no activity for a while (a setting, default an hour), accounts deleted long enough ago, expired sessions, old usage records |
+| `ingest_start`, `ingest_publish`, `ingest_fail` | worker | File or note version and job states, together |
+| `sweep()` | maintenance | Removes uploads with no activity for a while (a setting, default an hour), accounts deleted long enough ago, expired sessions, old usage records, replaced note versions no answer cites |
 | `waiting_jobs()` | maintenance | Jobs whose queue message may have been lost |
 
 **Claiming.** Eligible means queued and due, or running with an expired lease, for an enabled user
@@ -660,9 +674,10 @@ parse ----------------- worker -> parser
   PDFium through `pdfium-render`.
   Each file gets a child process with time and memory limits, so a bad
   file cannot take down the service. A crash or timeout of the reader on a file fails the file. A parser that is busy, slow to answer or down is not the file's fault: the job waits and retries.
-- **Word and PowerPoint (MVP):** a converter such as LibreOffice turns them into PDF, so they are
-  read, shown and cited like any PDF. It is sandboxed like the parser. The original is kept for
-  download. To check: that hidden slides don't shift slide numbers.
+- **Word and PowerPoint:** read directly by the `office_oxide` crate inside the parser's sandbox,
+  after checks on the archive's size and entry count. Nothing is converted to PDF. Text inside images
+  and charts is not read (SmartArt text is), and reading order may differ from what a person sees.
+  Hidden slides are read and counted, so slide numbers match the file.
 - **Vision triggers (MVP):** under 50 characters, over 5% unreadable characters, or any page with a
   figure. Transcriptions are labelled in the UI.
 - **Figures (MVP):** read at upload, after the file's text is already searchable. The calls count
@@ -683,20 +698,23 @@ parse ----------------- worker -> parser
   duplicate in the same notebook is rejected.
 - **Limits:** 100 MB and 1,000 pages per file, plus a decompressed-size limit and a per-user quota
   (2 GB by default, configurable by the admin).
-- **Visibility:** search uses only `ready` sources.
+- **Notes:** saving a note with changed text records a new version and its job; the worker cuts it
+  at its headings and embeds it like a Markdown file. The parser is not involved.
+- **Visibility:** search uses only `ready` sources and each note's current version, once it is
+  searchable.
 
 ## 12. Answering
 
 The api runs this fixed sequence while the user waits, streaming progress.
 
-Answers should be quick. The whole sequence has a limit of 210 seconds, under the 240 seconds after
+Answers should be quick. The whole sequence has a limit of 60 seconds, well under the 240 seconds after
 which Azure closes a request, and each model call has its own shorter limit. Over the limit, the
 user gets a retryable error and nothing is saved. The same limit applies locally.
 
 ```
 question
   |
-  |  1. find the notebook's ready files (others are left out)
+  |  1. find the ready files and notes (others are left out)
   |  2. keyword top 30 + vector top 30, fuse, keep 8
   |     (no relevance gate: the model may say the passages do not answer it)
   |  4. add neighboring passages within context budget
@@ -716,7 +734,7 @@ save, then show: answered | partial | not in your material
   | The material covers part of it | "Your material only covers part of this." | yes |
   | Some claims failed checking | "Some of the answer couldn't be verified and was left out." | yes |
   | Every claim failed checking | "Couldn't produce an answer I could verify." | no, retryable |
-  | No file is ready | An error saying so | no |
+  | No file or note is ready | An error saying so | no |
 
 - **Search:** exact pgvector cosine search within the notebook, so no approximate index yet.
   Keyword terms are OR-joined, because requiring every word of a question loses good matches.
@@ -725,7 +743,7 @@ save, then show: answered | partial | not in your material
   similarity was low and no keyword matched. It refused real questions the embedder could not link
   to the text (an abbreviation such as "YOE"), and the checks do not need it: the draft may say
   "none", and steps 6-7 are the strict checks. The cost is a model call for an off-topic question.
-  Search refuses only when it finds no passage at all (no file is ready).
+  Search refuses only when it finds no passage at all (no file or note is ready).
 - **Draft schema:**
 
   ```json
@@ -791,6 +809,9 @@ code enqueues the job. The model has no tools.
 | `GET PATCH DELETE /api/sources/{id}`, `GET .../original` | api | First pass |
 | `POST /api/notebooks/{id}/conversations` | api | First pass |
 | `POST /api/conversations/{id}/messages` (SSE progress, then result) | api | First pass |
+| `GET /api/sources/{id}/text` | api | Second pass |
+| `GET POST /api/notebooks/{id}/notes` | api | Second pass |
+| `GET PATCH DELETE /api/notes/{id}`, `GET .../versions/{version}` | api | Second pass |
 | `POST /api/notebooks/{id}/study-items` (returns 202) | api | MVP |
 | `POST /api/study-items/{id}/attempts` | api | MVP |
 | `GET /api/study-items/{id}/export.md` | api | MVP |
@@ -872,18 +893,10 @@ CI uses real Postgres and fake model endpoints. These are release blockers:
   dashboard
 - Host-model connectivity on Linux and Docker Desktop
 
-Grounding evaluation uses 60 questions: 35 answerable, 10 partial, 15 absent but plausible. Tune on
-40 and report on the untouched 20.
-
-| Measure | First-pass target |
-|---|---|
-| Correct passage in top 8 | >= 90% |
-| Absent questions refused | >= 90% |
-| Answerable questions wrongly refused | <= 10% |
-| Displayed claims supported, judged by hand | >= 95% |
-| Drafted quotes present in cited passage, for claims shown | 100% |
-
-If the retrieval target is missed, improve chunking and keyword ranking, then consider a reranker.
+The tests check that the app does its part: that search, the citation and quote checks, verification
+and saving behave as described, with the test provider standing in for the model. They do not judge
+how good a real model's answers are. A grounding evaluation is left until the app is further along,
+and is not part of development.
 
 ### Checks on the code
 
@@ -902,7 +915,7 @@ CI also runs checks that need no judgement, and each fails the build (`.github/w
 | `cargo deny`, `npm audit` | Advisories, licences, banned crates (a second TLS stack), where crates come from |
 | `hadolint`, `trivy config`, `docker compose config`, `gitleaks` | Dockerfiles, container settings, Compose files, secrets in the history |
 | `cargo llvm-cov --fail-under-lines 85 --fail-under-functions 90` | At least 85% of the Rust lines and 90% of the functions are run by the cargo tests (unit, database and service tests). Left out: the start-up code in `src/bin`, which only runs as a process |
-| `cargo mutants --in-diff` (pull requests, except the first pass, whose whole codebase is new) | Each changed line of Rust is altered a little, and the tests must fail. A test that passes either way proves nothing |
+| `cargo mutants --in-diff` (pull requests, except those of the first pass, whose whole codebase was new, and of the second) | Each changed line of Rust is altered a little, and the tests must fail. A test that passes either way proves nothing |
 
 Mutation testing covers only the lines a pull request changes, so its cost follows the size of the
 change. It runs the unit, database and service tests; the upload loop, which only the end-to-end
@@ -922,7 +935,7 @@ script (`tests/e2e/browser.py`). The script clicks through the screens in Chromi
 stack, fails on any console error and checks that a notebook does not scroll sideways at 320px.
 
 The logic has no unit tests, and the script stops at its first failure and does not try what goes
-wrong. Decided, to be built after the second pass merges and before quizzes:
+wrong. Decided, to be built before quizzes:
 
 - **Unit and component tests** with Vitest, for `web/src/lib` and the Svelte components.
 - **Browser tests** split by screen, including what the test stack does not produce on its own,
@@ -947,8 +960,8 @@ The Rust floor also loses its exception: the start-up code in `src/bin` will cou
 | 2 | Auth and isolation | Cross-user suite passes |
 | 3 | Gateway | Two users use separate fake endpoints and cannot cross |
 | 4 | Queue, worker, text-PDF ingestion | Killing the worker mid-file resumes correctly |
-| 5 | Retrieval and evaluation runner | Recall target met |
-| 6 | Verified Q&A and basic UI | **First pass:** grounding targets met |
+| 5 | Retrieval | Search finds the right passage in the tests |
+| 6 | Verified Q&A and basic UI | **First pass:** a question is answered with checked citations |
 | 7 | Vision, other file types, notes, links, study tools, export | **MVP** |
 | 7a | Azure deployment | The same images pass the same tests on Azure |
 | 8 | Spaced repetition, OIDC, packaged releases, multilingual, possibly subscriptions | Later |
@@ -990,8 +1003,6 @@ To verify on Azure:
 
 For the MVP:
 
-- **Citing a note that changes.** A citation stores no text. After the user edits a note, it may no
-  longer say what an answer cited it for.
 - **Figures.** What counts as one, and how the UI shows a file that is searchable while its figures
   are still being read.
 

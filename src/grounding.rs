@@ -4,6 +4,7 @@
 
 use crate::error::{Code, Dependency, Error, Result};
 use crate::llm::{Chat, ChatRequest, parse_reply};
+use crate::location::Location;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashSet;
@@ -52,12 +53,19 @@ impl Rules {
     }
 }
 
+/// What a passage is from: an uploaded file, or a version of a note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Doc {
+    File(Uuid),
+    Note(Uuid),
+}
+
 /// A passage given to the model, named `E1`, `E2`, ... in order.
 #[derive(Clone)]
 pub struct Passage {
-    pub source_id: Uuid,
+    pub doc: Doc,
     pub title: String,
-    pub page: i32,
+    pub location: Location,
     pub text: String,
 }
 
@@ -136,12 +144,12 @@ pub enum Refusal {
     ModelDeclined,
 }
 
-/// Where a claim came from: the file and the page. No text from the file.
+/// Where a claim came from: the file or note and the place in it. No text from it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Place {
-    pub source_id: Uuid,
+    pub doc: Doc,
     pub title: String,
-    pub page: i32,
+    pub location: Location,
 }
 
 pub struct Claim {
@@ -377,10 +385,16 @@ fn citation_number(citations: &mut Vec<Place>, place: Place) -> usize {
     citations.len()
 }
 
-fn number_citations(claim: DraftClaim, passages: &[Passage], citations: &mut Vec<Place>) -> Claim {
+fn place_of(p: &Passage, quote: &str, rules: &Rules) -> Place {
+    let location = p.location.at_quote(&p.text, |part| crate::quote::found_in(part, quote, rules.quote()));
+    Place { doc: p.doc, title: p.title.clone(), location }
+}
+
+fn number_citations(claim: DraftClaim, material: &[Passage], rules: &Rules, citations: &mut Vec<Place>) -> Claim {
     let mut numbers = vec![];
-    for p in claim.citations.iter().filter_map(|c| passage(passages, &c.evidence)) {
-        let number = citation_number(citations, Place { source_id: p.source_id, title: p.title.clone(), page: p.page });
+    for c in &claim.citations {
+        let Some(p) = passage(material, &c.evidence) else { continue };
+        let number = citation_number(citations, place_of(p, &c.quote, rules));
         if !numbers.contains(&number) {
             numbers.push(number);
         }
@@ -388,10 +402,12 @@ fn number_citations(claim: DraftClaim, passages: &[Passage], citations: &mut Vec
     Claim { id: claim.id, text: claim.text, kind: claim.kind, steps: claim.steps, citations: numbers }
 }
 
-fn assemble(passed: Vec<DraftClaim>, passages: &[Passage], total: usize, answerable: Answerable) -> VerifiedAnswer {
+fn assemble(passed: Vec<DraftClaim>, grounder: &Material<'_>, rules: &Rules, draft: &Draft) -> VerifiedAnswer {
+    let (total, answerable) = (draft.claims.len(), draft.answerable);
     let incomplete = passed.len() < total;
     let mut citations: Vec<Place> = vec![];
-    let claims = passed.into_iter().map(|claim| number_citations(claim, passages, &mut citations)).collect();
+    let one = |claim| number_citations(claim, grounder.passages, rules, &mut citations);
+    let claims = passed.into_iter().map(one).collect();
     let outcome = if answerable == Answerable::Partial { Outcome::Partial } else { Outcome::Answered };
     VerifiedAnswer { outcome, refusal: None, incomplete, claims, citations }
 }
@@ -417,14 +433,13 @@ pub async fn ground<C: Chat>(
         return Err(unusable());
     }
     separate_ids(&mut draft.claims);
-    let total = draft.claims.len();
     let mut passed = Grounder { model, rules, material }.check(&draft.claims, repairing).await?;
     if passed.is_empty() {
         return Err(unverified());
     }
     // Back into the draft's order.
     passed.sort_by_key(|c| c.id.strip_prefix('c').and_then(|n| n.parse::<usize>().ok()).unwrap_or(0));
-    Ok(assemble(passed, material.passages, total, draft.answerable))
+    Ok(assemble(passed, material, rules, &draft))
 }
 
 #[cfg(test)]
@@ -451,8 +466,10 @@ mod tests {
     }
 
     fn passages() -> Vec<Passage> {
-        let p =
-            |page, text: &str| Passage { source_id: Uuid::nil(), title: "Lecture 4".into(), page, text: text.into() };
+        let p = |page, text: &str| {
+            let location = Location::Page { page };
+            Passage { doc: Doc::File(Uuid::nil()), title: "Lecture 4".into(), location, text: text.into() }
+        };
         vec![p(1, "Cells divide in four phases."), p(2, "The mitochondrion releases energy.")]
     }
 

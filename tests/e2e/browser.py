@@ -20,13 +20,76 @@ shots = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/shots")
 shots.mkdir(parents=True, exist_ok=True)
 problems = []
 
-with sync_playwright() as p:
-    browser = p.chromium.launch()
-    context = browser.new_context(ignore_https_errors=True, viewport={"width": 1100, "height": 750})
-    page = context.new_page()
+
+def watch(page):
+    """Every page, including one a link opens, must stay free of console errors."""
     page.on("console", lambda m: m.type == "error" and "401" not in m.text and "403" not in m.text and problems.append(m.text))
     page.on("pageerror", lambda e: problems.append(str(e)))
     page.on("dialog", lambda d: d.accept())
+
+
+def open_citation(page, name):
+    with page.expect_popup() as popup:
+        page.get_by_role("link", name=name).first.click()
+    return popup.value
+
+
+def write_note(page, text):
+    page.get_by_label("Text", exact=True).fill(text)
+    page.get_by_role("button", name="Save").click()
+    expect(page.get_by_text("Saved", exact=True)).to_be_visible()
+    row = page.get_by_role("listitem").filter(has_text="Plant notes")
+    expect(row.get_by_text("Ready", exact=True)).to_be_visible(timeout=60000)
+
+
+def add_file(page, name, media_type, data):
+    page.get_by_label("Add file").set_input_files(files=[{"name": name, "mimeType": media_type, "buffer": data}])
+    row = page.get_by_role("listitem").filter(has_text=name)
+    expect(row.get_by_text("Ready", exact=True)).to_be_visible(timeout=60000)
+
+
+def ask(page, question, citation):
+    page.get_by_label("Question").fill(question)
+    page.get_by_role("button", name="Ask").click()
+    expect(page.get_by_role("link", name=citation)).to_be_visible(timeout=30000)
+
+
+def notes_and_text(page):
+    # A note alone is enough to ask about.
+    page.get_by_role("button", name="New note").click()
+    page.get_by_label("Title").fill("Plant notes")
+    page.get_by_label("Text", exact=True).fill("# Stomata\n\nGuard cells open and close the stomata.\n\n- <b>not bold</b>")
+    preview = page.get_by_role("region", name="Preview")
+    expect(preview.get_by_role("heading", name="Stomata")).to_be_visible()
+    expect(preview.get_by_role("listitem")).to_have_text("<b>not bold</b>")
+    write_note(page, "# Stomata\n\nGuard cells open and close the stomata.")
+    page.get_by_role("button", name="Close").click()
+    ask(page, "What do guard cells open and close?", "Plant notes, Stomata, paragraph 1")
+
+    page.get_by_role("button", name="Edit").click()
+    write_note(page, "# Stomata\n\nGuard cells swell with water.")
+    page.get_by_role("button", name="Close").click()
+    old = open_citation(page, "Plant notes, Stomata, paragraph 1")
+    expect(old.get_by_text("A newer version of this note exists.")).to_be_visible()
+    expect(old.locator("[aria-current]")).to_contain_text("Guard cells open and close the stomata.")
+    old.close()
+
+    add_file(page, "guide.md", "text/markdown",
+             b"# Photosynthesis\n\nChloroplasts capture light.\n\nThe Calvin cycle fixes carbon dioxide.\n")
+    citation = "guide.md, Photosynthesis, paragraph 2"
+    ask(page, "What does the Calvin cycle fix?", citation)
+    viewer = open_citation(page, citation)
+    expect(viewer.locator("[aria-current]")).to_contain_text("The Calvin cycle fixes carbon dioxide.")
+    expect(viewer.get_by_role("link", name="Download")).to_be_visible()
+    viewer.screenshot(path=shots / "viewer.png")
+    viewer.close()
+
+
+with sync_playwright() as p:
+    browser = p.chromium.launch()
+    context = browser.new_context(ignore_https_errors=True, viewport={"width": 1100, "height": 750})
+    context.on("page", watch)
+    page = context.new_page()
 
     page.goto(ORIGIN + "/")
     page.wait_for_url("**/signin")
@@ -48,16 +111,15 @@ with sync_playwright() as p:
     count = page.evaluate("id => fetch(`/api/notebooks/${id}/conversations`).then(r => r.json()).then(c => c.length)", notebook)
     assert count == 0, "an empty conversation was made"
     page.get_by_label("Question").fill("")
-    page.get_by_label("Add file").set_input_files(files=[{"name": "lecture.pdf", "mimeType": "application/pdf",
-        "buffer": pdf(["Respiration", "The mitochondrion is the main site of aerobic respiration."])}])
-    expect(page.get_by_text("Ready", exact=True)).to_be_visible(timeout=60000)
-    page.get_by_label("Question").fill("Where does aerobic respiration happen?")
-    page.get_by_role("button", name="Ask").click()
-    expect(page.get_by_role("link", name="lecture.pdf, page 1")).to_be_visible(timeout=30000)
+    expect(page.get_by_text("Add a file or a note and wait for it to be ready.")).to_be_visible()
+    notes_and_text(page)
+    add_file(page, "lecture.pdf", "application/pdf",
+             pdf(["Respiration", "The mitochondrion is the main site of aerobic respiration."]))
+    ask(page, "Where does aerobic respiration happen?", "lecture.pdf, page 1")
     page.screenshot(path=shots / "notebook.png")
     page.set_viewport_size({"width": 320, "height": 640})
     assert page.evaluate("document.documentElement.scrollWidth <= 320"), "scrolls sideways on a phone"
-    page.get_by_role("button", name="Files").click()
+    page.get_by_role("button", name="Files and notes").click()
     page.screenshot(path=shots / "phone-files.png")
     page.set_viewport_size({"width": 1100, "height": 750})
 

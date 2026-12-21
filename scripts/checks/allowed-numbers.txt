@@ -17,7 +17,6 @@ web/src/components/Notebook.svelte | * 1000 | seconds to milliseconds
 # HTTP status codes: what the protocol says, not how much we allow.
 src/config.rs | -> [(bool, &'static str); 4] | how many rules each group has
 src/services/content.rs | -> [(header::HeaderName, String); 4] | how many headers are sent
-src/services/parser.rs | -> [String; 6] | how many arguments the child gets
 src/services/gateway.rs | 200 => None | HTTP status of a model's reply
 src/llm.rs | == 429 | HTTP "too many requests" from a model
 src/oidc.rs | == 429 | HTTP status from the identity provider

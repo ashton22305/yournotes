@@ -1,0 +1,4 @@
+# CI only: it builds the images first, from a cache, and Compose must then use those as they are.
+services:
+  migrate: {pull_policy: never}
+  web: {image: yournotes-web}

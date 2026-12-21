@@ -1,8 +1,8 @@
 # Contracts
 
 What the services promise each other and the browser. [`DESIGN.md`](DESIGN.md) says why. The scope
-is the first pass, which is built. Values are starting points. The admin dashboard is part
-of it. Notes and links are in the MVP, but not this first pass.
+is the first two passes, which are built. Values are starting points. The admin dashboard is part
+of it. Links are in the MVP but not yet built.
 
 ## Who may call what
 
@@ -99,14 +99,31 @@ Disabling or deleting your own account is a `conflict`.
 | `GET`, `POST /api/notebooks` | name | list, or 201 |
 | `GET`, `PATCH`, `DELETE /api/notebooks/{id}` | name | notebook, or 204 |
 | `GET /api/notebooks/{id}/sources` | | files |
-| `POST /api/notebooks/{id}/sources?filename=` | the PDF as the raw body | 202 file |
+| `POST /api/notebooks/{id}/sources?filename=` | the file as the raw body | 202 file |
 | `GET`, `PATCH`, `DELETE /api/sources/{id}` | title, label | file, or 204 |
-| `GET /api/sources/{id}/original` | | the PDF, shown inline |
+| `GET /api/sources/{id}/original` | | the file: a PDF shown inline, anything else downloaded |
+| `GET /api/sources/{id}/text` | | title, and the units read from the file |
 | `GET /api/settings` | | what the browser needs from the configuration (`file_poll_seconds`, `deletion_days`, and `default_model`: the name, URL, model, context size and reasoning flag the shared-model form starts with) |
+
+Files are PDF, Word (`.docx`, `.doc`), PowerPoint (`.pptx`, `.ppt`), text (`.txt`) and Markdown
+(`.md`, `.markdown`). PDF, Word and PowerPoint are told by their content; a text or Markdown file
+must have one of those names and be UTF-8 without NUL bytes.
 
 While any file is processing, the browser fetches the file list again every `file_poll_seconds`.
 
-A citation links to `/api/sources/{id}/original#page=<n>`.
+A PDF citation links to `/api/sources/{id}/original#page=<n>`. Any other citation opens the
+extracted text at the cited unit.
+
+### api: notes
+
+| Route | Request | Result |
+|---|---|---|
+| `GET`, `POST /api/notebooks/{id}/notes` | title, body | list (without bodies), or 201 note |
+| `GET`, `PATCH`, `DELETE /api/notes/{id}` | title, body | note, or 204 |
+| `GET /api/notes/{id}/versions/{version}` | | title, units, created, whether a newer version exists |
+
+Saving writes a new version when the text changed, and search uses only the current one. A version
+that a saved answer cites is kept as long as the note is.
 
 ### api: conversations
 
@@ -145,14 +162,17 @@ A filled diamond means "belongs to": deleting the owner deletes it. A citation o
 | account | | id, email, is admin |
 | model | account | id, name, base URL, model, context size, has key, capabilities (`vision`, `reasoning`), revision |
 | notebook | account | id, name, created |
-| file | notebook | id, title, label, type, size, status, progress (parsed, chunks total, chunks embedded), error, pages, created |
+| file | notebook | id, title, label, type, size, status, progress (parsed, chunks total, chunks embedded), error, pages (units read), created |
+| note | notebook | id, title, body, version, status (`processing`, `ready` or `failed`), error, updated |
+| unit | file or note version | location, text |
 | conversation | notebook | id, title, created |
 | message | conversation | id, role, question text, outcome, refusal, claims, citations, incomplete, created |
 | claim | message | id, text, kind (`stated` or `derived`), steps, numbers of the citations it uses |
-| citation | message | number, file id (empty once the file is deleted), file title, location |
+| citation | message | number, file id (empty once the file is deleted), note (id and version, or empty), title, location |
 
-A location is part of a citation, in one of three forms: `{page}`, `{slide}` or
-`{heading, paragraph}`. A message's citations are listed once, and several claims may use the same
+A location is part of a citation and of a unit, in one of four forms: `{page}`, `{slide}`,
+`{heading, paragraph}` (the heading is empty before the first one, and paragraphs are numbered on
+through sections that share a heading) or `{lines: [from, to]}`. A message's citations are listed once, and several claims may use the same
 one.
 
 ## Internal calls
@@ -161,7 +181,7 @@ one.
 |---|---|---|
 | gateway model | api | the context size of the user's chosen model |
 | gateway chat | api, worker | messages, max tokens, temperature, optional JSON schema; returns content and whether it was cut off. The api sends the session; the worker sends its lease |
-| parser | worker | file bytes; returns text per page with how much was unreadable or image |
+| parser | worker | file bytes and their media type; returns text per unit with its location, and whether a unit may hold more than its text |
 | embedding API | api, worker | OpenAI-compatible; returns vectors of whatever size the model uses |
 | queue message | api, maintenance to worker | the job id only |
 
@@ -179,6 +199,10 @@ defaults; the file lists them all, with comments.
 | Limit | Default |
 |---|---|
 | File | 100 MB, 1,000 pages, 20 MB of text |
+| Text or Markdown file | 5 MB; plain text is read in units of 60 lines |
+| Word or PowerPoint file | refused if its zip holds over 10,000 entries, or unpacks to over 400 MB or 200 times its packed size |
+| Note | 100,000 characters; a request that saves one, 700 KB |
+| Replaced note version no answer cites | kept 30 days |
 | Storage per user | 2 GB |
 | Uploads at once per user | 2 |
 | Jobs at once per user | 2 |
@@ -188,11 +212,12 @@ defaults; the file lists them all, with comments.
 | Session | 30 days |
 | Whole answer | 60 s |
 | One model call, and waiting for a free slot | 20 s and 10 s, within the answer limit |
+| A rate-limited model (429) | retried once after 2 s, within the one call's 20 s |
 | Embedding a question | 15 s |
 | Parsing one file | 240 s and 1,024 MB of memory; the worker waits 30 s longer than the parser |
 | Job lease | 120 s, renewed every 30 s |
 | Job failures before giving up | 5 |
-| Request bodies other than uploads | 64 KB; the gateway's internal model call 16 MB |
+| Request bodies other than uploads and saving a note | 64 KB; the gateway's internal model call 16 MB |
 | Names, titles, labels | 200, 200 and 100 characters; conversation titles 80; model names 100, model ids 200, emails 254 |
 | Models per person | 20 |
 | Context size a model may be given | 4,096 to 2,000,000 tokens |
@@ -222,7 +247,7 @@ defaults; the file lists them all, with comments.
 | Database address and each service's password | auth, admin, api, worker, gateway, maintenance |
 | Entra tenant, client id and secret | auth, admin (with separate permissions) |
 | File store and queue addresses | api, worker, maintenance |
-| Embedding URL, model and key | api, worker |
+| Embedding URL, model and key | api, worker; migrate reads the model name for `reembed` |
 | Gateway and parser addresses | api, worker |
 | Keys that encrypt model keys, blocked address ranges | gateway |
 

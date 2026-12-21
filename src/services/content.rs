@@ -1,19 +1,25 @@
 //! api: notebooks and files.
 
 use super::api::Api;
+use crate::config::Limits;
 use crate::db::{self, Tx};
 use crate::error::{Dependency, Error, Result};
+use crate::location::Location;
+use crate::media;
 use crate::web::{Body, Session, clean_line};
+use axum::body::BodyDataStream;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
+use futures::stream::Fuse;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 
 pub fn routes() -> Router<Arc<Api>> {
@@ -26,6 +32,7 @@ pub fn routes() -> Router<Arc<Api>> {
         )
         .route("/api/sources/{id}", get(file).patch(change_file).delete(delete_file))
         .route("/api/sources/{id}/original", get(original))
+        .route("/api/sources/{id}/text", get(text))
         .route("/api/settings", get(settings))
 }
 
@@ -46,14 +53,6 @@ struct Named {
 }
 
 /// The few numbers the browser needs from the configuration.
-/// How every PDF begins.
-const PDF_MAGIC: &[u8] = b"%PDF-";
-
-/// Whether the start of an upload says it is a PDF; `None` while too little has arrived to tell.
-fn is_pdf(start: &[u8], end: bool) -> Option<bool> {
-    (start.len() >= PDF_MAGIC.len() || end).then(|| start.starts_with(PDF_MAGIC))
-}
-
 async fn settings(State(app): State<Arc<Api>>, Session(token): Session) -> Result<Json<serde_json::Value>> {
     let mut tx = db::as_session(&app.db, &token).await?;
     app.signed_in(&mut tx).await?;
@@ -139,7 +138,7 @@ async fn rename_notebook(
 
 /// Runs one of the delete functions. The stored files are queued in file_cleanup; maintenance
 /// removes them.
-async fn delete(app: &Api, token: &str, sql: &'static str, id: Uuid) -> Result<StatusCode> {
+pub(super) async fn delete(app: &Api, token: &str, sql: &'static str, id: Uuid) -> Result<StatusCode> {
     let mut tx = db::as_session(&app.db, token).await?;
     app.signed_in(&mut tx).await?;
     sqlx::query(sql).bind(id).execute(&mut *tx).await?;
@@ -293,11 +292,11 @@ struct Upload {
     filename: String,
 }
 
-async fn start_upload(app: &Api, token: &str, notebook: Uuid, title: &str) -> Result<Uuid> {
+async fn start_upload(app: &Api, token: &str, notebook: Uuid, title: &str, media_type: &str) -> Result<Uuid> {
     let mut tx = db::as_session(&app.db, token).await?;
     app.signed_in(&mut tx).await?;
-    let start = "SELECT start_upload($1, $2, 'application/pdf')";
-    let (id,): (Uuid,) = sqlx::query_as(start).bind(notebook).bind(title).fetch_one(&mut *tx).await?;
+    let start = "SELECT start_upload($1, $2, $3)";
+    let (id,): (Uuid,) = sqlx::query_as(start).bind(notebook).bind(title).bind(media_type).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(id)
 }
@@ -310,7 +309,66 @@ async fn abandon(app: &Api, token: &str, id: Uuid) -> Result<()> {
     Ok(())
 }
 
-/// The body is the PDF itself. It goes to the file store in blocks; then one transaction applies
+const STALLED: &str = "The upload stalled. Try again.";
+const INTERRUPTED: &str = "The upload was interrupted.";
+const WRONG_KIND: &str = "Only PDF, Word, PowerPoint, text and Markdown files can be added.";
+
+/// The next piece of an upload, or `None` at its end.
+async fn next_part(body: &mut Fuse<BodyDataStream>, stall: Duration) -> Result<Option<Bytes>> {
+    let part = tokio::time::timeout(stall, body.next()).await.map_err(|_| Error::invalid(STALLED))?;
+    part.transpose().map_err(|_| Error::invalid(INTERRUPTED))
+}
+
+/// An upload of which only the start has arrived: enough to tell what kind of file it is.
+struct Started {
+    start: BytesMut,
+    body: Fuse<BodyDataStream>,
+}
+
+impl Started {
+    async fn read(request: Request, stall: Duration) -> Result<Self> {
+        let mut body = request.into_body().into_data_stream().fuse();
+        let mut start = BytesMut::new();
+        while start.len() < media::START_BYTES {
+            let Some(part) = next_part(&mut body, stall).await? else { break };
+            start.extend_from_slice(&part);
+        }
+        Ok(Self { start, body })
+    }
+}
+
+/// Text and Markdown have a limit of their own.
+fn max_bytes(limits: &Limits, media_type: &str) -> u64 {
+    if media::is_text(media_type) { limits.max_text_file_bytes() } else { limits.max_file_bytes() }
+}
+
+/// The length the browser says the file has, if it does.
+fn declared_length(request: &Request) -> Option<u64> {
+    request.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok())
+}
+
+/// What kind of file is arriving, refusing one that cannot be added or is said to be too large.
+async fn begin(app: &Api, name: &str, request: Request) -> Result<(&'static str, Started)> {
+    let declared = declared_length(&request);
+    if declared.is_some_and(|n| n > app.limits.max_file_bytes()) {
+        return Err(Error::too_large());
+    }
+    let started = Started::read(request, Duration::from_secs(app.limits.upload_stall_seconds)).await?;
+    let media_type = media::of_upload(name, &started.start).ok_or_else(|| Error::invalid(WRONG_KIND))?;
+    if declared.is_some_and(|n| n > max_bytes(&app.limits, media_type)) {
+        return Err(Error::too_large());
+    }
+    Ok((media_type, started))
+}
+
+/// Asked before the body is read, so a dead session or another's notebook is told so.
+async fn may_add(app: &Api, token: &str, notebook: Uuid) -> Result<()> {
+    let mut tx = db::as_session(&app.db, token).await?;
+    app.signed_in(&mut tx).await?;
+    find_notebook(&mut tx, notebook).await
+}
+
+/// The body is the file itself. It goes to the file store in blocks; then one transaction applies
 /// the duplicate rule and quota and records the job.
 async fn upload(
     State(app): State<Arc<Api>>,
@@ -320,12 +378,11 @@ async fn upload(
     request: Request,
 ) -> Result<(StatusCode, Json<FileView>)> {
     let title = clean_line(&q.filename, app.limits.name_chars)?;
-    let declared = request.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
-    if declared.is_some_and(|n| n > app.limits.max_file_bytes()) {
-        return Err(Error::too_large());
-    }
-    let id = start_upload(&app, &token, notebook, &title).await?;
-    let result = receive(&app, &token, id, request).await;
+    may_add(&app, &token, notebook).await?;
+    let (media_type, started) = begin(&app, &q.filename, request).await?;
+    let id = start_upload(&app, &token, notebook, &title, media_type).await?;
+    let incoming = Incoming::new(&app, &token, id, max_bytes(&app.limits, media_type));
+    let result = incoming.receive(started).await;
     if result.is_err() {
         abandon(&app, &token, id).await?;
     }
@@ -357,37 +414,40 @@ struct Incoming<'a> {
     buffer: BytesMut,
     hash: Sha256,
     size: u64,
+    max: u64,
     blocks: u32,
-    checked: bool,
     last_touch: std::time::Instant,
 }
 
 impl<'a> Incoming<'a> {
-    fn new(app: &'a Api, token: &'a str, id: Uuid) -> Self {
+    fn new(app: &'a Api, token: &'a str, id: Uuid, max: u64) -> Self {
         let (buffer, hash) = (BytesMut::new(), Sha256::new());
-        Self { app, token, id, buffer, hash, size: 0, blocks: 0, checked: false, last_touch: std::time::Instant::now() }
+        Self { app, token, id, buffer, hash, size: 0, max, blocks: 0, last_touch: std::time::Instant::now() }
     }
 
-    fn stall(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.app.limits.upload_stall_seconds)
+    fn stall(&self) -> Duration {
+        Duration::from_secs(self.app.limits.upload_stall_seconds)
     }
 
-    async fn read(&mut self, mut body: axum::body::BodyDataStream) -> Result<()> {
+    async fn read(&mut self, mut body: Fuse<BodyDataStream>) -> Result<()> {
         loop {
-            let part = tokio::time::timeout(self.stall(), body.next())
-                .await
-                .map_err(|_| Error::invalid("The upload stalled. Try again."))?;
+            let part = next_part(&mut body, self.stall()).await?;
             let end = part.is_none();
             self.keep_alive().await?;
             if let Some(part) = part {
-                self.take(&part.map_err(|_| Error::invalid("The upload was interrupted."))?)?;
+                self.take(&part)?;
             }
-            self.check_pdf(end)?;
             self.flush(end).await?;
             if end {
                 return Ok(());
             }
         }
+    }
+
+    async fn receive(mut self, started: Started) -> Result<(Uuid, FileView)> {
+        self.take(&started.start)?;
+        self.read(started.body).await?;
+        self.finish().await
     }
 
     async fn touch(&mut self) -> Result<()> {
@@ -406,23 +466,11 @@ impl<'a> Incoming<'a> {
 
     fn take(&mut self, part: &[u8]) -> Result<()> {
         self.size += part.len() as u64;
-        if self.size > self.app.limits.max_file_bytes() {
+        if self.size > self.max {
             return Err(Error::too_large());
         }
         self.hash.update(part);
         self.buffer.extend_from_slice(part);
-        Ok(())
-    }
-
-    fn check_pdf(&mut self, end: bool) -> Result<()> {
-        if self.checked {
-            return Ok(());
-        }
-        match is_pdf(&self.buffer, end) {
-            Some(true) => self.checked = true,
-            Some(false) => return Err(Error::invalid("Only PDF files can be added.")),
-            None => {}
-        }
         Ok(())
     }
 
@@ -460,18 +508,16 @@ impl<'a> Incoming<'a> {
     }
 }
 
-async fn receive(app: &Api, token: &str, id: Uuid, request: Request) -> Result<(Uuid, FileView)> {
-    let mut incoming = Incoming::new(app, token, id);
-    incoming.read(request.into_body().into_data_stream()).await?;
-    incoming.finish().await
-}
-
-/// The name is percent-encoded, so nothing in it can break out of the header.
-fn inline_headers(title: &str) -> [(header::HeaderName, String); 4] {
+/// A PDF is shown in the browser; anything else is downloaded. The name is percent-encoded, so
+/// nothing in it can break out of the header.
+fn file_headers(title: &str, media_type: &str) -> [(header::HeaderName, String); 4] {
+    let title = media::download_name(title, media_type);
     let name = url::form_urlencoded::byte_serialize(title.as_bytes()).collect::<String>().replace('+', "%20");
+    let shown = if media_type == media::PDF { "inline" } else { "attachment" };
+    let charset = if media::is_text(media_type) { "; charset=utf-8" } else { "" };
     [
-        (header::CONTENT_TYPE, "application/pdf".to_owned()),
-        (header::CONTENT_DISPOSITION, format!("inline; filename*=UTF-8''{name}")),
+        (header::CONTENT_TYPE, format!("{media_type}{charset}")),
+        (header::CONTENT_DISPOSITION, format!("{shown}; filename*=UTF-8''{name}")),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
         (header::CACHE_CONTROL, "private, no-store".to_owned()),
     ]
@@ -489,7 +535,30 @@ async fn original(State(app): State<Arc<Api>>, Session(token): Session, Path(id)
         if e.code == crate::error::Code::NotFound { Error::unavailable(Dependency::FileStore) } else { e }
     })?;
     let body = axum::body::Body::from_stream(stored.bytes_stream());
-    Ok((inline_headers(&view.title), body).into_response())
+    Ok((file_headers(&view.title, &view.media_type), body).into_response())
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct TextUnit {
+    #[sqlx(json)]
+    location: Location,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct FileText {
+    title: String,
+    units: Vec<TextUnit>,
+}
+
+/// What was read from a file, unit by unit.
+async fn text(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<Json<FileText>> {
+    let mut tx = db::as_session(&app.db, &token).await?;
+    app.signed_in(&mut tx).await?;
+    let title = read_file(&mut tx, id).await?.title;
+    let units = "SELECT location, body AS text FROM segment WHERE source_id = $1 ORDER BY unit";
+    let units = sqlx::query_as(units).bind(id).fetch_all(&mut *tx).await?;
+    Ok(Json(FileText { title, units }))
 }
 
 #[cfg(test)]
@@ -497,11 +566,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_pdf_is_told_from_the_first_bytes() {
-        assert_eq!(is_pdf(b"%PDF", false), None, "too little to tell yet");
-        assert_eq!(is_pdf(b"%PDF-1.7 ...", false), Some(true));
-        assert_eq!(is_pdf(b"PK\x03\x04 zip!", false), Some(false));
-        assert_eq!(is_pdf(b"%PD", true), Some(false), "a body that ended short is not a PDF");
-        assert_eq!(is_pdf(b"", true), Some(false));
+    fn text_files_have_their_own_size_limit() {
+        let limits = Limits::defaults().unwrap();
+        assert_eq!(max_bytes(&limits, media::MARKDOWN), limits.max_text_file_bytes());
+        assert_eq!(max_bytes(&limits, media::PDF), limits.max_file_bytes());
+    }
+
+    #[test]
+    fn only_a_pdf_is_shown_in_the_browser() {
+        let [kind, disposition, ..] = file_headers("a b\".pdf", media::PDF);
+        assert_eq!((kind.1.as_str(), disposition.1.as_str()), (media::PDF, "inline; filename*=UTF-8''a%20b%22.pdf"));
+        let [kind, disposition, ..] = file_headers("n.md", media::MARKDOWN);
+        assert_eq!(kind.1, "text/markdown; charset=utf-8");
+        assert!(disposition.1.starts_with("attachment;"));
+    }
+
+    #[tokio::test]
+    async fn the_start_of_an_upload_is_gathered_from_small_pieces() {
+        let pieces = ["%P", "DF", "-1.7 and", " more"].map(Ok::<_, std::io::Error>);
+        let request = Request::new(axum::body::Body::from_stream(futures::stream::iter(pieces)));
+        let started = Started::read(request, Duration::from_secs(1)).await.unwrap();
+        assert_eq!(&started.start[..], b"%PDF-1.7 and");
     }
 }
