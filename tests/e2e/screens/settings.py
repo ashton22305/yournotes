@@ -45,7 +45,10 @@ def a_stored_key_can_be_taken_off_a_model(s):
     mine.get_by_role("button", name="Edit").click()
     s.audit("edit model")
     page.get_by_label("Remove the stored key").check()
-    page.get_by_role("button", name="Save").click()
+    # The list stays on screen while the form saves, and is read again after the form closes. Waiting for
+    # the last of that reading keeps the next click from opening the model as it was before.
+    with page.expect_response(lambda r: r.url.endswith("/api/settings")):
+        page.get_by_role("button", name="Save").click()
     mine.get_by_role("button", name="Edit").click()
     expect(page.get_by_role("button", name="Save")).to_be_visible()
     expect(page.get_by_label("Remove the stored key")).to_have_count(0)
