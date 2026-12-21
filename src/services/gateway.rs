@@ -5,7 +5,7 @@ use super::caller::Caller;
 use super::model_client::ModelInfo;
 use crate::db::{self, Tx};
 use crate::error::{Code, Dependency, Error, Result};
-use crate::llm::{ChatMessage, ChatReply, ChatRequest, estimate_tokens};
+use crate::llm::{ChatMessage, ChatReply, ChatRequest, TIMED_OUT, estimate_tokens};
 use crate::netguard::{self, Range};
 use crate::vault::Vault;
 use crate::vault::model_key_binding;
@@ -201,6 +201,13 @@ fn down() -> Error {
     Error::unavailable(Dependency::ChatModel)
 }
 
+/// The call was sent and no whole answer came in time: the model may still have done the work.
+fn timed_out() -> Error {
+    let mut error = down();
+    error.message = TIMED_OUT.into();
+    error
+}
+
 fn unusable(message: &str) -> Error {
     Error::upstream(Dependency::ChatModel, message)
 }
@@ -236,7 +243,7 @@ fn refusal_for(status: u16) -> Option<Error> {
 
 async fn read_bounded(mut response: reqwest::Response, max_reply: usize) -> std::result::Result<Vec<u8>, Failed> {
     let mut bytes = Vec::new();
-    while let Some(part) = response.chunk().await.map_err(|_| paid(down()))? {
+    while let Some(part) = response.chunk().await.map_err(|_| paid(timed_out()))? {
         bytes.extend_from_slice(&part);
         if bytes.len() > max_reply {
             return Err(paid(unusable("The model's reply was too large.")));
@@ -267,7 +274,8 @@ async fn post_model(
         request = request.bearer_auth(key);
     }
     let sent = request.send().await;
-    let response = sent.map_err(|e| Failed { billed: e.is_timeout() && !e.is_connect(), error: down() })?;
+    let response =
+        sent.map_err(|e| if e.is_timeout() && !e.is_connect() { paid(timed_out()) } else { unpaid(down()) })?;
     if let Some(error) = refusal_for(response.status().as_u16()) {
         return Err(unpaid(error));
     }
