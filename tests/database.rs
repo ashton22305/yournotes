@@ -98,6 +98,14 @@ async fn make_ready(w: &World, u: &User, source: Uuid, lease: &str) {
 
 /// A file's text published, with its job still running, as while its pictures are read.
 async fn make_searchable(w: &World, u: &User, source: Uuid, lease: &str) {
+    add_text(w, u, source, lease).await;
+    let mut tx = db::as_lease(&w.worker, lease).await.unwrap();
+    exec_tx(&mut tx, "SELECT ingest_publish_text()").await;
+    tx.commit().await.unwrap();
+}
+
+/// A file read and embedded, and not yet published.
+async fn add_text(w: &World, u: &User, source: Uuid, lease: &str) {
     let mut tx = db::as_lease(&w.worker, lease).await.unwrap();
     exec_tx(&mut tx, "SELECT ingest_start()").await;
     sqlx::query(
@@ -121,7 +129,6 @@ async fn make_searchable(w: &World, u: &User, source: Uuid, lease: &str) {
     .await
     .unwrap();
     exec_tx(&mut tx, "UPDATE source SET pages = 1").await;
-    exec_tx(&mut tx, "SELECT ingest_publish_text()").await;
     tx.commit().await.unwrap();
 }
 
@@ -1230,6 +1237,59 @@ async fn a_newer_copy_ends_the_reading_of_older_ones_and_pictures_go_with_their_
     // Deleting the link takes every copy's pictures.
     call(&w, &a, "SELECT delete_source($1)", third).await.unwrap();
     assert_eq!((count(&w, &queued(kept)).await, count(&w, "SELECT count(*) FROM picture").await), (1, 0));
+}
+
+#[tokio::test]
+async fn a_copy_being_embedded_again_when_a_newer_one_is_published_can_still_be_refreshed() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    let first = add_link(&w, &a, "https://x.example/").await.unwrap();
+    let link = link_of(&w, first).await;
+    finish_link(&w, &a, first, 1).await.unwrap();
+    read_next(&w, &a, first).await;
+    let second = refresh(&w, &a, link).await.unwrap();
+    finish_link(&w, &a, second, 2).await.unwrap();
+    assert_eq!(setup::reembed(&w.owner, "new").await.unwrap(), 1);
+    read_next(&w, &a, second).await;
+    let ready = format!("SELECT count(*) FROM source WHERE id = '{first}' AND status = 'ready'");
+    assert_eq!(count(&w, &ready).await, 1);
+    refresh(&w, &a, link).await.unwrap();
+}
+
+/// Runs `sql` under the lease while the owner's lock is held, as a delete holds it before it locks
+/// jobs. The publish must wait there, holding no lock on its job, or the two can deadlock.
+async fn waits_for_its_owner(w: &World, u: &User, lease: &str, job: Uuid, sql: &'static str) {
+    let mut held = w.owner.begin().await.unwrap();
+    let lock = "SELECT account_id FROM user_lock WHERE account_id = $1 FOR UPDATE";
+    sqlx::query(lock).bind(u.id).fetch_one(&mut *held).await.unwrap();
+    let mut tx = db::as_lease(&w.worker, lease).await.unwrap();
+    let publish = tokio::spawn(async move {
+        exec_tx(&mut tx, sql).await;
+        tx.commit().await.unwrap();
+    });
+    let waiting =
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    while count(w, waiting).await == 0 {
+        assert!(!publish.is_finished(), "{sql} did not wait");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let free = "SELECT id FROM job WHERE id = $1 FOR UPDATE NOWAIT";
+    sqlx::query(free).bind(job).fetch_one(&mut *held).await.expect("the job is not locked yet");
+    held.commit().await.unwrap();
+    publish.await.unwrap();
+}
+
+#[tokio::test]
+async fn publishing_a_links_copy_locks_its_owner_before_its_job() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    let first = add_link(&w, &a, "https://x.example/").await.unwrap();
+    finish_link(&w, &a, first, 1).await.unwrap();
+    let (lease, job) = claim(&w).await.unwrap();
+    add_text(&w, &a, first, &lease).await;
+    for sql in ["SELECT ingest_publish_text()", "SELECT ingest_publish()"] {
+        waits_for_its_owner(&w, &a, &lease, job, sql).await;
+    }
 }
 
 // ---- pictures and quizzes

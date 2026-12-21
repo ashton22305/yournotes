@@ -567,13 +567,27 @@ BEGIN
   WHERE source_id = ANY(replaced) AND state IN ('queued', 'running');
   UPDATE public.picture SET state = 'unread' WHERE source_id = ANY(replaced) AND state = 'pending';
   UPDATE public.source SET notice = NULL WHERE id = ANY(replaced);
+  -- One being embedded again has no job now to finish it, and its link could not be refreshed.
+  UPDATE public.source SET status = 'ready' WHERE id = ANY(replaced) AND status = 'processing';
   DELETE FROM public.chunk WHERE source_id = ANY(replaced);
+END $$;
+
+-- As hold_lease, for publishing. Publishing a link's copy also writes to its earlier copies' jobs,
+-- so their owner is locked first, as a delete locks them: the documented order is user_lock, job.
+CREATE FUNCTION hold_publish_lease() RETURNS job
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  PERFORM 1 FROM public.user_lock WHERE account_id =
+    (SELECT j.account_id FROM public.job j JOIN public.source s ON s.id = j.source_id
+     WHERE j.lease_hash = public.token_hash('app.lease') AND s.link_id IS NOT NULL)
+  FOR UPDATE;
+  RETURN public.hold_lease();
 END $$;
 
 -- A file's text is searchable while its pictures are still being read. One with no text waits.
 CREATE FUNCTION ingest_publish_text() RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
-DECLARE j public.job := public.hold_lease();
+DECLARE j public.job := public.hold_publish_lease();
 BEGIN
   IF EXISTS (SELECT 1 FROM public.chunk WHERE source_id = j.source_id) THEN
     PERFORM public.publish_file(j.source_id);
@@ -597,7 +611,7 @@ END $$;
 
 CREATE FUNCTION ingest_publish() RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
-DECLARE j public.job := public.hold_lease();
+DECLARE j public.job := public.hold_publish_lease();
 BEGIN
   IF j.source_id IS NOT NULL THEN
     PERFORM public.publish_file(j.source_id);
