@@ -1129,9 +1129,9 @@ async fn publish_quiz(w: &World, lease: &str, questions: &[serde_json::Value]) {
 }
 
 async fn save_questions(tx: &mut db::Tx, questions: &[serde_json::Value], next: i32) {
-    sqlx::query("SELECT quiz_save($1, 0, 3, $2)")
+    sqlx::query("SELECT quiz_save($1, $2)")
         .bind(serde_json::json!(questions))
-        .bind(next)
+        .bind(serde_json::json!({"next": next}))
         .execute(&mut **tx)
         .await
         .unwrap();
@@ -1241,12 +1241,16 @@ async fn a_quiz_keeps_what_was_saved_and_is_finished_with_it_when_its_job_fails(
     let (lease, _) = claim(&w).await.unwrap();
     let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
     save_questions(&mut tx, &[question("page", file)], 1).await;
-    let state = "SELECT requested || ',' || pass || ',' || pass_count || ',' || next_part FROM quiz_state()";
+    let state = "SELECT requested || ',' || (progress->>'next') FROM quiz_state()";
     let (seen,): (String,) = sqlx::query_as(state).fetch_one(&mut *tx).await.unwrap();
-    assert_eq!(seen, "3,0,3,1");
+    assert_eq!(seen, "3,1");
     let asked: Vec<(String,)> = sqlx::query_as("SELECT quiz_asked()").fetch_all(&mut *tx).await.unwrap();
     assert_eq!(asked, [("Q?".to_owned(),)]);
     tx.commit().await.unwrap();
+    // The draft holds a key, so the browser's role cannot read where it is kept.
+    let mut tx = db::as_session(&w.api, &a.token).await.unwrap();
+    assert!(sqlx::query("SELECT quiz_progress FROM job").execute(&mut *tx).await.is_err());
+    drop(tx);
     for hidden in ["SELECT count(*) FROM quiz_state()", "SELECT count(*) FROM quiz_asked() a"] {
         let mut tx = db::as_lease(&w.worker, "forged").await.unwrap();
         let (found,): (i64,) = sqlx::query_as(hidden).fetch_one(&mut *tx).await.unwrap();
@@ -1279,11 +1283,20 @@ async fn quizzes_are_claimed_apart_from_files_and_wait_until_a_limit_frees() {
     assert_eq!(claimed, quiz_job);
 
     let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
-    exec_tx(&mut tx, "SELECT release_until(now() + interval '3 hours')").await;
+    exec_tx(&mut tx, "SELECT release_until(now() + interval '3 hours', 36000)").await;
     tx.commit().await.unwrap();
     let held = "SELECT state || ':' || waits || ':' || failures || ':' || (run_after > now() + interval '2 hours')
                 FROM job WHERE quiz_id IS NOT NULL";
     assert_eq!(one_text(&w, held).await, "queued:1:0:true");
+    // A limit that frees up after the quiz's deadline is waited for only until the deadline.
+    exec(&w.owner, "UPDATE job SET run_after = now() WHERE quiz_id IS NOT NULL").await;
+    let (lease, _) = of(true).await.expect("the quiz again");
+    let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
+    exec_tx(&mut tx, "SELECT release_until(now() + interval '24 hours', 3600)").await;
+    tx.commit().await.unwrap();
+    let capped =
+        "SELECT (j.run_after = q.created_at + interval '1 hour')::text FROM job j JOIN quiz q ON q.id = j.quiz_id";
+    assert_eq!(one_text(&w, capped).await, "true");
 }
 
 #[tokio::test]

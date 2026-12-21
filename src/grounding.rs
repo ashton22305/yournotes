@@ -85,7 +85,7 @@ pub enum Kind {
     Derived,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct DraftCitation {
     pub evidence: String,
     pub quote: String,

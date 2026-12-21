@@ -15,12 +15,12 @@ const PASSAGES: &str = "SELECT doc, note, title, location, body FROM quiz_passag
 const NOTHING_TO_READ: &str = "None of the chosen files and notes has text to ask about.";
 const NONE_PASSED: &str = "No question from that material passed checking. Try other files or notes.";
 const TOO_LATE: &str = "This quiz took too long to make. Try again later.";
-const SAVE: &str = "SELECT quiz_save($1, $2, $3, $4)";
+const SAVE: &str = "SELECT quiz_save($1, $2)";
 
 type Row = (Uuid, bool, String, sqlx::types::Json<Location>, String);
 
-/// Requested, age in seconds, pass, pass count, next part.
-type Progress = (i32, i64, i32, i32, i32);
+/// Requested, age in seconds, how far it has got.
+type Progress = (i32, i64, Option<sqlx::types::Json<State>>);
 
 fn passage((doc, note, title, location, text): Row) -> Passage {
     let doc = if note { Doc::Note(doc) } else { Doc::File(doc) };
@@ -41,10 +41,6 @@ fn saved(q: &Question) -> serde_json::Value {
     json!({"text": q.text, "options": q.options, "correct": q.correct, "citations": citations})
 }
 
-fn whole(n: i32) -> usize {
-    usize::try_from(n).unwrap_or_default()
-}
-
 /// A leased quiz as it stands.
 struct Job {
     making: Making,
@@ -55,12 +51,13 @@ struct Job {
 async fn leased(db: &sqlx::PgPool, lease: &str) -> Result<Job> {
     let mut tx = db::as_lease(db, lease).await?;
     let found: Option<Progress> = sqlx::query_as("SELECT * FROM quiz_state()").fetch_optional(&mut *tx).await?;
-    let (requested, age, pass, count, next) = found.ok_or_else(Error::lease_lost)?;
+    let (requested, age, progress) = found.ok_or_else(Error::lease_lost)?;
     let asked: Vec<(String,)> = sqlx::query_as("SELECT quiz_asked()").fetch_all(&mut *tx).await?;
     let rows: Vec<Row> = sqlx::query_as(PASSAGES).fetch_all(&mut *tx).await?;
-    let state = State { pass: whole(pass), count: whole(count), next: whole(next) };
+    let state = progress.map(|p| p.0).unwrap_or_default();
     let asked = asked.into_iter().map(|(text,)| text).collect();
-    let making = Making { requested: whole(requested), state, asked };
+    let requested = usize::try_from(requested).unwrap_or_default();
+    let making = Making { requested, state, asked };
     let age = Duration::from_secs(u64::try_from(age).unwrap_or_default());
     Ok(Job { making, passages: rows.into_iter().map(passage).collect(), age })
 }
@@ -71,11 +68,11 @@ struct Saving<'a> {
 }
 
 impl Store for Saving<'_> {
-    async fn save(&mut self, questions: &[Question], state: State) -> Result<()> {
+    async fn save(&mut self, questions: &[Question], state: &State) -> Result<()> {
         let mut tx = db::as_lease(self.db, self.lease).await?;
         let rows: Vec<_> = questions.iter().map(saved).collect();
-        let query = sqlx::query(SAVE).bind(sqlx::types::Json(rows)).bind(state.pass as i32);
-        query.bind(state.count as i32).bind(state.next as i32).execute(&mut *tx).await?;
+        let query = sqlx::query(SAVE).bind(sqlx::types::Json(rows)).bind(sqlx::types::Json(state));
+        query.execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
