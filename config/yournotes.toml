@@ -64,6 +64,8 @@ usage_keep_days = 2
 answer_seconds = 60
 model_call_seconds = 20
 model_wait_seconds = 10
+# A model that answers 429 is tried once more after this, within the one call's time limit.
+model_retry_seconds = 2
 embed_query_seconds = 15
 parse_seconds = 240
 # How much longer the worker waits for the parser than the parser lets itself run.

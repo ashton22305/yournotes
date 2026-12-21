@@ -927,3 +927,62 @@ async fn migrate_can_run_twice() {
     setup::migrate(&w.owner, &Limits::defaults().unwrap(), &passwords).await.unwrap();
     assert!(before == access_report(&w).await, "a second migrate changed access");
 }
+
+/// A note with one passage, waiting to be read.
+async fn note(w: &World, u: &User) {
+    let mut tx = db::as_session(&w.api, &u.token).await.unwrap();
+    sqlx::query("SELECT * FROM create_note($1, 'n', 'text', 'req')").bind(u.notebook).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// Claims a note's job and publishes it with one passage embedded by model "m".
+async fn make_note_ready(w: &World, u: &User) {
+    let (lease, job) = claim(w).await.unwrap();
+    let (version,): (Uuid,) =
+        sqlx::query_as("SELECT note_version_id FROM job WHERE id = $1").bind(job).fetch_one(&w.owner).await.unwrap();
+    let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
+    sqlx::query(
+        "INSERT INTO chunk (account_id, notebook_id, note_version_id, seq, location, body)
+         VALUES ($1, $2, $3, 0, '{\"lines\":[1,1]}', 'text')",
+    )
+    .bind(u.id)
+    .bind(u.notebook)
+    .bind(version)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    exec_tx(&mut tx, "UPDATE chunk SET embedding = '[1,0]', embedding_model = 'm'").await;
+    exec_tx(&mut tx, "SELECT ingest_publish()").await;
+    tx.commit().await.unwrap();
+}
+
+async fn one_text(w: &World, sql: &str) -> String {
+    sqlx::query_as::<_, (String,)>(AssertSqlSafe(sql.to_owned())).fetch_one(&w.owner).await.unwrap().0
+}
+
+const STATE: &str = "SELECT concat_ws(' ', (SELECT status FROM source), (SELECT ready FROM note_version),
+    (SELECT count(*) FROM chunk WHERE embedding IS NULL),
+    (SELECT string_agg(state || ':' || parsed::text || ':' || chunks_embedded, ',') FROM job))";
+
+#[tokio::test]
+async fn a_new_embedding_model_puts_files_and_notes_back_to_be_embedded_only() {
+    let w = world().await;
+    let a = user(&w, "a").await;
+    let (source, _) = upload(&w, &a, 1).await.unwrap();
+    let (lease, _) = claim(&w).await.unwrap();
+    make_ready(&w, &a, source, &lease).await;
+    exec(&w.owner, "UPDATE job SET parsed = true, chunks_total = 1, chunks_embedded = 1").await;
+    note(&w, &a).await;
+    make_note_ready(&w, &a).await;
+    assert_eq!(setup::reembed(&w.owner, "m").await.unwrap(), 0, "the same model changes nothing");
+    assert_eq!(setup::reembed(&w.owner, "new").await.unwrap(), 2);
+    let state = one_text(&w, STATE).await;
+    assert!(state.starts_with("processing f 2 ") && state.matches("queued:true:0").count() == 2, "{state}");
+    // A job a worker holds is taken from it, so nothing more is written under the old model.
+    let (lease, _) = claim(&w).await.unwrap();
+    exec(&w.owner, "UPDATE chunk SET embedding = '[1,0]', embedding_model = 'm'").await;
+    assert_eq!(setup::reembed(&w.owner, "new").await.unwrap(), 2);
+    let mut tx = db::as_lease(&w.worker, &lease).await.unwrap();
+    let held = sqlx::query("SELECT renew_lease()").execute(&mut *tx).await;
+    assert_eq!(yournotes::error::Error::from(held.unwrap_err()).code, Code::LeaseLost);
+}

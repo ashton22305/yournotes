@@ -83,7 +83,7 @@ if current:
     body["revision"] = current["revision"]
 status, _, raw = call("PUT", "/api/endpoints/shared", body)
 if status != 200:
-    detail = json.loads(raw).get("error", {}) if raw[:1] == b"{" else {}
-    hint = " The model is busy or rate limited (common on free models); try again in a minute." if status == 503 else ""
-    sys.exit(f"Not saved ({status}): {detail.get('message', 'see the gateway log')}.{hint}")
+    detail = json.loads(raw) if raw[:1] == b"{" else {}
+    hint = " Free models are often busy or rate limited; wait a minute." if status == 503 else ""
+    sys.exit(f"Not saved ({status}): {detail.get('message', 'see the gateway log')}{hint}")
 print(f"Shared model set: {model['name']}")

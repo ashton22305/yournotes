@@ -99,6 +99,7 @@ pub struct Limits {
     pub answer_seconds: u64,
     pub model_call_seconds: u64,
     pub model_wait_seconds: u64,
+    pub model_retry_seconds: u64,
     pub embed_query_seconds: u64,
     pub parse_seconds: u64,
     pub parser_grace_seconds: u64,
