@@ -62,46 +62,35 @@ jobs:
       - run: npm run build
 
   end-to-end:
-    name: end-to-end and browser tests
+    name: end-to-end tests
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      # In .env, so that the tests' own `docker compose` calls see the same files.
-      - run: echo COMPOSE_FILE=compose.yaml:compose.override.yaml:deploy/compose.ci.yaml > .env
-      - uses: docker/setup-buildx-action@v3
-      # Built apart from `up`, to keep the layers between runs; the compiled dependencies most of all.
-      # The test provider and the parser build from the same compiled stage as the services, so they
-      # read the services' cache. Only main saves: every branch can read what main saved, and a copy
-      # for each pull request would push main's out of the repository's 10 GB.
-      - uses: docker/bake-action@v6
+      - uses: ./.github/actions/stack
         with:
-          source: .
-          files: |
-            compose.yaml
-            compose.override.yaml
-            deploy/compose.ci.yaml
-          targets: migrate,parser,fetcher,fake,web
-          load: true
-          set: |
-            migrate.cache-from=type=gha,scope=service
-            fake.cache-from=type=gha,scope=service
-            parser.cache-from=type=gha,scope=service
-            fetcher.cache-from=type=gha,scope=service
-            web.cache-from=type=gha,scope=web
-            ${{ github.ref == 'refs/heads/main' && 'migrate.cache-to=type=gha,scope=service,mode=max' || '' }}
-            ${{ github.ref == 'refs/heads/main' && 'web.cache-to=type=gha,scope=web,mode=max' || '' }}
-      - run: docker compose up -d
-      - name: wait for the proxy
-        run: |
-          # The port answers before the proxy has its certificate, so a TLS error is not final either.
-          for i in $(seq 60); do
-            curl -ksf https://localhost:8443/signin >/dev/null && exit 0
-            sleep 2
-          done
-          exit 1
+          save-cache: 'true'
       - run: python3 tests/e2e/run.py
       - run: python3 tests/e2e/regressions.py
+      - if: failure()
+        run: docker compose logs --no-color | tail -300
+      - if: always()
+        run: docker compose down -v
+
+  # One job for each engine, side by side, each against a stack of its own.
+  browser:
+    name: browser tests (${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@v4
+      - name: the accessibility scanner the tests load into each screen
+        run: npm ci --prefix tests/e2e --ignore-scripts --no-audit --no-fund
+      - uses: ./.github/actions/stack
       - name: browser
         run: |
           mkdir -p /tmp/shots
@@ -109,7 +98,12 @@ jobs:
             -v /var/run/docker.sock:/var/run/docker.sock -v /usr/bin/docker:/usr/bin/docker:ro \
             -v /usr/libexec/docker/cli-plugins:/usr/libexec/docker/cli-plugins:ro \
             mcr.microsoft.com/playwright/python:v1.55.0-noble \
-            sh -c 'pip install -q playwright==1.55.0 && python tests/e2e/browser.py /shots'
+            sh -c 'pip install -q playwright==1.55.0 && python tests/e2e/browser.py /shots ${{ matrix.browser }}'
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-${{ matrix.browser }}
+          path: /tmp/shots
       - if: failure()
         run: docker compose logs --no-color | tail -300
       - if: always()

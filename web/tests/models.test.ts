@@ -144,7 +144,9 @@ describe('admin', () => {
     await shown(/2.0 GB of 1.0 GB/);
     await type('Email', 'new@example.com');
     await press('Add person');
+    await fireEvent.submit(screen.getByRole('button', { name: 'Add person' }).closest('form') as HTMLFormElement);
     await shown('temp-pw');
+    expect(s.sent('POST /api/admin/accounts')).toHaveLength(1);
     await press('Enable');
     await press('Storage limit', 1);
     await press('Delete');

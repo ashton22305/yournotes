@@ -147,6 +147,8 @@ CREATE TABLE source (
   status text NOT NULL DEFAULT 'uploading'
     CHECK (status IN ('uploading', 'queued', 'processing', 'ready', 'failed')),
   error text,
+  -- What the student should know of a file that is otherwise usable: pictures not read, and why.
+  notice text,
   pages integer NOT NULL DEFAULT 0,
   created_at timestamptz NOT NULL DEFAULT now(),
   -- Last sign of life of an upload, so only an idle one is swept.
@@ -234,6 +236,31 @@ CREATE TABLE segment (                   -- what was read from each unit of a fi
     REFERENCES source (id, notebook_id, account_id) ON DELETE CASCADE
 );
 
+-- The picture of a page, or an uploaded image, kept in the file store under its id.
+CREATE TABLE picture (
+  id uuid PRIMARY KEY,
+  account_id uuid NOT NULL,
+  notebook_id uuid NOT NULL,
+  source_id uuid NOT NULL,
+  unit integer NOT NULL CHECK (unit > 0),
+  location jsonb NOT NULL CHECK (is_location(location)),
+  -- Both NULL for a picture that was wanted but never drawn: it has no stored bytes.
+  media_type text CHECK (media_type IN ('image/png', 'image/jpeg')),
+  size_bytes bigint CHECK (size_bytes > 0),
+  -- Calls to read it that ran out of time.
+  timeouts integer NOT NULL DEFAULT 0,
+  -- Times it was refused or answered unusably while none of its file's pictures had been read.
+  refusals integer NOT NULL DEFAULT 0,
+  -- 'unread': no model that reads images has read it, so search knows nothing of it.
+  state text NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'read', 'unread')),
+  CHECK ((media_type IS NULL) = (size_bytes IS NULL)),
+  CHECK (media_type IS NOT NULL OR state = 'unread'),
+  UNIQUE (source_id, unit),
+  UNIQUE (id, notebook_id, account_id),
+  FOREIGN KEY (source_id, notebook_id, account_id)
+    REFERENCES source (id, notebook_id, account_id) ON DELETE CASCADE
+);
+
 CREATE TABLE chunk (                     -- how that text is cut for search
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   account_id uuid NOT NULL,
@@ -243,6 +270,9 @@ CREATE TABLE chunk (                     -- how that text is cut for search
   seq integer NOT NULL,
   location jsonb NOT NULL CHECK (is_location(location)),
   body text NOT NULL CHECK (body <> ''),
+  -- 'transcription' is text read from a picture and quoted like any text; a 'description' of a
+  -- picture is only searched.
+  kind text NOT NULL DEFAULT 'text' CHECK (kind IN ('text', 'transcription', 'description')),
   search tsvector GENERATED ALWAYS AS (to_tsvector('english'::regconfig, body)) STORED,
   embedding vector,                      -- any size; only same-model vectors are compared
   embedding_model text,
@@ -295,7 +325,11 @@ CREATE TABLE citation (
   note_version_id uuid,                  -- NULL once the note is deleted
   source_title text NOT NULL,
   location jsonb NOT NULL CHECK (is_location(location)),
+  picture_id uuid,                       -- set when the citation is of, or read from, a picture
   CHECK (num_nonnulls(source_id, note_version_id) <= 1),
+  CHECK (picture_id IS NULL OR note_version_id IS NULL),
+  FOREIGN KEY (picture_id, notebook_id, account_id)
+    REFERENCES picture (id, notebook_id, account_id) ON DELETE SET NULL (picture_id),
   PRIMARY KEY (message_id, number),
   FOREIGN KEY (message_id, notebook_id, account_id)
     REFERENCES message (id, notebook_id, account_id) ON DELETE CASCADE,
@@ -307,12 +341,113 @@ CREATE TABLE citation (
 CREATE INDEX citation_source ON citation (source_id) WHERE source_id IS NOT NULL;
 CREATE INDEX citation_note ON citation (note_version_id) WHERE note_version_id IS NOT NULL;
 
+-- ---- quizzes. Made by the worker from the files and notes the student ticked.
+
+CREATE TABLE quiz (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  account_id uuid NOT NULL,
+  notebook_id uuid NOT NULL,
+  title text NOT NULL CHECK (title <> ''),
+  requested integer NOT NULL CHECK (requested > 0),
+  status text NOT NULL DEFAULT 'processing' CHECK (status IN ('processing', 'ready', 'failed')),
+  error text,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  FOREIGN KEY (notebook_id, account_id) REFERENCES notebook (id, account_id) ON DELETE CASCADE,
+  CHECK ((status = 'failed') = (error IS NOT NULL)),
+  UNIQUE (id, notebook_id, account_id)
+);
+CREATE INDEX quiz_notebook ON quiz (account_id, notebook_id, created_at);
+CREATE UNIQUE INDEX quiz_one_processing ON quiz (account_id) WHERE status = 'processing';
+
+CREATE TABLE quiz_material (             -- what a quiz is to be made from
+  account_id uuid NOT NULL,
+  notebook_id uuid NOT NULL,
+  quiz_id uuid NOT NULL,
+  source_id uuid,
+  note_id uuid,
+  FOREIGN KEY (quiz_id, notebook_id, account_id)
+    REFERENCES quiz (id, notebook_id, account_id) ON DELETE CASCADE,
+  FOREIGN KEY (source_id, notebook_id, account_id)
+    REFERENCES source (id, notebook_id, account_id) ON DELETE CASCADE,
+  FOREIGN KEY (note_id, notebook_id, account_id)
+    REFERENCES note (id, notebook_id, account_id) ON DELETE CASCADE,
+  CHECK (num_nonnulls(source_id, note_id) = 1),
+  UNIQUE NULLS NOT DISTINCT (quiz_id, source_id, note_id)
+);
+CREATE INDEX quiz_material_source ON quiz_material (source_id) WHERE source_id IS NOT NULL;
+CREATE INDEX quiz_material_note ON quiz_material (note_id) WHERE note_id IS NOT NULL;
+
+CREATE TABLE quiz_question (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  account_id uuid NOT NULL,
+  notebook_id uuid NOT NULL,
+  quiz_id uuid NOT NULL,
+  number integer NOT NULL CHECK (number > 0),
+  body text NOT NULL CHECK (body <> ''),
+  options text[] NOT NULL CHECK (cardinality(options) > 1),
+  correct integer NOT NULL,              -- counted from 0: the answer key
+  FOREIGN KEY (quiz_id, notebook_id, account_id)
+    REFERENCES quiz (id, notebook_id, account_id) ON DELETE CASCADE,
+  CHECK (correct >= 0 AND correct < cardinality(options)),
+  UNIQUE (quiz_id, number),
+  UNIQUE (id, quiz_id),
+  UNIQUE (id, notebook_id, account_id)
+);
+
+CREATE TABLE quiz_citation (             -- as `citation`: it outlives what it names
+  account_id uuid NOT NULL,
+  notebook_id uuid NOT NULL,
+  question_id uuid NOT NULL,
+  number integer NOT NULL CHECK (number > 0),
+  source_id uuid,
+  note_version_id uuid,
+  source_title text NOT NULL,
+  location jsonb NOT NULL CHECK (is_location(location)),
+  CHECK (num_nonnulls(source_id, note_version_id) <= 1),
+  PRIMARY KEY (question_id, number),
+  FOREIGN KEY (question_id, notebook_id, account_id)
+    REFERENCES quiz_question (id, notebook_id, account_id) ON DELETE CASCADE,
+  FOREIGN KEY (source_id, notebook_id, account_id)
+    REFERENCES source (id, notebook_id, account_id) ON DELETE SET NULL (source_id),
+  FOREIGN KEY (note_version_id, notebook_id, account_id)
+    REFERENCES note_version (id, notebook_id, account_id) ON DELETE SET NULL (note_version_id)
+);
+CREATE INDEX quiz_citation_source ON quiz_citation (source_id) WHERE source_id IS NOT NULL;
+CREATE INDEX quiz_citation_note ON quiz_citation (note_version_id) WHERE note_version_id IS NOT NULL;
+
+CREATE TABLE quiz_attempt (              -- one sitting; every one is kept
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  account_id uuid NOT NULL,
+  notebook_id uuid NOT NULL,
+  quiz_id uuid NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  FOREIGN KEY (quiz_id, notebook_id, account_id)
+    REFERENCES quiz (id, notebook_id, account_id) ON DELETE CASCADE,
+  UNIQUE (id, quiz_id, notebook_id, account_id)
+);
+CREATE INDEX quiz_attempt_quiz ON quiz_attempt (quiz_id, created_at);
+
+CREATE TABLE quiz_response (             -- the choice made for one question, once
+  account_id uuid NOT NULL,
+  notebook_id uuid NOT NULL,
+  quiz_id uuid NOT NULL,
+  attempt_id uuid NOT NULL,
+  question_id uuid NOT NULL,
+  choice integer NOT NULL CHECK (choice >= 0),
+  PRIMARY KEY (attempt_id, question_id),
+  FOREIGN KEY (attempt_id, quiz_id, notebook_id, account_id)
+    REFERENCES quiz_attempt (id, quiz_id, notebook_id, account_id) ON DELETE CASCADE,
+  FOREIGN KEY (question_id, quiz_id) REFERENCES quiz_question (id, quiz_id) ON DELETE CASCADE
+);
+
 CREATE TABLE job (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   account_id uuid NOT NULL,
   notebook_id uuid NOT NULL,
-  source_id uuid,                        -- a job reads a file or a note version
+  source_id uuid,                        -- a job reads a file or a note version, or makes a quiz
   note_version_id uuid,
+  quiz_id uuid,
+  endpoint_id uuid REFERENCES endpoint ON DELETE SET NULL,   -- the model the job was queued with
   state text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'running', 'done', 'failed')),
   failures integer NOT NULL DEFAULT 0,
   waits integer NOT NULL DEFAULT 0,
@@ -324,16 +459,22 @@ CREATE TABLE job (
   parsed boolean NOT NULL DEFAULT false,
   chunks_total integer NOT NULL DEFAULT 0,
   chunks_embedded integer NOT NULL DEFAULT 0,
+  -- How far a quiz job has got, so that one that stops resumes. It holds a draft with its key, so
+  -- the api role is not granted it.
+  quiz_progress jsonb,
   error text,
   FOREIGN KEY (source_id, notebook_id, account_id)
     REFERENCES source (id, notebook_id, account_id) ON DELETE CASCADE,
   FOREIGN KEY (note_version_id, notebook_id, account_id)
     REFERENCES note_version (id, notebook_id, account_id) ON DELETE CASCADE,
-  CHECK (num_nonnulls(source_id, note_version_id) = 1),
+  FOREIGN KEY (quiz_id, notebook_id, account_id)
+    REFERENCES quiz (id, notebook_id, account_id) ON DELETE CASCADE,
+  CHECK (num_nonnulls(source_id, note_version_id, quiz_id) = 1),
   CHECK ((state = 'running') = (lease_hash IS NOT NULL AND lease_until IS NOT NULL))
 );
 CREATE INDEX job_note ON job (note_version_id) WHERE note_version_id IS NOT NULL;
 CREATE INDEX job_source ON job (source_id);
+CREATE INDEX job_quiz ON job (quiz_id) WHERE quiz_id IS NOT NULL;
 CREATE INDEX job_open ON job (run_after) WHERE state IN ('queued', 'running');
 
 RESET ROLE;

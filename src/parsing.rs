@@ -12,6 +12,18 @@ pub struct Parsed {
     /// What the content turned out to be, where that can differ from what the name said.
     #[serde(default)]
     pub media_type: Option<String>,
+    /// The pictures of units that may hold more than their text, to be read by a model.
+    #[serde(default)]
+    pub pictures: Vec<Picture>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Picture {
+    /// The unit it is of, counted from 1.
+    pub unit: u32,
+    pub media_type: String,
+    /// The file, in base64.
+    pub data: String,
 }
 
 pub async fn parse(

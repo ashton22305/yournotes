@@ -3,13 +3,13 @@
 
 use super::api::Api;
 use super::content::find_notebook;
+use super::model_client::{GatewayModel, ModelInfo};
 use crate::answer::{self, Question, Search, Stage};
 use crate::db::{self, Tx};
-use crate::error::{Dependency, Error, Result};
-use crate::grounding::{Claim, Doc, Kind, Outcome, Place, Refusal, VerifiedAnswer};
-use crate::llm::{Chat, ChatReply, ChatRequest};
+use crate::error::{Error, Result};
+use crate::grounding::{Claim, Doc, Kind, Outcome, Place, Refusal, Unread, VerifiedAnswer};
 use crate::location::Location;
-use crate::web::{Body, REQUEST_ID_HEADER, SESSION_COOKIE, Session, clean_line};
+use crate::web::{Body, Session, clean_line};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -133,6 +133,9 @@ struct Stored {
     refusal: Option<Refusal>,
     #[serde(default)]
     incomplete: bool,
+    /// Pictures the model was not shown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unread: Vec<Unread>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,15 +148,16 @@ struct StoredClaim {
 }
 
 #[derive(Serialize, sqlx::FromRow)]
-struct Citation {
+pub(super) struct Citation {
     #[serde(skip)]
-    message_id: Uuid,
+    pub message_id: Uuid,
     number: i32,
     file: Option<Uuid>,
     note: Option<Uuid>,
     version: Option<Uuid>,
     title: String,
     location: sqlx::types::Json<Location>,
+    picture: Option<Uuid>,
 }
 
 #[derive(Serialize)]
@@ -166,6 +170,7 @@ struct Message {
     claims: Vec<StoredClaim>,
     citations: Vec<serde_json::Value>,
     incomplete: bool,
+    unread: Vec<Unread>,
     #[serde(with = "time::serde::rfc3339")]
     created: time::OffsetDateTime,
 }
@@ -175,14 +180,15 @@ type MessageRow = (Uuid, String, Option<String>, sqlx::types::Json<Stored>, time
 const MESSAGES: &str =
     "SELECT id, role, outcome, body, created_at FROM message WHERE conversation_id = $1 AND seq >= $2 ORDER BY seq";
 const CITATIONS: &str = "SELECT c.message_id, c.number, c.source_id AS file, v.note_id AS note,
-    c.note_version_id AS version, c.source_title AS title, c.location
+    c.note_version_id AS version, c.source_title AS title, c.location, c.picture_id AS picture
     FROM citation c JOIN message m ON m.id = c.message_id
     LEFT JOIN note_version v ON v.id = c.note_version_id
     WHERE m.conversation_id = $1 AND m.seq >= $2 ORDER BY c.number";
 
-fn shown(c: &Citation) -> serde_json::Value {
+pub(super) fn shown(c: &Citation) -> serde_json::Value {
     let note = c.note.zip(c.version).map(|(id, version)| json!({"id": id, "version": version}));
-    json!({"number": c.number, "file": c.file, "note": note, "title": c.title, "location": c.location.0})
+    let (number, file, title, location) = (c.number, c.file, &c.title, &c.location.0);
+    json!({"number": number, "file": file, "note": note, "title": title, "location": location, "picture": c.picture})
 }
 
 fn citations_of(id: Uuid, citations: &[Citation]) -> Vec<serde_json::Value> {
@@ -201,6 +207,7 @@ fn to_message(row: MessageRow, citations: &[Citation]) -> Message {
         claims: body.claims,
         citations,
         incomplete: body.incomplete,
+        unread: body.unread,
         created,
     }
 }
@@ -221,50 +228,6 @@ async fn messages(
     app.signed_in(&mut tx).await?;
     read(&mut tx, id).await?;
     Ok(Json(read_messages(&mut tx, id, 0).await?))
-}
-
-/// The gateway, called with the user's session: it decides which model that means.
-struct Model {
-    http: reqwest::Client,
-    url: String,
-    session: String,
-    request_id: String,
-}
-
-impl Model {
-    fn of(app: &Api, token: &str) -> Self {
-        let request_id = crate::log::request_id();
-        Self { http: app.http.clone(), url: app.gateway_url.clone(), session: token.to_owned(), request_id }
-    }
-
-    async fn send<T: serde::de::DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> Result<T> {
-        let down = || Error::unavailable(Dependency::Gateway);
-        let response = request
-            .header("cookie", format!("{SESSION_COOKIE}={}", self.session))
-            .header(REQUEST_ID_HEADER, &self.request_id)
-            .send()
-            .await
-            .map_err(|_| down())?;
-        if response.status().is_success() {
-            return response.json().await.map_err(|_| down());
-        }
-        Err(response.json::<Error>().await.unwrap_or_else(|_| down()))
-    }
-
-    async fn context_size(&self) -> Result<usize> {
-        #[derive(Deserialize)]
-        struct Info {
-            context_size: usize,
-        }
-        let info: Info = self.send(self.http.get(format!("{}/internal/model", self.url))).await?;
-        Ok(info.context_size)
-    }
-}
-
-impl Chat for Model {
-    async fn chat(&self, request: ChatRequest) -> Result<ChatReply> {
-        self.send(self.http.post(format!("{}/internal/chat", self.url)).json(&request)).await
-    }
 }
 
 #[derive(Deserialize)]
@@ -335,8 +298,8 @@ const TAKE_NUMBERS: &str =
 const INSERT_MESSAGE: &str = "INSERT INTO message (account_id, notebook_id, conversation_id, seq, role, outcome, body)
     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id";
 const INSERT_CITATION: &str = "INSERT INTO citation
-    (account_id, notebook_id, message_id, number, source_id, note_version_id, source_title, location)
-    VALUES ($1, $2, $3, $4, $5, $6, '', $7)";
+    (account_id, notebook_id, message_id, number, source_id, note_version_id, source_title, location, picture_id)
+    VALUES ($1, $2, $3, $4, $5, $6, '', $7, $8)";
 
 fn title_of(question: &str, chars: usize) -> String {
     question.lines().next().unwrap_or(question).chars().take(chars).collect()
@@ -360,7 +323,8 @@ fn stored_claim(c: &Claim) -> StoredClaim {
 
 fn stored_answer(answer: &VerifiedAnswer) -> Stored {
     let claims = answer.claims().iter().map(stored_claim).collect();
-    Stored { text: None, claims, refusal: answer.refusal(), incomplete: answer.incomplete() }
+    let (refusal, incomplete, unread) = (answer.refusal(), answer.incomplete(), answer.unread().to_vec());
+    Stored { text: None, claims, refusal, incomplete, unread }
 }
 
 fn outcome_name(outcome: Outcome) -> &'static str {
@@ -386,7 +350,7 @@ async fn insert_citations(tx: &mut Tx, at: Slot, message: Uuid, places: &[Place]
         };
         let query = sqlx::query(INSERT_CITATION).bind(at.account).bind(at.notebook).bind(message);
         let query = query.bind(n as i32 + 1).bind(file).bind(version);
-        query.bind(sqlx::types::Json(&place.location)).execute(&mut **tx).await?;
+        query.bind(sqlx::types::Json(&place.location)).bind(place.picture).execute(&mut **tx).await?;
     }
     Ok(())
 }
@@ -432,8 +396,8 @@ struct Turn {
     conversation: Uuid,
     ready: Ready,
     question: String,
-    model: Model,
-    context: usize,
+    model: GatewayModel,
+    info: ModelInfo,
 }
 
 impl Turn {
@@ -441,10 +405,12 @@ impl Turn {
         let progress = |stage: Stage, count: Option<usize>| {
             events.send(event("progress", &json!({"stage": stage, "count": count}))).ok();
         };
-        let search = Search { db: &self.app.db, embedder: &self.app.embedder, limits: &self.app.limits };
+        let (db, blobs) = (&self.app.db, &self.app.blobs);
+        let (embedder, limits, sees) = (&self.app.embedder, &self.app.limits, self.info.vision);
+        let search = Search { db, blobs, embedder, limits, sees };
         let (notebook, history) = (self.ready.notebook, self.ready.history.clone());
         let asked = Question { session: &self.token, notebook, text: &self.question, history };
-        let found = answer::answer(&search, &self.model, self.context, asked, progress).await?;
+        let found = answer::answer(&search, &self.model, self.info.context_size, asked, progress).await?;
         let exchange = Exchange { conversation: self.conversation, notebook, question: &self.question };
         save(&self.app, &self.token, &exchange, &found).await
     }
@@ -485,12 +451,12 @@ async fn ask(
     let question = body.question.trim().to_owned();
     check_question(&question, app.limits.max_question_chars)?;
     let ready = prepare(&app, &token, id).await?;
-    let model = Model::of(&app, &token);
+    let model = GatewayModel::for_session(app.http.clone(), &app.gateway_url, &token);
     // Also refuses now, with a proper status, when no model is chosen.
-    let context = model.context_size().await?;
+    let info = model.info().await?;
     let keepalive = Duration::from_secs(app.limits.stream_keepalive_seconds);
     let (events, receiver) = tokio::sync::mpsc::unbounded_channel::<Event>();
-    spawn_logged(Turn { app, token, conversation: id, ready, question, model, context }.finish(events));
+    spawn_logged(Turn { app, token, conversation: id, ready, question, model, info }.finish(events));
     let stream = futures::stream::unfold(receiver, |mut r| async move { r.recv().await.map(|e| (Ok(e), r)) });
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(keepalive)))
 }

@@ -50,6 +50,7 @@ function open(over: Record<string, unknown> = {}) {
     'GET /api/notebooks/n': { id: 'n', name: 'Biology' },
     [SOURCES]: [file('a'), file('b', { status: 'failed', error: 'Damaged.' })],
     'GET /api/notebooks/n/notes': [],
+    'GET /api/notebooks/n/quizzes': [],
     'GET /api/notebooks/n/conversations': [{ id: 'c', title: null }],
     'GET /api/endpoints': { models: [], shared: { name: 's', model: 's' }, choice: 'shared' },
     'GET /api/conversations/c/messages': [],
@@ -107,6 +108,19 @@ describe('a notebook: files', () => {
     dialogs({ confirm: true });
     await press('Delete', 0);
     await shown('Busy.');
+  });
+
+  it('keeps looking while a ready file has pictures to read, so its notice comes and goes', async () => {
+    const lists = [{ pictures_pending: 1 }, { pictures_pending: 1, notice: 'Not read yet.' }, { pictures_pending: 0 }];
+    let asked = 0;
+    open({ [SOURCES]: () => json([file('a', lists[Math.min(asked++, 2)])]) });
+    await shown('Not read yet.');
+    await vi.waitFor(() => expect(gone('Not read yet.')).toBe(true));
+  });
+
+  it('says why a usable file has pictures that were not read', async () => {
+    open({ [SOURCES]: [file('a', { notice: "2 pictures in this file weren't read." })] });
+    await shown("2 pictures in this file weren't read.");
   });
 });
 
@@ -202,6 +216,21 @@ describe('a notebook: questions', () => {
     await shown('step one');
   });
 
+  it('labels what was read from a picture, and says which pictures were not shown', async () => {
+    const pictured = {
+      ...answer,
+      citations: [{ ...cited, picture: 'p1' }],
+      unread: [
+        { title: 'b.png', location: { page: 1 } },
+        { title: 'c.pdf', location: { page: 4 } },
+      ],
+    };
+    open({ 'GET /api/conversations/c/messages': [asked, pictured] });
+    await shown('(read from a picture)');
+    expect(screen.getByRole('link', { name: 'a.pdf, page 2' }).getAttribute('href')).toBe('/api/pictures/p1');
+    await shown(/not shown the pictures of\s+b\.png, page 1; c\.pdf, page 4\./);
+  });
+
   it('starts a conversation with the first question, on Enter', async () => {
     const s = open({
       'GET /api/notebooks/n/conversations': [],
@@ -212,6 +241,7 @@ describe('a notebook: questions', () => {
     await type('Question', 'Anything?');
     await fireEvent.keyDown(screen.getByLabelText('Question'), { key: 'a' });
     await fireEvent.keyDown(screen.getByLabelText('Question'), { key: 'Enter', shiftKey: true });
+    expect(s.sent('POST /api/notebooks/n/conversations')).toHaveLength(0);
     await fireEvent.keyDown(screen.getByLabelText('Question'), { key: 'Enter' });
     await shown("Your material doesn't cover this.");
     expect(s.sent('POST /api/notebooks/n/conversations')).toHaveLength(1);
@@ -228,16 +258,96 @@ describe('a notebook: questions', () => {
     await shown('Cells divide.');
   });
 
-  it('switches between conversations and deletes one', async () => {
-    const s = open({ 'GET /api/conversations/c/messages': [asked], 'DELETE /api/conversations/c': refusal('No.') });
+  const two = {
+    'GET /api/notebooks/n/conversations': [
+      { id: 'c', title: 'First' },
+      { id: 'd', title: 'Second' },
+    ],
+    'GET /api/conversations/c/messages': [asked],
+    'GET /api/conversations/d/messages': [{ ...asked, id: 'm3', text: 'Second question?' }],
+  };
+  const choose = (value: string) =>
+    fireEvent.change(screen.getByLabelText('Conversation', { selector: 'select' }), { target: { value } });
+
+  it('switches between conversations, ignoring a reply that was overtaken', async () => {
+    const s = open(two);
+    await shown('What do cells do?');
+    await choose('d');
+    await shown('Second question?');
+    expect(gone('What do cells do?')).toBe(true);
+    let finish: (reply: Response) => void = () => {};
+    s.routes['GET /api/conversations/c/messages'] = () => new Promise<Response>((done) => (finish = done));
+    await choose('c');
+    expect(screen.getByRole('button', { name: 'Ask' }).hasAttribute('disabled')).toBe(true);
+    await type('Question', 'Too soon?');
+    await fireEvent.keyDown(screen.getByLabelText('Question'), { key: 'Enter' });
+    expect(s.sent(ASK)).toHaveLength(0);
+    await choose('d');
+    await shown('Second question?');
+    finish(json([asked]));
+    await new Promise((settled) => setTimeout(settled, 10));
+    expect(gone('What do cells do?')).toBe(true);
+    await choose('');
+    expect(gone('Second question?')).toBe(true);
+    s.routes['GET /api/conversations/d/messages'] = refusal('Gone.');
+    await choose('d');
+    await shown('Gone.');
+  });
+
+  it('deletes the conversation that was chosen, and holds still meanwhile', async () => {
+    let finish: (reply: Response) => void = () => {};
+    const s = open({ ...two, 'DELETE /api/conversations/c': refusal('No.') });
     dialogs({ confirm: true });
     await shown('What do cells do?');
     await press('Delete', 2);
     await shown('No.');
-    s.routes['DELETE /api/conversations/c'] = undefined;
+    s.routes['DELETE /api/conversations/c'] = () => new Promise<Response>((done) => (finish = done));
     await press('Delete', 2);
-    await vi.waitFor(() => expect(gone('What do cells do?')).toBe(true));
-    await fireEvent.change(screen.getByLabelText('Conversation', { selector: 'select' }), { target: { value: '' } });
+    expect(screen.getByLabelText('Conversation', { selector: 'select' }).hasAttribute('disabled')).toBe(true);
+    finish(new Response(null, { status: 204 }));
+    await shown('Second question?');
+    expect(screen.queryByRole('option', { name: 'First' })).toBeNull();
+  });
+
+  it('keeps a follow-up typed while the answer was on its way', async () => {
+    let finish: (reply: Response) => void = () => {};
+    const s = open({ [ASK]: () => new Promise<Response>((done) => (finish = done)) });
+    await askable();
+    await type('Question', 'First?');
+    await press('Ask');
+    await type('Question', 'Next?');
+    s.routes['GET /api/notebooks/n/conversations'] = refusal('Down.', 503);
+    finish(result());
+    await shown('Cells divide.');
+    await askable();
+    expect(screen.getByLabelText('Question')).toHaveProperty('value', 'Next?');
+    expect(gone('Down.')).toBe(true);
+  });
+
+  it('keeps to the conversation chosen last when an earlier one arrives after it, or fails', async () => {
+    const waiting: ((reply: Response) => void)[] = [];
+    const slow = () => new Promise<Response>((done) => waiting.push(done));
+    const s = open({
+      'GET /api/notebooks/n/conversations': [{ id: 'c' }, { id: 'd', title: 'other' }],
+      'GET /api/conversations/d/messages': [{ ...asked, text: 'The other one?' }],
+    });
+    await askable();
+    const choose = (value: string) =>
+      fireEvent.change(screen.getByLabelText('Conversation', { selector: 'select' }), { target: { value } });
+    s.routes['GET /api/conversations/c/messages'] = slow;
+    await choose('c');
+    await choose('d');
+    await shown('The other one?');
+    waiting.shift()?.(json([asked]));
+    await choose('c');
+    await choose('d');
+    waiting.shift()?.(json({ message: 'Lost.' }, 500));
+    await shown('The other one?');
+    expect([gone('What do cells do?'), gone('Lost.')]).toEqual([true, true]);
+    await choose('c');
+    waiting.shift()?.(json({ message: 'Lost.' }, 500));
+    await shown('Lost.');
+    expect(gone('The other one?')).toBe(true);
   });
 
   it('sends people with no model to Settings, and says when the notebook is not theirs', async () => {
@@ -262,8 +372,12 @@ describe('a notebook: notes', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await shown('Saved');
     await press('Close');
+    expect(screen.queryByLabelText('Title')).toBeNull();
+    const hidden = (name: string) => screen.getByRole('region', { name, hidden: true }).classList.contains('hidden');
     await press('Files and notes');
+    expect([hidden('Files and notes'), hidden('Conversation')]).toEqual([false, true]);
     await press('Conversation');
+    expect([hidden('Files and notes'), hidden('Conversation')]).toEqual([true, false]);
     expect(s.sent('POST /api/notebooks/n/notes')).toHaveLength(1);
   });
 

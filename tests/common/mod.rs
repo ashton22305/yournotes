@@ -21,25 +21,46 @@ pub struct World {
     pub gateway: PgPool,
 }
 
-/// A pool for one role on the test's own database.
-fn pool_as(base: &str, name: &str, user: &str, password: &str) -> PgPool {
-    let mut u = url::Url::parse(base).unwrap();
+/// Roles are shared by the whole server, so migrations run one at a time.
+pub static MIGRATING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The connection string for one user of one database on the test server.
+pub fn database_url(name: &str, user: &str, password: &str) -> String {
+    let mut u = url::Url::parse(&std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL")).unwrap();
     u.set_username(user).unwrap();
     u.set_password(Some(password)).unwrap();
     u.set_path(name);
-    db::pool(u.as_str(), 4, ACQUIRE_SECONDS).unwrap()
+    u.into()
+}
+
+/// A new database with nothing in it, and its name.
+pub async fn empty_database() -> String {
+    let base = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
+    let server = db::pool(&base, 1, ACQUIRE_SECONDS).unwrap();
+    let name = format!("t{}", Uuid::new_v4().simple());
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&server).await.unwrap();
+    name
+}
+
+/// A pool for one role on the test's own database.
+pub fn pool_as(name: &str, user: &str, password: &str) -> PgPool {
+    db::pool(&database_url(name, user, password), 4, ACQUIRE_SECONDS).unwrap()
+}
+
+/// Asks a program to stop, as Compose does, and waits for it. A program that is killed instead
+/// writes no coverage.
+pub async fn terminate(mut child: tokio::process::Child) -> std::process::ExitStatus {
+    let pid = child.id().expect("the program is still running");
+    let kill = tokio::process::Command::new("sh").arg("-c").arg(format!("kill -TERM {pid}")).status();
+    assert!(kill.await.unwrap().success());
+    tokio::time::timeout(Duration::from_secs(30), child.wait()).await.expect("the program did not stop").unwrap()
 }
 
 /// A fresh database per test.
 pub async fn world() -> World {
-    let base = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
-    let server = db::pool(&base, 1, ACQUIRE_SECONDS).unwrap();
-    let name = format!("t{}", Uuid::new_v4().simple());
-    // Roles are shared by the whole server, so migrations run one at a time.
-    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one = LOCK.lock().await;
-    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&server).await.unwrap();
-    let url = |user: &str, password: &str| pool_as(&base, &name, user, password);
+    let _one = MIGRATING.lock().await;
+    let name = empty_database().await;
+    let url = |user: &str, password: &str| pool_as(&name, user, password);
     let owner = url("postgres", "test");
     let passwords: Vec<_> = setup::ROLES.iter().map(|r| (*r, "pw".to_owned())).collect();
     setup::migrate(&owner, &Limits::defaults().unwrap(), &passwords).await.unwrap();
@@ -48,11 +69,9 @@ pub async fn world() -> World {
 }
 
 /// The page objects of a text PDF, after the catalog, page tree and font: a stream and a page each.
-fn page_objects(pages: &[&[&str]], objects: &mut Vec<Vec<u8>>) -> Vec<String> {
+fn page_objects(streams: &[String], objects: &mut Vec<Vec<u8>>) -> Vec<String> {
     let mut kids = vec![];
-    for lines in pages {
-        let shown: String = lines.iter().map(|l| format!("({l}) Tj T* ")).collect();
-        let text = format!("BT /F1 12 Tf 72 720 Td 16 TL {shown}ET");
+    for text in streams {
         objects.push(format!("<< /Length {} >>\nstream\n{text}\nendstream", text.len()).into_bytes());
         let content = objects.len();
         let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >>";
@@ -82,17 +101,34 @@ fn assemble(objects: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
+/// What shows lines of text on a page.
+pub fn text_stream(lines: &[&str]) -> String {
+    let shown: String = lines.iter().map(|l| format!("({l}) Tj T* ")).collect();
+    format!("BT /F1 12 Tf 72 720 Td 16 TL {shown}ET")
+}
+
+/// What draws an image over a square of the page this many points wide.
+pub fn image_stream(points: u32) -> String {
+    format!("q {points} 0 0 {points} 100 100 cm BI /W 1 /H 1 /CS /G /BPC 8 ID x EI Q")
+}
+
 /// A minimal text PDF, one list of lines per page.
 pub fn pdf(pages: &[&[&str]]) -> Vec<u8> {
+    let streams: Vec<String> = pages.iter().map(|lines| text_stream(lines)).collect();
+    pdf_of(&streams)
+}
+
+/// A minimal PDF, one content stream per page.
+pub fn pdf_of(streams: &[String]) -> Vec<u8> {
     let font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec();
     let mut objects: Vec<Vec<u8>> = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), vec![], font];
-    let kids = page_objects(pages, &mut objects);
+    let kids = page_objects(streams, &mut objects);
     objects[1] = format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), kids.len()).into_bytes();
     assemble(&objects)
 }
 
 /// The shipped configuration, with some lines changed.
-fn config_with(settings: &[(&str, &str)]) -> String {
+pub fn config_with(settings: &[(&str, &str)]) -> String {
     let mut config = String::new();
     for line in include_str!("../../config/yournotes.toml").lines() {
         let changed = settings.iter().find(|(key, _)| line.starts_with(&format!("{key} = ")));

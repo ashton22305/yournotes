@@ -12,8 +12,12 @@ pub const PPT: &str = "application/vnd.ms-powerpoint";
 /// An Office file whose name does not say which; the parser tells by its content.
 pub const ZIP: &str = "application/zip";
 pub const OLE: &str = "application/x-ole-storage";
+pub const PNG: &str = "image/png";
+pub const JPEG: &str = "image/jpeg";
 
 const PDF_MAGIC: &[u8] = b"%PDF-";
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+const JPEG_MAGIC: &[u8] = b"\xff\xd8\xff";
 /// How a zip begins: a .docx or .pptx.
 pub const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
 /// How an OLE2 compound file begins: a .doc, a .ppt or a password-protected .docx.
@@ -38,12 +42,16 @@ fn office(extension: &str, otherwise: &'static str) -> &'static str {
     }
 }
 
-/// PDF, Word and PowerPoint are told by their first bytes, and an Office file's name only says
+/// PDF, images, Word and PowerPoint are told by their first bytes, and an Office file's name only says
 /// which of them it is. Text has nothing to tell it by but its name. `None` if it is neither.
 pub fn of_upload(name: &str, start: &[u8]) -> Option<&'static str> {
     let extension = extension(name);
     if start.starts_with(PDF_MAGIC) {
         Some(PDF)
+    } else if start.starts_with(PNG_MAGIC) {
+        Some(PNG)
+    } else if start.starts_with(JPEG_MAGIC) {
+        Some(JPEG)
     } else if start.starts_with(ZIP_MAGIC) {
         Some(office(&extension, ZIP))
     } else if start.starts_with(OLE_MAGIC) {
@@ -101,12 +109,18 @@ pub fn download_name(title: &str, media_type: &str) -> String {
         TEXT => &["txt"],
         MARKDOWN => &["md", "markdown"],
         HTML => &["html", "htm"],
+        PNG => &["png"],
+        JPEG => &["jpg", "jpeg"],
         _ => &[],
     };
     match fitting.first() {
         Some(usual) if !fitting.contains(&extension(title).as_str()) => format!("{title}.{usual}"),
         _ => title.to_owned(),
     }
+}
+
+pub fn is_image(media_type: &str) -> bool {
+    [PNG, JPEG].contains(&media_type)
 }
 
 pub fn is_text(media_type: &str) -> bool {
@@ -136,6 +150,8 @@ mod tests {
             ("a.md", b"", Some(MARKDOWN)),
             ("a.markdown", b"# A", Some(MARKDOWN)),
             ("lecture.pdf", b"%PD", None),
+            ("scan.txt", b"\x89PNG\r\n\x1a\n", Some(PNG)),
+            ("photo", b"\xff\xd8\xff\xe0", Some(JPEG)),
             ("virus.docx", b"MZ", None),
         ];
         for (name, start, expected) in told {
@@ -182,11 +198,15 @@ mod tests {
         assert_eq!(download_name("notes.markdown", MARKDOWN), "notes.markdown");
         assert_eq!(download_name("v1.2", PDF), "v1.2.pdf");
         assert_eq!(download_name("odd", ZIP), "odd");
+        assert_eq!(download_name("photo.JPEG", JPEG), "photo.JPEG");
+        assert_eq!(download_name("photo", JPEG), "photo.jpg");
+        assert_eq!(download_name("figure", PNG), "figure.png");
     }
 
     #[test]
     fn the_types_are_grouped_for_the_size_limit_and_the_parser() {
         assert!(is_text(MARKDOWN) && !is_text(PDF));
         assert!(is_office(ZIP) && !is_office(TEXT));
+        assert!(is_image(PNG) && is_image(JPEG) && !is_image(PDF));
     }
 }

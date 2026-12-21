@@ -7,6 +7,8 @@
   let email = $state('');
   let added = $state<{ email: string; temporary_password: string } | null>(null);
   let error = $state('');
+  /** One is being added: a second click must not add another. */
+  let adding = $state(false);
   let shared = $state<Models['shared']>(null);
   let editing = $state(false);
   let suggested = $state<Models['shared']>(null);
@@ -27,10 +29,12 @@
   }
   function add(event: SubmitEvent) {
     event.preventDefault();
+    if (adding) return;
+    adding = true;
     void run(async () => {
       added = await api('POST', '/api/admin/accounts', { email });
       email = '';
-    });
+    }).then(() => (adding = false));
   }
   const patch = (row: AccountRow, body: unknown) => run(() => api('PATCH', `/api/admin/accounts/${row.id}`, body));
   function limit(row: AccountRow) {
@@ -60,7 +64,7 @@
 <h2>Accounts</h2>
 <form class="row" onsubmit={add}>
   <label class="grow">Email <input type="email" bind:value={email} required /></label>
-  <button class="primary">Add person</button>
+  <button class="primary" disabled={adding}>Add person</button>
 </form>
 {#if added}
   <p role="status">

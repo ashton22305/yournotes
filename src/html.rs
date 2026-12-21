@@ -291,7 +291,7 @@ pub fn read(bytes: &[u8], charset: Option<&str>, caps: Caps) -> Result<Parsed, S
     if units.is_empty() {
         return Err(NO_TEXT.to_owned());
     }
-    Ok(Parsed { producer: "html".into(), units, media_type: None })
+    Ok(Parsed { producer: "html".into(), units, media_type: None, pictures: vec![] })
 }
 
 #[cfg(test)]

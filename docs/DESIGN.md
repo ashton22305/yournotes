@@ -20,7 +20,7 @@ The MVP adds the rest:
 | PowerPoint, `.pptx` and `.ppt` (built): read directly, original kept for download | slide |
 | Plain text, Markdown (built) | lines, or heading and paragraph |
 | Notes (built), versioned | heading and paragraph, in the version cited |
-| Images, scans, handwriting (needs a model that reads images) | image or page |
+| Images (PNG, JPEG) and scanned PDF pages (built; need a model that reads images) | image or page, shown as its picture |
 | Spreadsheets | sheet and rows |
 
 Audio and video are out of scope.
@@ -256,11 +256,11 @@ The api never holds a model key, creates a session or claims a job.
 - **Does:** started by a queue message; claims a job, holds a lease on it, and processes one file
   or note version.
 - **Steps:** load the original; parse; save pages and chunks; embed the chunks in batches; mark the
-  file ready.
+  file ready. Then, for a file with pictures, read them with the job's chat model.
 - **Resumes:** after a restart it embeds only the chunks that have no vector. Parsing is redone only
   if its result was not saved.
-- **Calls:** the database, the parser and the embedding API. It needs no chat model until scans are
-  supported; then it calls the gateway with its lease.
+- **Calls:** the database, the parser, the embedding API and, to read pictures, the gateway with its
+  lease. A file without pictures needs no chat model.
 - **Reaches:** only the file or note version named by the job it holds.
 - **Two ways to run:** locally it runs all the time, waiting on the queue. On Azure it is a Container
   Apps job started by a queue message: it works through what is waiting, then exits, so it costs
@@ -274,14 +274,17 @@ The only service that reads model keys or connects to a model. It has two listen
   which one they use. Admins set the shared model. Adding or changing one checks the URL and tries
   the model before saving (section 8).
 - **Internal** (api and worker only): one chat call. The api sends the user's session, and the user's
-  chosen model is used; the worker sends its lease, and the job fixes the model.
-- **Keeps:** one queue per model, chat ahead of jobs.
+  chosen model is used; the worker sends its lease, and the job fixes the model: the one its owner had
+  chosen when the job was queued. If that model is deleted the job's calls are refused. The shared
+  model's limits count a job's calls as they count questions, and a job waits when they run out.
+- **Keeps:** one queue per model, chat ahead of jobs (section 8, calls).
 - **Never sees:** the content tables. It gets prompts as they pass through and stores none.
 
 ### parser
 
 - **Does:** takes file bytes, returns text for each unit (page, slide, section or block of lines) with
-  its location, and marks pages it could not read well.
+  its location, and marks pages it could not read well. It draws a picture of each PDF page that
+  needs one.
 - **Isolation:** no credentials, database or network route out; each file in a child process with
   time and memory limits.
 
@@ -467,7 +470,7 @@ take a JSON schema.
 
 | Setting | Meaning |
 |---|---|
-| Reads images | The model can read page images. Until vision is built it only records the choice |
+| Reads images | The model is sent pictures of pages and images, at upload and with questions |
 | Reasoning model | The model thinks before it answers: calls use `max_completion_tokens`, send no temperature, and get extra reply room (`reasoning_headroom_tokens`, never past the context size) |
 
 A wrong setting shows up as the model refusing the request, which is reported plainly. The gateway
@@ -498,10 +501,14 @@ have size and time limits. Upstream error bodies are not logged, because they ca
 
 - The adapter supports one format: OpenAI-compatible chat completions, with a JSON schema on every
   call that has one. The answering code validates what comes back and retries once.
-- Without vision, pages that need it are flagged and text pages still work.
+- A model that reads no images is never sent one: text pages still work (section 11).
 - Each endpoint has a concurrency limit, both set in the limits file: for a person's own model
-  (default 1) and for the shared one (default 4). Chat goes ahead of jobs. This assumes one
-  gateway replica.
+  (default 1) and for the shared one (default 4). This assumes one gateway replica.
+- Chat goes ahead of jobs: a job does not queue while a question waits, and jobs never hold the last
+  of several slots. On a person's own model with one slot, a waiting question ends the job's call,
+  and the job tries again later.
+- A call that was sent and not answered in time is told apart from one that never reached the model,
+  since it may be paid for.
 - A deleted endpoint makes its jobs fail visibly. An offline one makes them wait.
 
 ## 9. Data model
@@ -519,8 +526,11 @@ account
   +-- notebook
         +-- source                    one uploaded file
         |     +-- segment             text of one unit: page, slide, section or lines
+        |     +-- picture             a picture of one page, or the uploaded image
         |     +-- chunk               a searchable passage, with its vector
         |     +-- job                 processing of this file
+        +-- quiz                      its material, questions and citations; has a job
+        |     +-- attempt             the choice made for each question
         +-- note                      a title and its current version
         |     +-- note_version        the text as saved; has chunks and a job like a file
         +-- conversation
@@ -560,7 +570,8 @@ Answers draw on sources and notes.
 | `file_cleanup` | keys of stored files waiting to be deleted |
 | `link` | notebook, URL; each saved copy of it is a `source` |
 | `segment` | order in the file, location, how it was read (`text` or `flagged`), by which version, text |
-| `chunk` | a file or a note version, position, location, text, search index, vector, embedding model |
+| `chunk` | a file or a note version, position, location, text, kind (`text`, `transcription` or `description`), search index, vector, embedding model |
+| `picture` | file, unit, location, media type, size, state (`pending`, `read`, `unread`); the bytes are in the file store under its id |
 | `note`, `note_version` | title and current version; number, body, whether it is searchable, error |
 
 A file never changes after upload; refreshing a link adds another. A file's status goes `uploading` -> `queued` -> `processing` ->
@@ -581,7 +592,7 @@ removed after 30 days.
 |---|---|
 | `conversation` | notebook, title (the first question until renamed) |
 | `message` | number, role, outcome, body |
-| `citation` | answer, number, file or note version, title, location |
+| `citation` | answer, number, file or note version, title, location, picture when one is cited |
 
 - A notebook has any number of conversations.
 - A question is message `2n` and its answer `2n+1`.
@@ -596,19 +607,27 @@ removed after 30 days.
 
 | Table | Holds |
 |---|---|
-| `job` | file or note version, state, progress (parsed, chunks total, chunks embedded), failure and wait counts, next run time, lease, error |
+| `job` | file, note version or quiz, the model it was queued with, state, progress (parsed, chunks total, chunks embedded), failure and wait counts, next run time, lease, error |
 
 Section 10 describes the queue.
 
-Study tools have no tables yet. They are designed with build step 7.
+| Table | Holds |
+|---|---|
+| `quiz` | notebook, title, how many questions were asked for, status, error |
+| `quiz_material` | the files and notes it is made from |
+| `quiz_question` | number, text, options, which is right |
+| `quiz_citation` | as `citation`, for a question |
+| `quiz_attempt`, `quiz_response` | a sitting, and the option chosen for each question |
+
+Flashcards and study guides have no tables yet.
 
 ### Deletion
 
 | Deleted | Goes with it | Stays |
 |---|---|---|
-| File | stored file, pages, chunks, job | past answers; their citations lose the link |
-| Link (by deleting any copy of it) | every copy, as for a file | past answers; their citations lose the link |
-| Note | every version, chunks, jobs | past answers; their citations lose the link |
+| File | stored file, pages, chunks, pictures, job | past answers and quizzes; their citations lose the link |
+| Link (by deleting any copy of it) | every copy, as for a file | past answers and quizzes; their citations lose the link |
+| Note | every version, chunks, jobs | past answers and quizzes; their citations lose the link |
 | Notebook | everything in it | nothing |
 | Conversation | its questions, answers and citations | files |
 | Model | its key | answers; a job using it fails |
@@ -617,6 +636,9 @@ Study tools have no tables yet. They are designed with build step 7.
 Deleting from two places is not one step. The record is removed and the file's key is added to
 `file_cleanup` in one transaction; the stored file is deleted afterwards, and maintenance retries
 until it is gone. Only the api and maintenance can reach stored files for deletion.
+
+A picture's bytes are stored before its record is, so its key is added to `file_cleanup` first, not
+to be removed for an hour, and taken off by the transaction that records it.
 
 Claim text in a past answer may repeat facts from a deleted file. That is accepted.
 
@@ -645,11 +667,15 @@ changes go through database functions, each callable only by the role shown.
 | `create_note`, `save_note` | api | Write a note version and its job together |
 | `start_link`, `start_refresh`, `finish_link` | api | Open the upload for a link's copy; finish it, keeping nothing if the content is unchanged |
 | `delete_source`, `delete_note`, `delete_notebook` | api | Lock jobs before what they reach, then delete |
-| `claim_job()` | worker | A new random lease token for one eligible job, or nothing |
+| `claim_job(quiz)` | worker | A new random lease token for one eligible job, or nothing; only quizzes, or only the rest, when asked |
 | `renew_lease()` | worker | Extends by 2 minutes; called every 30 seconds |
 | `release_job(why)` | worker | `waiting`, `failed` or `shutdown`, below |
+| `release_until(at, seconds)` | worker | As `waiting`, and not due before the time a usage limit frees up, or a quiz's deadline if sooner |
 | `ingest_start`, `ingest_publish`, `ingest_fail` | worker | File or note version and job states, together |
-| `sweep()` | maintenance | Removes uploads with no activity for a while (a setting, default an hour), accounts deleted long enough ago, expired sessions, old usage records, replaced note versions and link copies no answer cites |
+| `create_quiz`, `delete_quiz` | api | Write a quiz, its material and its job together; delete it |
+| `quiz_state`, `quiz_asked`, `quiz_passages` | worker | Read the leased quiz: how far it has got, its saved questions, its material |
+| `quiz_save`, `quiz_publish` | worker | Save a part's draft or questions and how far it has got; finish the quiz and its job |
+| `sweep()` | maintenance | Removes uploads with no activity for a while (a setting, default an hour), accounts deleted long enough ago, expired sessions, old usage records, replaced note versions and link copies that no answer or quiz cites |
 | `waiting_jobs()` | maintenance | Jobs whose queue message may have been lost |
 
 **Claiming.** Eligible means queued and due, or running with an expired lease, for an enabled user
@@ -661,7 +687,8 @@ can take that lock, and nothing relies on an advisory lock, which any role could
 no retry. A parser that is busy or unreachable only makes the job wait. Otherwise a failed attempt counts toward 5 failures, after which the job and its source fail
 with "This file couldn't be processed. Try uploading it again." An expired lease (a stopped
 worker) counts as a failure. An offline dependency waits with backoff (5 s doubling to 5 minutes)
-and never fails the job. Shutdown requeues immediately and counts nothing.
+and never fails the job; a model call that was sent and timed out, or whose reply broke off, is a
+failed attempt. Shutdown requeues immediately and counts nothing.
 
 **Crashes.** Every worker write holds the job row, so a worker that lost its lease cannot commit.
 Jobs may repeat a model call, but not a saved result.
@@ -696,26 +723,47 @@ parse ----------------- worker -> parser
   after checks on the archive's size and entry count. Nothing is converted to PDF. Text inside images
   and charts is not read (SmartArt text is), and reading order may differ from what a person sees.
   Hidden slides are read and counted, so slide numbers match the file.
-- **Vision triggers (MVP):** under 50 characters, over 5% unreadable characters, or any page with a
-  figure. Transcriptions are labelled in the UI.
-- **Figures (MVP):** read at upload, after the file's text is already searchable. The calls count
-  against the user's shared-model limit and wait when it runs out.
+- **Pictures:** an uploaded PNG or JPEG is one. A PDF page gets one when it has little readable text,
+  an image over a set share of the page, or many drawn shapes; blank pages get none. The thresholds,
+  the size drawn and the most per file are limits. Pictures are drawn by a second child process,
+  after the text is read, with a time and size budget of its own: running out, or crashing, costs
+  only pictures. One that was wanted and not drawn is recorded as unread, and the file says how many
+  weren't read. Word and PowerPoint files have none yet: drawing
+  their pages needs a renderer that passes the dependency checks, and there is no fallback that
+  uses the pictures embedded in them.
+- **Reading pictures:** after the file's text is searchable the worker publishes it, then asks the
+  job's model for each picture's words and a description of the whole of it. The words become
+  passages that can be quoted. The description is searched, never quoted and never shown to a model
+  as text: what it finds is the picture itself. A transcription is not stored again when the page's own
+  text already holds every line of it. A job reads a few pictures and goes to the back of the queue, so one large file does
+  not keep others waiting.
+- **When reading fails:** a picture is given up only if the model refuses that request, gives an
+  unusable reply, or has run out of time on it several times. Until one picture of a file has been read, several
+  refusals in a row are held as a fault of the model and not of the pictures, a
+  limited number of times since each reply may be paid for, and several pictures
+  given up for time end the reading of that file. Anything else (the key, the address,
+  the model's name, credit, a limit, an outage) leaves it waiting, never fails the job, and is shown
+  on the file. With a model that reads no images the pictures are left unread; a file with no text at
+  all then fails, saying why. A picture left unread is not read later if the model changes: delete
+  the file and add it again.
 - **Large uploads (MVP):** the browser sends a file to the api in pieces, so that no one request
   has to finish within Azure's 240 seconds. The file never goes to the file store directly.
 - **Links:** the api has the `fetcher` bring what a URL points to and stores it through the upload
   path, so size, quota, jobs and citations are those of a file. A copy is saved, answers cite that
   copy, and it changes only when the user asks for a refresh, which saves a new copy. A new copy that
   cannot be read replaces nothing. Once the new
-  copy is ready it alone is searched; a copy a saved answer cites is kept. A web page is tokenized
+  copy's text is ready it alone is searched; a copy a saved answer or quiz cites is kept, with its
+  pictures. A web page is tokenized
   (`html5ever`, with no tree built and nothing run) in the parser's sandbox and cut at its headings,
-  like Markdown. Its images are not read. A link to a supported file is read as that file.
+  like Markdown. The images it shows are not read. A link to a supported file, an image included,
+  is read as that file.
 - **Chunks:** target 350 tokens, maximum 500, no overlap. Never cross a slide, and never split a
-  table row or equation. Neighbors are fetched at answer time. A chunk is embedded as its text alone, with the model's
+  table row or equation. Neighbors are fetched at answer time, from the file's own text only, not what was read from pictures. A chunk is embedded as its text alone, with the model's
   prefix.
 - **Local embedder:** nomic-embed-text-v1.5, 146 MB as Q8 GGUF, on llama.cpp. Baked into
   the image because the container has no internet. Use its `search_document:` and `search_query:`
   prefixes. Changing the embedding model requires re-indexing; changing the chat model does not.
-- **Until vision exists:** a flagged page keeps and indexes whatever text it has. A file with no text at all fails.
+- **Flagged pages** keep and index whatever text they have, besides their picture.
 - **Re-upload:** uploading a file again replaces a failed or cancelled copy of it. Any other
   duplicate in the same notebook is rejected.
 - **Limits:** 100 MB and 1,000 pages per file, plus a decompressed-size limit and a per-user quota
@@ -758,6 +806,12 @@ save, then show: answered | partial | not in your material
   | Every claim failed checking | "Couldn't produce an answer I could verify." | no, retryable |
   | No file or note is ready | An error saying so | no |
 
+- **Pictures:** a passage from a pictured page brings the picture, to a model that reads images,
+  within a count, size and context budget from the limits. The draft and the verifier are both shown
+  it. A citation of what a picture shows has no quote, and is accepted only for a picture the model
+  was shown; quotes are still checked against text word for word. Such a citation opens the picture,
+  as does one of words read from it, labelled so. A model that reads no images gets text alone, and
+  the answer names the pictures it was not shown.
 - **Search:** exact pgvector cosine search within the notebook, so no approximate index yet.
   Keyword terms are OR-joined, because requiring every word of a question loses good matches.
   Combine with reciprocal rank fusion, `sum(1 / (60 + rank))`.
@@ -800,16 +854,14 @@ save, then show: answered | partial | not in your material
 
 ## 13. Study tools
 
-Not in the first pass. Their data model is not designed yet.
-
-Quizzes are built first, with multiple choice questions only. A question whose file or note is later
-deleted or changed is kept and marked, as an answer's citation is.
+Quizzes are built, with multiple choice questions only. Flashcards and study guides are not, and
+their data model is not designed yet.
 
 These are fixed sequences run by the worker, not model-driven tool loops.
 
 | Job | Sequence |
 |---|---|
-| Quiz | Divide the count across sections, draft, check quotes, verify answer and that only one option is correct, deduplicate, top up once, save |
+| Quiz | Divide the count across the material, draft, check quotes, verify the answer and that only one option is correct, deduplicate, top up once, save |
 | Flashcards | Same, for front and back |
 | Study guide | Process every passage in scope into cited bullets, verify, order and merge by bullet id without new prose, report coverage, save |
 
@@ -818,6 +870,47 @@ Study items follow the same rules for derived content, including the label.
 Return fewer items rather than invent them. A request such as "quiz me on lectures 3-5" may use one
 model call to fill a validated `{kind, source_ids, count, focus}` form, which the UI shows before
 code enqueues the job. The model has no tools.
+
+### Quizzes
+
+The student ticks ready files and notes (all are ticked to begin with) and says how many questions.
+
+A quiz is made from the material's own words. What was read from pictures is left out: a description
+is never quoted, and the checking call below is shown no pictures to hold a transcription against. So
+a file that is only pictures, such as a scan, cannot yet be quizzed on.
+
+1. The questions are divided between the files and notes: at least one for each while there are
+   questions enough, the rest in proportion to their length. Each file or note's passages are cut into
+   consecutive parts, one per model call, 5 questions at most to a call. With fewer questions than
+   files and notes, neighbouring ones share a call, each with its share of the room. A part too long
+   for the call is thinned evenly across its length, not cut off at the end. All the parts of a quiz
+   together hold at most 60,000 tokens of passages.
+2. Each call drafts questions with 4 options, the right one, and quoted citations.
+3. Code drops a question with the wrong number of options, two options alike, or a quote that is not
+   in the passage it names. The options of the rest are shuffled.
+4. A second call answers each question from the same passages **without being told the key**, seeing
+   the options in the order the student will. A question is kept only if it finds the marked option
+   correct, no other, and shown by the cited passages.
+5. A question sharing 0.8 of its words with one already kept is dropped.
+6. Each part's draft is saved before it is checked, and its kept questions as soon as they are, with
+   how far the job has got, so a job that waits or stops resumes there and buys no draft twice. If
+   the material has changed meanwhile, the pass starts again. The database leaves out any citation whose file or note
+   has gone meanwhile, and any question left with none.
+7. If there are too few, steps 1 to 6 run once more for the rest.
+
+A quiz with no question fails and says why; one with fewer than asked for says so. A job that fails
+for good after some parts were saved finishes the quiz with those. An account has one quiz being made
+at a time, and one not made 6 hours after it was asked for is finished with what it has. The worker
+makes quizzes beside files and notes, not in line with them, so a long quiz holds up no upload.
+
+Each attempt is kept, one choice per question, never changed. The right option and the sources are
+sent to the browser only for a question the attempt has answered. A question stays when its file or
+note is deleted or its note is edited, and is marked. A note version a question cites is kept like one
+an answer cites. Deleting a quiz deletes its attempts.
+
+A job reads only the material of its own quiz, through a database function; it cannot read or write
+the quiz tables. If the shared model's limit runs out the job waits until the limit frees up. A model
+call that was sent and timed out counts as a failed attempt, since it may have been paid for.
 
 ## 14. HTTP routes
 
@@ -835,9 +928,10 @@ code enqueues the job. The model has no tools.
 | `POST /api/notebooks/{id}/links`, `POST /api/links/{id}/refresh` | api | Third pass |
 | `GET POST /api/notebooks/{id}/notes` | api | Second pass |
 | `GET PATCH DELETE /api/notes/{id}`, `GET .../versions/{version}` | api | Second pass |
-| `POST /api/notebooks/{id}/study-items` (returns 202) | api | MVP |
-| `POST /api/study-items/{id}/attempts` | api | MVP |
-| `GET /api/study-items/{id}/export.md` | api | MVP |
+| `GET POST /api/notebooks/{id}/quizzes` (returns 202) | api | Third pass |
+| `GET DELETE /api/quizzes/{id}`, `POST .../attempts` | api | Third pass |
+| `GET /api/attempts/{id}`, `POST .../answers` | api | Third pass |
+| `GET /api/quizzes/{id}/export.md` | api | MVP |
 
 Errors are `{code, message, retryable}`. An id belonging to another user returns 404, like an id
 that does not exist.
@@ -850,7 +944,7 @@ that does not exist.
 | Using another user's endpoint or local model | Owner lookup, pinned jobs, per-user private grants |
 | Probing the internal network through a model URL | Gateway address checks, pinned IP, no redirects |
 | Probing the internal network through a link | The same checks in the fetcher on every redirect hop, pinned IP, and a network that reaches no other service |
-| Instructions inside a document | No tools, fixed steps, validated output, verifier |
+| Instructions inside a document or a picture | No tools, fixed steps, validated output, verifier |
 | Data leaking through rendered output | No raw HTML or remote images, strict CSP (the build fails on inline scripts or styles), system fonts |
 | Malicious upload | Isolated parser, child-process limits, `nosniff` on downloads |
 
@@ -938,7 +1032,7 @@ CI also runs checks that need no judgement, and each fails the build (`.github/w
 | `jscpd` | Copied code, in Rust, TypeScript, Svelte and Python |
 | `cargo deny`, `npm audit` | Advisories, licences, banned crates (a second TLS stack), where crates come from |
 | `hadolint`, `trivy config`, `docker compose config`, `gitleaks` | Dockerfiles, container settings, Compose files, secrets in the history |
-| `cargo llvm-cov --fail-under-lines 85 --fail-under-functions 90` | At least 85% of the Rust lines and 90% of the functions are run by the cargo tests (unit, database and service tests). Left out: the start-up code in `src/bin`, which only runs as a process |
+| `cargo llvm-cov --fail-under-lines 85 --fail-under-functions 90` | At least 85% of the Rust lines and 90% of the functions are run by the cargo tests (unit, database and service tests). Nothing is left out, the start-up code in `src/bin` included |
 | `npm test` (in the test workflow) | At least 85% of the lines and 90% of the functions of `web/src` are run by the unit and component tests (Vitest) |
 | `cargo mutants --in-diff` (pull requests, except those of the first pass, whose whole codebase was new, and of the second) | Each changed line of Rust is altered a little, and the tests must fail. A test that passes either way proves nothing |
 
@@ -952,27 +1046,32 @@ own, with the PDFium library from `scripts/fetch-pdfium`), and walk through what
 in, add a model, add a PDF, ask, and try to reach someone else's data. The end-to-end
 tests still run the real containers.
 
+`tests/programs` runs every program in `src/bin` as a process, told everything through its
+environment as Compose does, and stops it with SIGTERM. A process that is killed writes no coverage,
+so these are the tests that count the start-up code.
+
 ### Frontend
 
-What checks the web code today: `svelte-check`, ESLint with the same size and complexity limits as
-Rust, Prettier, `knip`, `jscpd`, a build that fails on anything the CSP forbids, unit and component
-tests of `web/src` with a coverage floor (`web/tests`, Vitest), and one Playwright
-script (`tests/e2e/browser.py`). The script clicks through the screens in Chromium against the test
-stack, fails on any console error and checks that a notebook does not scroll sideways at 320px.
+The web code is checked by `svelte-check`, ESLint with the same size and complexity limits as Rust,
+Prettier, `knip`, `jscpd`, a build that fails on anything the CSP forbids, unit and component tests
+of `web/src` with a coverage floor (`web/tests`, Vitest), and browser tests (Playwright,
+`tests/e2e/browser.py`) against the test stack.
 
-The script stops at its first failure and does not try what goes wrong. Decided, to be built before
-quizzes:
+The browser tests are split by screen (`tests/e2e/screens`), each test with cookies of its own, and
+all of them run even when one fails. Any console error fails a test, apart from the browser's own
+note of a request that a test failed on purpose.
 
-- **Browser tests** split by screen, including what the test stack does not produce on its own,
-  faked in Playwright: a failed upload, an answer stream that breaks midway, a reply that arrives
-  after the user has moved on.
-- **Accessibility:** an axe scan of each screen.
-- **Phone layout:** on every screen, no sideways scroll at 320px and touch targets of at least 44px.
-- **Browsers:** Chromium, Firefox and WebKit.
+- **Failures** the test stack does not produce are faked in Playwright: a failed upload, an answer
+  stream that breaks off midway, a reply that arrives after the user has moved on.
+- **Accessibility:** axe scans each screen, in the light and dark colours and at both sizes. No rule
+  is turned off. The scanner's version is pinned by `tests/e2e/package-lock.json`.
+- **Phone layout:** on every screen, no sideways scroll at 320px, and every link, button and field
+  is at least 44px each way, links in running text included.
+- **Browsers:** Chromium, Firefox and WebKit, one CI job each.
 
-Screenshots are not compared.
+Screenshots are kept when a test fails; they are not compared.
 
-The Rust floor also loses its exception: the start-up code in `src/bin` will count towards it.
+The Rust floor has no exception either: the start-up code in `src/bin` counts towards it.
 
 ## 18. Build order
 
@@ -1025,8 +1124,8 @@ To verify on Azure:
 
 For the MVP:
 
-- **Figures.** What counts as one, and how the UI shows a file that is searchable while its figures
-  are still being read.
+- **Figures.** Whether the thresholds for a pictured page suit real course material, and how the UI
+  shows a file that is searchable while its pictures are still being read.
 
 ## References
 

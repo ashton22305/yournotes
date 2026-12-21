@@ -125,6 +125,12 @@ impl Blobs {
         Account::check(&r, &[])
     }
 
+    /// A small file, stored in one piece.
+    pub async fn put(&self, name: &str, data: Bytes) -> Result<()> {
+        self.put_block(name, 0, data).await?;
+        self.commit(name, 1).await
+    }
+
     pub async fn get(&self, name: &str) -> Result<reqwest::Response> {
         let url = join(&self.base, &[&self.container, name], &[])?;
         let r = self.account.call(Method::GET, url, "", Bytes::new()).await?;

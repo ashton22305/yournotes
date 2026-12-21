@@ -5,10 +5,38 @@ use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::time::Duration;
 
+/// What the gateway says of a call that failed, where the caller acts on which way it did. A
+/// refusal of the request or an unusable reply is about this request; a call that timed out was
+/// sent and may be paid for.
+pub const REFUSED: &str = "The model refused the request.";
+pub const UNREADABLE_REPLY: &str = "The model's reply couldn't be read.";
+pub const REPLY_TOO_LARGE: &str = "The model's reply was too large.";
+pub const TIMED_OUT: &str = "The model took too long to answer. Try again shortly.";
+/// What it says of a job's call that was dropped, or not yet made, so that others go first.
+pub const GAVE_WAY: &str = "The model is answering something else first.";
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    /// Pictures that go with the text, for a model that reads images.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Image>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Image {
+    /// Said before the picture, so the text can name it.
+    pub label: String,
+    pub media_type: String,
+    /// The file, in base64.
+    pub data: String,
+}
+
+impl ChatMessage {
+    pub fn new(role: &str, content: impl Into<String>) -> Self {
+        Self { role: role.into(), content: content.into(), images: vec![] }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -24,14 +52,19 @@ pub struct ChatRequest {
 impl ChatRequest {
     pub fn new(system: &str, user: String, max_tokens: u32, schema: Option<serde_json::Value>) -> Self {
         Self {
-            messages: vec![
-                ChatMessage { role: "system".into(), content: system.into() },
-                ChatMessage { role: "user".into(), content: user },
-            ],
+            messages: vec![ChatMessage::new("system", system), ChatMessage::new("user", user)],
             max_tokens,
             temperature: 0.0,
             schema,
         }
+    }
+
+    /// The pictures go with what the user says.
+    pub fn with_images(mut self, images: Vec<Image>) -> Self {
+        if let Some(last) = self.messages.last_mut() {
+            last.images = images;
+        }
+        self
     }
 }
 

@@ -3,8 +3,9 @@
 
 use crate::error::{Error, Result};
 use crate::location::{Location, Unit};
-use crate::parsing::Parsed;
+use crate::parsing::{Parsed, Picture};
 use crate::services::office::{self, OfficeLimits};
+use crate::services::render::{self, PictureRules};
 use crate::{media, units};
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::routing::post;
@@ -13,9 +14,9 @@ use bytes::Bytes;
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// When a page is flagged as possibly holding more than its text.
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -35,6 +36,7 @@ pub struct Rules {
     pub office: OfficeLimits,
     pub max_heading_chars: usize,
     pub max_tag_bytes: usize,
+    pub pictures: PictureRules,
 }
 
 impl Rules {
@@ -45,6 +47,8 @@ impl Rules {
 
 pub struct Parser {
     pub timeout: Duration,
+    /// For drawing a file's pictures, after its text is read.
+    pub draw_timeout: Duration,
     pub memory_mb: u64,
     pub rules: Rules,
     pub max_file_bytes: usize,
@@ -70,14 +74,20 @@ fn child_args(app: &Parser, media_type: &str) -> Result<Vec<String>> {
     Ok(vec!["child".to_owned(), media_type.to_owned(), rules])
 }
 
+fn draw_args(app: &Parser, pages: &[u32]) -> Result<Vec<String>> {
+    let rules = serde_json::to_string(&app.rules.pictures).map_err(Error::internal)?;
+    let pages = serde_json::to_string(pages).map_err(Error::internal)?;
+    Ok(vec!["draw".to_owned(), rules, pages])
+}
+
 /// Runs this program in child mode, under an address-space limit set by prlimit.
-fn spawn_child(app: &Parser, media_type: &str) -> Result<tokio::process::Child> {
+fn spawn_child(app: &Parser, args: Vec<String>) -> Result<tokio::process::Child> {
     let own = std::env::current_exe().map_err(Error::internal)?;
     tokio::process::Command::new("prlimit")
         .arg(format!("--as={}", app.memory_mb * 1024 * 1024))
         .arg("--")
         .arg(own)
-        .args(child_args(app, media_type)?)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -93,6 +103,46 @@ async fn feed(mut child: tokio::process::Child, file: &[u8]) -> Result<std::proc
     stdin.write_all(file).await.map_err(Error::internal)?;
     drop(stdin);
     child.wait_with_output().await.map_err(Error::internal)
+}
+
+/// What the child wrote in the time it had, however it ended.
+async fn written(mut child: tokio::process::Child, file: &[u8], within: Duration, most: u64) -> Vec<u8> {
+    let mut out = vec![];
+    let run = async {
+        let mut stdin = child.stdin.take()?;
+        stdin.write_all(file).await.ok()?;
+        drop(stdin);
+        child.stdout.take()?.take(most).read_to_end(&mut out).await.ok()
+    };
+    tokio::time::timeout(within, run).await.ok();
+    out
+}
+
+/// Puts each drawn picture in its place. A line cut short is not one.
+fn fill(parsed: &mut Parsed, lines: &[u8]) {
+    for line in lines.split(|&b| b == b'\n') {
+        let Ok(drawn) = serde_json::from_slice::<Picture>(line) else { continue };
+        let place = parsed.pictures.iter_mut().find(|p| p.unit == drawn.unit && p.data.is_empty());
+        if let Some(place) = place {
+            *place = drawn;
+        }
+    }
+}
+
+/// Draws the pictures a file's text asks for. Nothing here fails the file: a picture that isn't
+/// drawn, for want of time or because the drawing crashed, is left without data.
+async fn draw_pictures(app: &Parser, file: &[u8], parsed: &mut Parsed) {
+    let pages: Vec<u32> = parsed.pictures.iter().filter(|p| p.data.is_empty()).map(|p| p.unit).collect();
+    if pages.is_empty() {
+        return;
+    }
+    let Ok(child) = draw_args(app, &pages).and_then(|args| spawn_child(app, args)) else {
+        return;
+    };
+    // The child keeps to the limit itself; the rest is for the JSON around each picture.
+    let most = app.rules.pictures.max_total_bytes * 2;
+    let lines = written(child, file, app.draw_timeout, most).await;
+    fill(parsed, &lines);
 }
 
 fn answer_of(output: &std::process::Output) -> Result<Parsed> {
@@ -114,11 +164,13 @@ struct Kind {
 
 async fn parse(State(app): State<Arc<Parser>>, Query(kind): Query<Kind>, file: Bytes) -> Result<Json<Parsed>> {
     let _slot = app.slot.acquire().await.map_err(Error::internal)?;
-    let child = spawn_child(&app, &kind.media_type)?;
+    let child = spawn_child(&app, child_args(&app, &kind.media_type)?)?;
     let output = tokio::time::timeout(app.timeout, feed(child, &file))
         .await
         .map_err(|_| file_failed("parsing took too long"))??;
-    Ok(Json(answer_of(&output)?))
+    let mut parsed = answer_of(&output)?;
+    draw_pictures(&app, &file, &mut parsed).await;
+    Ok(Json(parsed))
 }
 
 /// Text and Markdown: UTF-8 cut into units.
@@ -129,7 +181,7 @@ fn read_text(media_type: &str, bytes: &[u8], rules: &Rules) -> std::result::Resu
     } else {
         units::plain(&text, rules.text_unit_lines)
     };
-    Ok(Parsed { producer: "text".into(), units, media_type: None })
+    Ok(Parsed { producer: "text".into(), units, media_type: None, pictures: vec![] })
 }
 
 fn within_text(parsed: Parsed, max_text_bytes: u64) -> std::result::Result<Parsed, String> {
@@ -144,7 +196,8 @@ fn within_text(parsed: Parsed, max_text_bytes: u64) -> std::result::Result<Parse
 pub fn read(media_type: &str, bytes: &[u8], rules: &Rules) -> std::result::Result<Parsed, String> {
     let (media_type, charset) = media::split_charset(media_type);
     let parsed = match media_type {
-        media::PDF => return read_pdf(bytes, rules.max_pages, rules.max_text_bytes, rules.flags),
+        media::PDF => return read_pdf(bytes, rules),
+        media::PNG | media::JPEG => read_image(media_type, bytes, &rules.pictures)?,
         media::TEXT | media::MARKDOWN => read_text(media_type, bytes, rules)?,
         media::HTML => crate::html::read(bytes, charset, rules.page_caps())?,
         office_type if media::is_office(office_type) => {
@@ -155,18 +208,33 @@ pub fn read(media_type: &str, bytes: &[u8], rules: &Rules) -> std::result::Resul
     within_text(parsed, rules.max_text_bytes)
 }
 
+/// An image has no text of its own: it is one page, which is its picture.
+fn read_image(media_type: &str, bytes: &[u8], rules: &PictureRules) -> std::result::Result<Parsed, String> {
+    let pictures = vec![render::uploaded(media_type, bytes, rules)?];
+    let unit = Unit { location: Location::Page { page: 1 }, text: String::new(), flagged: true };
+    Ok(Parsed { producer: "image".into(), units: vec![unit], media_type: None, pictures })
+}
+
 const FAILED: &str = "This file couldn't be processed. Try uploading it again.";
 const UNREADABLE: &str = "This PDF couldn't be opened. It may be damaged or password-protected.";
 
 /// The PDFium library, which the child cannot work without: its failure is reported as a failed file.
-fn bind() -> std::result::Result<Pdfium, String> {
-    let dir = std::env::var("PDFIUM_DIR").unwrap_or_else(|_| "/usr/local/lib".into());
-    let library = Pdfium::pdfium_platform_library_name_at_path(&dir);
-    let bindings = Pdfium::bind_to_library(library).map_err(|_| FAILED.to_owned())?;
-    Ok(Pdfium::new(bindings))
+/// It can be bound only once in a process.
+fn bind() -> std::result::Result<&'static Pdfium, String> {
+    static PDFIUM: OnceLock<Option<Pdfium>> = OnceLock::new();
+    let load = || {
+        let dir = std::env::var("PDFIUM_DIR").unwrap_or_else(|_| "/usr/local/lib".into());
+        let library = Pdfium::pdfium_platform_library_name_at_path(&dir);
+        Pdfium::bind_to_library(library).ok().map(Pdfium::new)
+    };
+    PDFIUM.get_or_init(load).as_ref().ok_or_else(|| FAILED.to_owned())
 }
 
-fn has_large_image(page: &PdfPage, image_percent: f32) -> bool {
+pub(super) fn open(bytes: &[u8]) -> std::result::Result<PdfDocument<'_>, String> {
+    bind()?.load_pdf_from_byte_slice(bytes, None).map_err(|_| UNREADABLE.to_owned())
+}
+
+pub(super) fn has_large_image(page: &PdfPage, image_percent: f32) -> bool {
     let area = page.width().value * page.height().value;
     let large = |object: &PdfPageObject| {
         let bounds = object.bounds();
@@ -186,28 +254,46 @@ fn read_page(number: u32, page: &PdfPage, flags: Flags) -> Unit {
     Unit { location: Location::Page { page: number }, text, flagged }
 }
 
+/// A page is pictured when its text does not say all it holds. A blank page has nothing to say.
+fn wants_picture(page: &PdfPage, unit: &Unit, rules: &PictureRules) -> bool {
+    !page.objects().is_empty() && (unit.flagged || render::is_visual(page, rules))
+}
+
+/// What has been read of a PDF so far.
+#[derive(Default)]
+struct PagesRead {
+    units: Vec<Unit>,
+    pictures: Vec<Picture>,
+    text_bytes: u64,
+}
+
+impl PagesRead {
+    fn add(&mut self, number: u32, page: &PdfPage, rules: &Rules) -> std::result::Result<(), String> {
+        let unit = read_page(number, page, rules.flags);
+        self.text_bytes += unit.text.len() as u64;
+        if self.text_bytes > rules.max_text_bytes {
+            return Err("This PDF holds too much text.".to_owned());
+        }
+        if wants_picture(page, &unit, &rules.pictures) {
+            self.pictures.push(render::wanted(number));
+        }
+        self.units.push(unit);
+        Ok(())
+    }
+}
+
 /// Runs in the child. `Err` is a reason about the file, in a student's words.
-pub fn read_pdf(
-    bytes: &[u8],
-    max_pages: u32,
-    max_text_bytes: u64,
-    flags: Flags,
-) -> std::result::Result<Parsed, String> {
-    let pdfium = bind()?;
-    let document = pdfium.load_pdf_from_byte_slice(bytes, None).map_err(|_| UNREADABLE.to_owned())?;
+pub fn read_pdf(bytes: &[u8], rules: &Rules) -> std::result::Result<Parsed, String> {
+    let document = open(bytes)?;
+    let max_pages = rules.max_pages;
     if document.pages().len() as u32 > max_pages {
         return Err(format!("This PDF has more than {max_pages} pages."));
     }
-    let (mut units, mut total) = (vec![], 0u64);
+    let mut read = PagesRead::default();
     for (number, page) in (1..).zip(document.pages().iter()) {
-        let page = read_page(number, &page, flags);
-        total += page.text.len() as u64;
-        if total > max_text_bytes {
-            return Err("This PDF holds too much text.".to_owned());
-        }
-        units.push(page);
+        read.add(number, &page, rules)?;
     }
-    Ok(Parsed { producer: "pdfium".into(), units, media_type: None })
+    Ok(Parsed { producer: "pdfium".into(), units: read.units, media_type: None, pictures: read.pictures })
 }
 
 #[cfg(test)]
@@ -230,11 +316,21 @@ mod tests {
             office: OfficeLimits { max_entries: 9, max_unpacked_bytes: 900, max_ratio: 50 },
             max_heading_chars: 8,
             max_tag_bytes: 600,
+            pictures: PictureRules {
+                image_percent: 5.0,
+                min_shapes: 25,
+                side_px: 100,
+                jpeg_quality: 80,
+                max_per_file: 2,
+                max_image_side_px: 30,
+                max_total_bytes: 1000,
+            },
         }
     }
 
     fn parser() -> Parser {
         Parser {
+            draw_timeout: Duration::from_secs(1),
             timeout: Duration::from_secs(1),
             memory_mb: 64,
             rules: rules(),
@@ -261,8 +357,9 @@ mod tests {
         let refused = |kind: &str, bytes: &[u8]| read(kind, bytes, &rules()).err().unwrap();
         assert!(refused(media::TEXT, b"a\0b").contains("isn't plain text"));
         assert!(refused(media::TEXT, b"much too long a text").contains("too much text"));
-        assert!(refused("image/png", b"x").contains("can't be read"));
+        assert!(refused("image/gif", b"x").contains("can't be read"));
         assert!(refused(media::ZIP, b"x").contains("isn't a Word"));
+        assert!(refused(media::PNG, b"x").contains("image couldn't be opened"));
     }
 
     #[test]
@@ -278,6 +375,7 @@ mod tests {
             producer: "p".into(),
             units: Vec::new(),
             media_type: None,
+            pictures: Vec::new(),
         }))
         .unwrap();
         assert_eq!(answer_of(&output(0, &good)).unwrap().producer, "p");
@@ -296,8 +394,29 @@ mod tests {
 
     #[tokio::test]
     async fn the_child_starts_under_a_memory_limit() {
-        let mut child = spawn_child(&parser(), media::PDF).unwrap();
+        let mut child = spawn_child(&parser(), vec!["child".to_owned()]).unwrap();
         assert!(child.stdin.take().is_some());
         child.kill().await.unwrap();
+    }
+
+    fn sh(script: &str) -> tokio::process::Child {
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", script]).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true);
+        command.spawn().unwrap()
+    }
+
+    #[tokio::test]
+    async fn what_was_drawn_before_a_crash_or_the_end_of_the_time_is_kept() {
+        let line = r#"{"unit":2,"media_type":"image/jpeg","data":"AAAA"}"#;
+        let crash = format!("cat >/dev/null; printf '%s\\n{{\"unit\":3,\"med' '{line}'; exit 139");
+        let slow = format!("cat >/dev/null; printf '%s\\n' '{line}'; exec sleep 30");
+        for script in [crash, slow] {
+            let lines = written(sh(&script), b"file", Duration::from_millis(500), 1000).await;
+            let pictures = vec![render::wanted(2), render::wanted(3)];
+            let mut parsed = Parsed { producer: "p".into(), units: vec![], media_type: None, pictures };
+            fill(&mut parsed, &lines);
+            let data: Vec<&str> = parsed.pictures.iter().map(|p| p.data.as_str()).collect();
+            assert_eq!(data, ["AAAA", ""], "{script}");
+        }
     }
 }

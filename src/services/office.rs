@@ -263,7 +263,7 @@ pub fn read(
         DocumentFormat::Pptx | DocumentFormat::Ppt => presentation(&document),
         _ => word(&document.to_ir(), max_heading_chars),
     };
-    Ok(Parsed { producer: "office_oxide".into(), units, media_type: Some(media_type(format).into()) })
+    Ok(Parsed { producer: "office_oxide".into(), units, media_type: Some(media_type(format).into()), pictures: vec![] })
 }
 
 #[cfg(test)]

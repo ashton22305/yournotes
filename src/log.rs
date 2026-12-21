@@ -78,3 +78,19 @@ pub fn info(event: &str, fields: Value) {
 pub fn error(event: &str, fields: Value) {
     write("error", event, fields);
 }
+
+/// What a job is about, under the name of its kind (`file_id`, ...), and the job.
+pub fn job(
+    event: &str,
+    about: impl Into<(&'static str, uuid::Uuid)>,
+    job: uuid::Uuid,
+    code: Option<crate::error::Code>,
+) {
+    let (name, id) = about.into();
+    info(event, serde_json::json!({name: id, "job_id": job, "error_code": code}));
+}
+
+pub fn job_error(about: impl Into<(&'static str, uuid::Uuid)>, detail: &str) {
+    let (name, id) = about.into();
+    error("job_error", serde_json::json!({name: id, "detail": detail}));
+}

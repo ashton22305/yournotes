@@ -71,12 +71,16 @@ describe('api', () => {
 describe('ask', () => {
   it('reports progress and returns the result, however the stream is cut', async () => {
     const whole = event('progress', { stage: 'reading', count: 3 }) + event('result', { messages: [{ id: 'm' }] });
-    server({ [ASK]: () => stream(whole.slice(0, 7), whole.slice(7, 60), 'ignored\n\n', whole.slice(60)) });
-    const seen: Stage[] = [];
-    await ask('c', 'why?', (p) => seen.push(p)).catch(() => []);
-    server({ [ASK]: () => stream(whole.slice(0, 9), whole.slice(9)) });
-    expect(await ask('c', 'why?', (p) => seen.push(p))).toEqual([{ id: 'm' }]);
-    expect(seen).toContainEqual({ stage: 'reading', count: 3 });
+    const cut = whole.indexOf('event: result');
+    for (const chunks of [
+      [whole.slice(0, 7), whole.slice(7, cut), 'ignored\n\n', whole.slice(cut)],
+      [whole.slice(0, 9), whole.slice(9)],
+    ]) {
+      server({ [ASK]: () => stream(...chunks) });
+      const seen: Stage[] = [];
+      expect(await ask('c', 'why?', (p) => seen.push(p))).toEqual([{ id: 'm' }]);
+      expect(seen).toEqual([{ stage: 'reading', count: 3 }]);
+    }
   });
 
   it('throws what the stream reports, and says when it drops', async () => {

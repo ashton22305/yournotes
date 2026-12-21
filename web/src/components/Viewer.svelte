@@ -53,6 +53,7 @@
 </script>
 
 {#if error}
+  <h1>Text</h1>
   <p class="error" role="alert">{error}</p>
 {:else if shown}
   <h1>{shown.title}</h1>

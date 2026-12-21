@@ -25,6 +25,7 @@ describe('the list of notebooks', () => {
     render(Notebooks);
     await press('Rename');
     await press('Delete');
+    expect(s.sent('PATCH /api/notebooks/n')).toHaveLength(0);
     expect(s.sent('DELETE /api/notebooks/n')).toHaveLength(0);
   });
 
@@ -35,8 +36,11 @@ describe('the list of notebooks', () => {
     await shown('No notebooks yet.');
     await type('Name', 'Physics');
     await press('New notebook');
+    await press('New notebook');
     await vi.waitFor(() => expect(assign).toHaveBeenCalledWith('/notebook?id=new'));
+    expect(s.sent('POST /api/notebooks')).toHaveLength(1);
     s.routes['POST /api/notebooks'] = refusal('Too many.');
+    window.dispatchEvent(new Event('pageshow'));
     await press('New notebook');
     await shown('Too many.');
   });

@@ -1,5 +1,6 @@
 // The notes of one notebook, and the one being written.
 import { api, message, type Note } from './api';
+import { latest } from './latest';
 
 type Draft = { id: string | null; title: string; body: string };
 
@@ -10,6 +11,8 @@ export class Notes {
   saveError = $state('');
   saving = $state(false);
   #saved = $state({ title: '', body: '' });
+  /** Counts what was last asked to be opened, so an overtaken reply is ignored. */
+  #asked = 0;
   dirty = $derived(
     this.draft !== null && (this.draft.title !== this.#saved.title || this.draft.body !== this.#saved.body),
   );
@@ -18,9 +21,10 @@ export class Notes {
 
   constructor(private readonly notebook: string) {}
 
-  load = async () => {
-    this.list = await api('GET', `/api/notebooks/${this.notebook}/notes`);
-  };
+  load = latest(
+    () => api<Note[]>('GET', `/api/notebooks/${this.notebook}/notes`),
+    (found) => (this.list = found),
+  );
 
   async #run(error: 'listError' | 'saveError', work: () => Promise<unknown>) {
     this[error] = '';
@@ -43,18 +47,28 @@ export class Notes {
   }
 
   create() {
+    this.#asked++;
     if (this.#mayLeave()) this.#start({ id: null, title: '', body: '' });
   }
 
   async open(id: string) {
+    const mine = ++this.#asked;
     if (id === this.draft?.id || !this.#mayLeave()) return;
-    await this.#run('listError', async () => {
+    const left = JSON.stringify(this.draft);
+    this.listError = '';
+    try {
       const note = await api<Note>('GET', `/api/notes/${id}`);
+      if (mine !== this.#asked) return;
+      // Typing may have gone on since the question was answered: ask again before losing it.
+      if (JSON.stringify(this.draft) !== left && !this.#mayLeave()) return;
       this.#start({ id, title: note.title, body: note.body ?? '' });
-    });
+    } catch (e) {
+      if (mine === this.#asked) this.listError = message(e);
+    }
   }
 
   close() {
+    this.#asked++;
     if (this.#mayLeave()) this.draft = null;
   }
 

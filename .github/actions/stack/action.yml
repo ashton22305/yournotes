@@ -1,0 +1,46 @@
+# The test stack, built and running. The jobs that use it check the repository out first.
+name: test stack
+description: Builds the images, from the cache where it can, and starts the test stack.
+inputs:
+  save-cache:
+    description: Whether this job saves the layers for later runs. Only one job of a run should.
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    # In .env, so that the tests' own `docker compose` calls see the same files.
+    - run: echo COMPOSE_FILE=compose.yaml:compose.override.yaml:deploy/compose.ci.yaml > .env
+      shell: bash
+    - uses: docker/setup-buildx-action@v3
+    # Built apart from `up`, to keep the layers between runs; the compiled dependencies most of all.
+    # The test provider and the parser build from the same compiled stage as the services, so they
+    # read the services' cache. Only main saves: every branch can read what main saved, and a copy
+    # for each pull request would push main's out of the repository's 10 GB.
+    - uses: docker/bake-action@v6
+      with:
+        source: .
+        files: |
+          compose.yaml
+          compose.override.yaml
+          deploy/compose.ci.yaml
+        targets: migrate,parser,fetcher,fake,web
+        load: true
+        set: |
+          migrate.cache-from=type=gha,scope=service
+          fake.cache-from=type=gha,scope=service
+          parser.cache-from=type=gha,scope=service
+          fetcher.cache-from=type=gha,scope=service
+          web.cache-from=type=gha,scope=web
+          ${{ inputs.save-cache == 'true' && github.ref == 'refs/heads/main' && 'migrate.cache-to=type=gha,scope=service,mode=max' || '' }}
+          ${{ inputs.save-cache == 'true' && github.ref == 'refs/heads/main' && 'web.cache-to=type=gha,scope=web,mode=max' || '' }}
+    - run: docker compose up -d
+      shell: bash
+    - name: wait for the proxy
+      shell: bash
+      run: |
+        # The port answers before the proxy has its certificate, so a TLS error is not final either.
+        for i in $(seq 60); do
+          curl -ksf https://localhost:8443/signin >/dev/null && exit 0
+          sleep 2
+        done
+        exit 1

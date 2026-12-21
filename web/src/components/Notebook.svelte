@@ -12,6 +12,7 @@
     type SourceFile,
     type Stage,
   } from '../lib/api';
+  import { latest } from '../lib/latest';
   import { Notes } from '../lib/notes.svelte';
   import Answer from './Answer.svelte';
   import LinkForm from './LinkForm.svelte';
@@ -19,10 +20,14 @@
   import { isOffice, OFFICE_FACT } from '../lib/office';
   import NoteEditor from './NoteEditor.svelte';
   import NoteList from './NoteList.svelte';
+  import { Quizzes } from '../lib/quizzes.svelte';
+  import QuizList from './QuizList.svelte';
+  import QuizPanel from './QuizPanel.svelte';
 
   const id = new URLSearchParams(location.search).get('id') ?? '';
   const notes = new Notes(id);
-  const FILE_TYPES = '.pdf,.docx,.doc,.pptx,.ppt,.txt,.md,.markdown';
+  const quizzes = new Quizzes(id);
+  const FILE_TYPES = '.pdf,.docx,.doc,.pptx,.ppt,.png,.jpg,.jpeg,.txt,.md,.markdown';
 
   let notebook = $state<Notebook | null>(null);
   let files = $state<SourceFile[]>([]);
@@ -37,24 +42,35 @@
   let askError = $state<ApiError | null>(null);
   let pageError = $state('');
   let uploading = $state<string[]>([]);
-  let pollSeconds = $state<number | null>(null);
+  /** The few numbers that come from the configuration. */
+  type Settings = { file_poll_seconds: number; quiz_questions: { default: number; max: number } };
+  let settings = $state<Settings | null>(null);
+  const readyFiles = $derived(files.filter((f) => f.status === 'ready'));
+  const readyNotes = $derived(notes.list.filter((n) => n.status === 'ready'));
   /** A question asked before the conversations are in would be put in one of its own, then lost. */
   let loaded = $state(false);
+  /** The chosen conversation's messages are on their way. */
+  let opening = $state(false);
+  let opened = 0;
 
   const states = { uploading: 'Uploading', queued: 'Waiting', processing: 'Reading', ready: 'Ready', failed: '' };
-  const busy = $derived(notes.processing || files.some((f) => f.status === 'queued' || f.status === 'processing'));
+  // A ready file may still have pictures to read, and its notice changes as they are.
+  const unsettled = (f: SourceFile) => f.status === 'queued' || f.status === 'processing' || !!f.pictures_pending;
+  const reading = $derived(files.some(unsettled));
+  const busy = $derived(reading || notes.processing || quizzes.processing);
   /** An older copy of a link goes on being searched while a newer one is read. */
   const searchable = (f: SourceFile) => f.status === 'ready' || !!f.link?.searchable;
   const ready = $derived(notes.ready || files.some(searchable));
 
-  async function loadFiles() {
-    files = await api('GET', `/api/notebooks/${id}/sources`);
-  }
+  const loadFiles = latest(
+    () => api<SourceFile[]>('GET', `/api/notebooks/${id}/sources`),
+    (found) => (files = found),
+  );
   async function load() {
     try {
-      pollSeconds = (await api<{ file_poll_seconds: number }>('GET', '/api/settings')).file_poll_seconds;
+      settings = await api('GET', '/api/settings');
       notebook = await api('GET', `/api/notebooks/${id}`);
-      await Promise.all([loadFiles(), notes.load()]);
+      await Promise.all([loadFiles(), notes.load(), quizzes.load()]);
       conversations = await api('GET', `/api/notebooks/${id}/conversations`);
       const models = await api<Models>('GET', '/api/endpoints');
       usable = models.choice === 'shared' ? models.shared !== null : models.choice !== null;
@@ -65,17 +81,27 @@
     }
   }
   async function open(conversation: string | null) {
+    const mine = ++opened;
     current = conversation;
     askError = null;
-    messages = conversation ? await api('GET', `/api/conversations/${conversation}/messages`) : [];
+    messages = [];
+    opening = !!conversation;
+    if (!conversation) return;
+    try {
+      const found = await api<Message[]>('GET', `/api/conversations/${conversation}/messages`);
+      if (mine === opened) messages = found;
+    } catch (e) {
+      if (mine === opened) askError = new ApiError('internal', message(e));
+    }
+    if (mine === opened) opening = false;
   }
 
-  // While any file or note is being processed, look again every few seconds.
+  // While any file, note or quiz is being processed, look again every few seconds.
   $effect(() => {
-    if (!busy || pollSeconds === null) return;
+    if (!busy || !settings) return;
     const timer = setInterval(() => {
-      void Promise.all([loadFiles(), notes.load()]).catch(() => {});
-    }, pollSeconds * 1000);
+      void Promise.all([loadFiles(), notes.load(), quizzes.load()]).catch(() => {});
+    }, settings.file_poll_seconds * 1000);
     return () => clearInterval(timer);
   });
 
@@ -121,14 +147,17 @@
   }
 
   async function removeConversation() {
-    if (!current || !confirm('Delete this conversation?')) return;
+    const doomed = current;
+    if (!doomed || working || !confirm('Delete this conversation?')) return;
+    working = 'Deleting';
     try {
-      await api('DELETE', `/api/conversations/${current}`);
-      conversations = conversations.filter((c) => c.id !== current);
+      await api('DELETE', `/api/conversations/${doomed}`);
+      conversations = conversations.filter((c) => c.id !== doomed);
       await open(conversations[0]?.id ?? null);
     } catch (e) {
       askError = e as ApiError;
     }
+    working = '';
   }
 
   function progressText(p: Stage): string {
@@ -148,30 +177,46 @@
 
   async function submit(event?: Event) {
     event?.preventDefault();
-    if (!loaded || !question.trim() || working || !ready) return;
+    if (!loaded || opening || !question.trim() || working || !ready) return;
     askError = null;
     working = 'Searching your files';
+    const sent = question;
     try {
-      const saved = await ask(await conversationToAsk(), question, (p: Stage) => (working = progressText(p)));
+      const saved = await ask(await conversationToAsk(), sent, (p: Stage) => (working = progressText(p)));
       messages = [...messages, ...saved];
-      question = '';
-      conversations = await api('GET', `/api/notebooks/${id}/conversations`);
+      // A follow-up typed while the answer was on its way stays.
+      if (question === sent) question = '';
+      // Only the titles: the answer is in, so failing here is not a failure to ask.
+      conversations = await api<Conversation[]>('GET', `/api/notebooks/${id}/conversations`).catch(() => conversations);
     } catch (e) {
       askError = e instanceof ApiError ? e : new ApiError('internal', message(e));
     }
     working = '';
   }
+  /** One thing at a time on the right: a note, a quiz or the conversation. */
+  function leaveNote(): boolean {
+    notes.close();
+    if (notes.draft) return false;
+    tab = 'conversation';
+    return true;
+  }
+  function noteOpened() {
+    quizzes.close();
+    tab = 'conversation';
+  }
+  const shown = $derived(notes.draft ? 'Note' : quizzes.view ? 'Quiz' : 'Conversation');
   void load();
 </script>
 
 {#if pageError}
+  <h1>Notebook</h1>
   <p class="error" role="alert">{pageError}</p>
 {:else if notebook}
   <h1>{notebook.name}</h1>
   <div class="tabs row">
     <button aria-pressed={tab === 'files'} onclick={() => (tab = 'files')}>Files and notes</button>
     <button aria-pressed={tab === 'conversation'} onclick={() => (tab = 'conversation')}>
-      {notes.draft ? 'Note' : 'Conversation'}
+      {shown}
     </button>
   </div>
   <div class="columns">
@@ -195,6 +240,7 @@
                     .chunks_embedded}
                   of {f.progress.chunks_total}{/if}
               </span>
+              {#if f.notice}<br /><span class="secondary">{f.notice}</span>{/if}
             {/if}
             <div class="row">
               {#if f.status !== 'failed'}
@@ -209,15 +255,20 @@
           <li class="secondary">No files yet.</li>
         {/each}
       </ul>
-      <NoteList {notes} opened={() => (tab = 'conversation')} />
+      <NoteList {notes} opened={noteOpened} />
+      <QuizList {quizzes} leave={leaveNote} />
     </section>
     {#if notes.draft}
       <section class:hidden={tab !== 'conversation'} aria-label="Note">
         <NoteEditor {notes} />
       </section>
+    {:else if quizzes.view && settings}
+      <section class:hidden={tab !== 'conversation'} aria-label="Quiz">
+        <QuizPanel {quizzes} files={readyFiles} notes={readyNotes} questions={settings.quiz_questions} />
+      </section>
     {/if}
-    <!-- Only hidden while a note is open, so a half-typed question is still there afterwards. -->
-    <section class:hidden={tab !== 'conversation'} hidden={!!notes.draft} aria-label="Conversation">
+    <!-- Only hidden while a note or quiz is open, so a half-typed question is still there afterwards. -->
+    <section class:hidden={tab !== 'conversation'} hidden={shown !== 'Conversation'} aria-label="Conversation">
       <div class="row">
         <label class="grow">
           Conversation
@@ -256,7 +307,7 @@
                 if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) void submit(e);
               }}></textarea>
           </label>
-          <button class="primary" disabled={!loaded || !ready || !!working}>Ask</button>
+          <button class="primary" disabled={!loaded || opening || !ready || !!working}>Ask</button>
           {#if !ready}<span class="secondary">Add a file or a note and wait for it to be ready.</span>{/if}
         </form>
       {/if}

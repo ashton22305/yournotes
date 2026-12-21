@@ -33,6 +33,7 @@ pub fn routes() -> Router<Arc<Api>> {
         .route("/api/sources/{id}", get(file).patch(change_file).delete(delete_file))
         .route("/api/sources/{id}/original", get(original))
         .route("/api/sources/{id}/text", get(text))
+        .route("/api/pictures/{id}", get(picture))
         .route("/api/settings", get(settings))
 }
 
@@ -68,6 +69,7 @@ async fn settings(State(app): State<Arc<Api>>, Session(token): Session) -> Resul
         "file_poll_seconds": l.file_poll_seconds,
         "deletion_days": l.deletion_days,
         "default_model": default_model,
+        "quiz_questions": {"default": l.quiz_default_questions, "max": l.quiz_max_questions},
     })))
 }
 
@@ -188,6 +190,8 @@ pub(super) struct FileView {
     status: String,
     progress: Progress,
     error: Option<String>,
+    notice: Option<String>,
+    pictures_pending: i64,
     pages: i32,
     #[serde(with = "time::serde::rfc3339")]
     created: time::OffsetDateTime,
@@ -204,6 +208,8 @@ struct FileRow {
     size_bytes: i64,
     status: String,
     error: Option<String>,
+    notice: Option<String>,
+    pictures_pending: i64,
     pages: i32,
     parsed: bool,
     chunks_total: i32,
@@ -218,6 +224,8 @@ struct FileRow {
 
 impl From<FileRow> for FileView {
     fn from(r: FileRow) -> Self {
+        let (newer, error, searchable) = (r.newer, r.refresh_error, r.searchable);
+        let link = r.link_id.zip(r.url).map(|(id, url)| Linked { id, url, newer, error, searchable });
         Self {
             id: r.id,
             notebook: r.notebook_id,
@@ -228,15 +236,11 @@ impl From<FileRow> for FileView {
             status: r.status,
             progress: Progress { parsed: r.parsed, chunks_total: r.chunks_total, chunks_embedded: r.chunks_embedded },
             error: r.error,
+            notice: r.notice,
+            pictures_pending: r.pictures_pending,
             pages: r.pages,
             created: r.created_at,
-            link: r.link_id.zip(r.url).map(|(id, url)| Linked {
-                id,
-                url,
-                newer: r.newer,
-                error: r.refresh_error,
-                searchable: r.searchable,
-            }),
+            link,
         }
     }
 }
@@ -257,8 +261,9 @@ const OF_THE_LINK: &str = "(SELECT n.error FROM source n WHERE n.link_id = s.lin
         WHERE n.link_id = s.link_id AND n.status = 'ready') AS searchable";
 
 const FILE: &str = "SELECT s.id, s.notebook_id, s.title, s.label, s.media_type, s.size_bytes, s.status, s.error,
-    s.pages, coalesce(j.parsed, false) AS parsed, coalesce(j.chunks_total, 0) AS chunks_total,
-    coalesce(j.chunks_embedded, 0) AS chunks_embedded, s.created_at, s.link_id, l.url";
+    s.notice, s.pages, coalesce(j.parsed, false) AS parsed, coalesce(j.chunks_total, 0) AS chunks_total,
+    coalesce(j.chunks_embedded, 0) AS chunks_embedded, s.created_at, s.link_id, l.url,
+    (SELECT count(*) FROM picture p WHERE p.source_id = s.id AND p.state = 'pending') AS pictures_pending";
 const FROM: &str = "FROM source s LEFT JOIN job j ON j.source_id = s.id LEFT JOIN link l ON l.id = s.link_id";
 
 fn files_where(condition: &str) -> String {
@@ -351,7 +356,7 @@ pub(super) async fn abandon(app: &Api, token: &str, id: Uuid) -> Result<()> {
 
 const STALLED: &str = "The upload stalled. Try again.";
 pub(super) const INTERRUPTED: &str = "The upload was interrupted.";
-const WRONG_KIND: &str = "Only PDF, Word, PowerPoint, text and Markdown files can be added.";
+const WRONG_KIND: &str = "Only PDF, Word, PowerPoint, PNG, JPEG, text and Markdown files can be added.";
 
 /// The next piece of an upload, or `None` at its end.
 async fn next_part(body: &mut Fuse<BodyDataStream>, stall: Duration) -> Result<Option<Bytes>> {
@@ -377,10 +382,12 @@ impl Started {
     }
 }
 
-/// Text, Markdown and web pages have a limit of their own.
+/// Text, Markdown, web pages and images have limits of their own.
 pub(super) fn max_bytes(limits: &Limits, media_type: &str) -> u64 {
     if media::is_text(media_type) || media_type == media::HTML {
         limits.max_text_file_bytes()
+    } else if media::is_image(media_type) {
+        limits.max_image_bytes()
     } else {
         limits.max_file_bytes()
     }
@@ -614,6 +621,23 @@ struct FileText {
     units: Vec<TextUnit>,
 }
 
+/// The picture of a page, or an uploaded image, shown in the browser. Another's is not found.
+async fn picture(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<Response> {
+    let mut tx = db::as_session(&app.db, &token).await?;
+    app.signed_in(&mut tx).await?;
+    let find = "SELECT media_type FROM picture WHERE id = $1 AND media_type IS NOT NULL";
+    let found: Option<(String,)> = sqlx::query_as(find).bind(id).fetch_optional(&mut *tx).await?;
+    drop(tx);
+    let (media_type,) = found.ok_or_else(Error::not_found)?;
+    let stored = app.blobs.get(&id.to_string()).await?;
+    let headers = [
+        (header::CONTENT_TYPE, media_type),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        (header::CACHE_CONTROL, "private, no-store".to_owned()),
+    ];
+    Ok((headers, axum::body::Body::from_stream(stored.bytes_stream())).into_response())
+}
+
 /// What was read from a file, unit by unit.
 async fn text(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<Json<FileText>> {
     let mut tx = db::as_session(&app.db, &token).await?;
@@ -634,6 +658,7 @@ mod tests {
         assert_eq!(max_bytes(&limits, media::MARKDOWN), limits.max_text_file_bytes());
         assert_eq!(max_bytes(&limits, media::HTML), limits.max_text_file_bytes());
         assert_eq!(max_bytes(&limits, media::PDF), limits.max_file_bytes());
+        assert_eq!(max_bytes(&limits, media::JPEG), limits.max_image_bytes());
     }
 
     #[test]

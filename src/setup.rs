@@ -78,7 +78,8 @@ pub async fn grant(db: &PgPool, who: &str, host: &str, port: u16) -> Result<()> 
 
 /// Jobs with a passage embedded by another model than `$1`, of files that can still be searched and
 /// of the current version of each note. Locked, so a worker writing under one finishes first.
-const STALE_JOBS: &str = "SELECT j.id FROM job j WHERE j.state <> 'failed'
+const STALE_JOBS: &str = "SELECT j.id FROM job j
+    WHERE (j.state <> 'failed' OR j.source_id IN (SELECT id FROM source WHERE status = 'ready'))
     AND (j.note_version_id IS NULL
          OR j.note_version_id IN (SELECT current_version FROM note))
     AND EXISTS (SELECT 1 FROM chunk c WHERE c.embedding_model <> $1
