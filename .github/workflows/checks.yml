@@ -189,19 +189,17 @@ jobs:
             exit 0
           fi
           run() {
-            cargo mutants --workspace --in-diff changes.diff --no-shuffle --output . --jobs 1 --cap-lints=true "$@"
+            cargo mutants --workspace --in-diff changes.diff --no-shuffle --jobs 1 --cap-lints=true "$@"
           }
-          # First the tests of the changed crate alone. Exit 2 is a change they missed and 3 one they
-          # timed out on: those, and only those, then face every test in the workspace.
-          status=0
-          run || status=$?
-          case $status in
-            0) ;;
-            2 | 3) run --iterate --test-workspace=true ;;
-            *) exit "$status" ;;
-          esac
+          # Each changed line must be noticed by the unit tests of its own crate, with fakes in place
+          # of the database and the other services.
+          run --exclude 'crates/*/src/store.rs' --output units
+          # store.rs holds the queries themselves, which only a real database can judge.
+          run --file 'crates/*/src/store.rs' --test-workspace=true --output stores
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: mutants
-          path: mutants.out
+          path: |
+            units/mutants.out
+            stores/mutants.out
