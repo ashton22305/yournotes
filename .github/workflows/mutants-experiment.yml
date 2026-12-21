@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [cargo-incremental, nextest-incremental, nextest-mold-incremental]
+        variant: [twophase-incremental]
         repeat: [1, 2]
     services:
       postgres:
@@ -56,16 +56,23 @@ jobs:
           total=$(cargo mutants --list | wc -l)
           shards=$((total / 24))
           echo "$total mutants; taking shard 0 of $shards"
-          tool=cargo
-          case "${{ matrix.variant }}" in nextest*) tool=nextest ;; esac
-          cargo mutants --shard "0/$shards" --sharding round-robin --test-tool="$tool" \
-            --no-shuffle --output . --jobs 1 --cap-lints=true || echo "cargo mutants exited $?"
+          # First only the unit tests, which build and run fastest; then every test, against what they missed.
+          run() {
+            start=$SECONDS
+            cargo mutants --shard "0/$shards" --sharding round-robin --test-tool=nextest \
+              --no-shuffle --output . --jobs 1 --cap-lints=true "$@" || echo "cargo mutants exited $?"
+            echo "PHASE $SECONDS $((SECONDS - start)) $*"
+          }
+          run --cargo-arg=--lib
+          run --iterate
       - name: times
         if: always()
         run: |
           python3 -I - <<'PY'
           import json
-          outcomes = json.load(open('mutants.out/outcomes.json'))['outcomes']
+          import os
+          outcomes = [o for d in ('mutants.out.old', 'mutants.out') if os.path.exists(d)
+                      for o in json.load(open(d + '/outcomes.json'))['outcomes']]
           build = test = 0.0
           count = 0
           for o in outcomes:
