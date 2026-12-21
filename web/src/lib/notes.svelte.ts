@@ -55,13 +55,16 @@ export class Notes {
     const mine = ++this.#asked;
     if (id === this.draft?.id || !this.#mayLeave()) return;
     const left = JSON.stringify(this.draft);
-    await this.#run('listError', async () => {
+    this.listError = '';
+    try {
       const note = await api<Note>('GET', `/api/notes/${id}`);
       if (mine !== this.#asked) return;
       // Typing may have gone on since the question was answered: ask again before losing it.
       if (JSON.stringify(this.draft) !== left && !this.#mayLeave()) return;
       this.#start({ id, title: note.title, body: note.body ?? '' });
-    });
+    } catch (e) {
+      if (mine === this.#asked) this.listError = message(e);
+    }
   }
 
   close() {

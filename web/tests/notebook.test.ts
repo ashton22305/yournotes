@@ -185,6 +185,9 @@ describe('a notebook: questions', () => {
     s.routes['GET /api/conversations/c/messages'] = () => new Promise<Response>((done) => (finish = done));
     await choose('c');
     expect(screen.getByRole('button', { name: 'Ask' }).hasAttribute('disabled')).toBe(true);
+    await type('Question', 'Too soon?');
+    await fireEvent.keyDown(screen.getByLabelText('Question'), { key: 'Enter' });
+    expect(s.sent(ASK)).toHaveLength(0);
     await choose('d');
     await shown('Second question?');
     finish(json([asked]));
@@ -222,6 +225,7 @@ describe('a notebook: questions', () => {
     s.routes['GET /api/notebooks/n/conversations'] = refusal('Down.', 503);
     finish(result());
     await shown('Cells divide.');
+    await askable();
     expect(screen.getByLabelText('Question')).toHaveProperty('value', 'Next?');
     expect(gone('Down.')).toBe(true);
   });

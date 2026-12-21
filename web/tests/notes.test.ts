@@ -70,8 +70,9 @@ describe('notes', () => {
     const notes = new Notes('n');
     const opens = [notes.open('2'), notes.open('3')];
     waiting[1](json({ ...one, id: '3', body: 'three' }));
+    await opens[1];
     waiting[0](json({ ...one, id: '2', body: 'two' }));
-    await Promise.all(opens);
+    await opens[0];
     expect(notes.draft?.id).toBe('3');
     const slow = notes.open('2');
     Object.assign(notes.draft ?? {}, { body: 'typed since' });
@@ -81,14 +82,26 @@ describe('notes', () => {
     expect(notes.draft).toMatchObject({ id: '3', body: 'typed since' });
   });
 
+  it('says nothing about an overtaken note that failed', async () => {
+    let finish: (reply: Response) => void = () => {};
+    routes({ 'GET /api/notes/2': () => new Promise<Response>((done) => (finish = done)) });
+    const notes = new Notes('n');
+    const slow = notes.open('2');
+    await notes.open('1');
+    finish(json({ code: 'not_found', message: 'Gone.' }, 404));
+    await slow;
+    expect([notes.listError, notes.draft?.id]).toEqual(['', '1']);
+  });
+
   it('does not let a slow list bring back what was deleted', async () => {
     const waiting: ((reply: Response) => void)[] = [];
     routes({ [LIST]: () => new Promise<Response>((done) => waiting.push(done)) });
     const notes = new Notes('n');
     const polls = [notes.load(), notes.load()];
     waiting[1](json([]));
+    await polls[1];
     waiting[0](json([one]));
-    await Promise.all(polls);
+    await polls[0];
     expect(notes.list).toEqual([]);
   });
 

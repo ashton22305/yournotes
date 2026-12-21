@@ -40,6 +40,7 @@ describe('the list of notebooks', () => {
     await vi.waitFor(() => expect(assign).toHaveBeenCalledWith('/notebook?id=new'));
     expect(s.sent('POST /api/notebooks')).toHaveLength(1);
     s.routes['POST /api/notebooks'] = refusal('Too many.');
+    window.dispatchEvent(new Event('pageshow'));
     await press('New notebook');
     await shown('Too many.');
   });

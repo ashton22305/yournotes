@@ -24,7 +24,10 @@
     void run(async () => {
       const made = await api<Notebook>('POST', '/api/notebooks', { name });
       location.assign(`/notebook?id=${made.id}`);
-    }).then(() => (adding = false));
+    }).then(() => {
+      // Once made, the button stays off until the new page has taken over from this one.
+      if (error) adding = false;
+    });
   }
   function rename(n: Notebook) {
     const next = prompt('Name', n.name);
@@ -43,6 +46,9 @@
   }
   void load();
 </script>
+
+<!-- Coming back to this page with Back shows it as it was left. -->
+<svelte:window onpageshow={() => (adding = false)} />
 
 <h1>Notebooks</h1>
 <form class="row" onsubmit={add}>
