@@ -136,11 +136,9 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
-      # Left out: the start-up code in src/bin (and the test provider among it), which only runs as a
-      # process.
+      # Nothing is left out. The programs in src/bin are run as processes by tests/programs.
       - run: >
           cargo llvm-cov --all-features --locked --summary-only --fail-under-lines 85 --fail-under-functions 90
-          --ignore-filename-regex 'src/bin/'
 
   mutants:
     name: tests notice changes to the changed lines
