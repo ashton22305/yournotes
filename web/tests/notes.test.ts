@@ -63,6 +63,35 @@ describe('notes', () => {
     expect([notes.dirty, notes.draft?.body, notes.saving]).toEqual([true, 'typed since', false]);
   });
 
+  it('opens what was asked for last, without losing typing done while it loaded', async () => {
+    const waiting: ((reply: Response) => void)[] = [];
+    const later = () => new Promise<Response>((done) => waiting.push(done));
+    routes({ 'GET /api/notes/2': later, 'GET /api/notes/3': later });
+    const notes = new Notes('n');
+    const opens = [notes.open('2'), notes.open('3')];
+    waiting[1](json({ ...one, id: '3', body: 'three' }));
+    waiting[0](json({ ...one, id: '2', body: 'two' }));
+    await Promise.all(opens);
+    expect(notes.draft?.id).toBe('3');
+    const slow = notes.open('2');
+    Object.assign(notes.draft ?? {}, { body: 'typed since' });
+    dialogs({ confirm: false });
+    waiting[2](json({ ...one, id: '2', body: 'two' }));
+    await slow;
+    expect(notes.draft).toMatchObject({ id: '3', body: 'typed since' });
+  });
+
+  it('does not let a slow list bring back what was deleted', async () => {
+    const waiting: ((reply: Response) => void)[] = [];
+    routes({ [LIST]: () => new Promise<Response>((done) => waiting.push(done)) });
+    const notes = new Notes('n');
+    const polls = [notes.load(), notes.load()];
+    waiting[1](json([]));
+    waiting[0](json([one]));
+    await Promise.all(polls);
+    expect(notes.list).toEqual([]);
+  });
+
   it('reports what went wrong where it happened', async () => {
     routes({ [ADD]: refusal('Too long.'), 'GET /api/notes/1': refusal('Gone.') });
     const notes = new Notes('n');

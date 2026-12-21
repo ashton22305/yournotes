@@ -147,6 +147,7 @@ describe('a notebook: questions', () => {
     await type('Question', 'Anything?');
     await fireEvent.keyDown(screen.getByLabelText('Question'), { key: 'a' });
     await fireEvent.keyDown(screen.getByLabelText('Question'), { key: 'Enter', shiftKey: true });
+    expect(s.sent('POST /api/notebooks/n/conversations')).toHaveLength(0);
     await fireEvent.keyDown(screen.getByLabelText('Question'), { key: 'Enter' });
     await shown("Your material doesn't cover this.");
     expect(s.sent('POST /api/notebooks/n/conversations')).toHaveLength(1);
@@ -163,16 +164,66 @@ describe('a notebook: questions', () => {
     await shown('Cells divide.');
   });
 
-  it('switches between conversations and deletes one', async () => {
-    const s = open({ 'GET /api/conversations/c/messages': [asked], 'DELETE /api/conversations/c': refusal('No.') });
+  const two = {
+    'GET /api/notebooks/n/conversations': [
+      { id: 'c', title: 'First' },
+      { id: 'd', title: 'Second' },
+    ],
+    'GET /api/conversations/c/messages': [asked],
+    'GET /api/conversations/d/messages': [{ ...asked, id: 'm3', text: 'Second question?' }],
+  };
+  const choose = (value: string) =>
+    fireEvent.change(screen.getByLabelText('Conversation', { selector: 'select' }), { target: { value } });
+
+  it('switches between conversations, ignoring a reply that was overtaken', async () => {
+    const s = open(two);
+    await shown('What do cells do?');
+    await choose('d');
+    await shown('Second question?');
+    expect(gone('What do cells do?')).toBe(true);
+    let finish: (reply: Response) => void = () => {};
+    s.routes['GET /api/conversations/c/messages'] = () => new Promise<Response>((done) => (finish = done));
+    await choose('c');
+    expect(screen.getByRole('button', { name: 'Ask' }).hasAttribute('disabled')).toBe(true);
+    await choose('d');
+    await shown('Second question?');
+    finish(json([asked]));
+    await new Promise((settled) => setTimeout(settled, 10));
+    expect(gone('What do cells do?')).toBe(true);
+    await choose('');
+    expect(gone('Second question?')).toBe(true);
+    s.routes['GET /api/conversations/d/messages'] = refusal('Gone.');
+    await choose('d');
+    await shown('Gone.');
+  });
+
+  it('deletes the conversation that was chosen, and holds still meanwhile', async () => {
+    let finish: (reply: Response) => void = () => {};
+    const s = open({ ...two, 'DELETE /api/conversations/c': refusal('No.') });
     dialogs({ confirm: true });
     await shown('What do cells do?');
     await press('Delete', 2);
     await shown('No.');
-    s.routes['DELETE /api/conversations/c'] = undefined;
+    s.routes['DELETE /api/conversations/c'] = () => new Promise<Response>((done) => (finish = done));
     await press('Delete', 2);
-    await vi.waitFor(() => expect(gone('What do cells do?')).toBe(true));
-    await fireEvent.change(screen.getByLabelText('Conversation', { selector: 'select' }), { target: { value: '' } });
+    expect(screen.getByLabelText('Conversation', { selector: 'select' }).hasAttribute('disabled')).toBe(true);
+    finish(new Response(null, { status: 204 }));
+    await shown('Second question?');
+    expect(screen.queryByRole('option', { name: 'First' })).toBeNull();
+  });
+
+  it('keeps a follow-up typed while the answer was on its way', async () => {
+    let finish: (reply: Response) => void = () => {};
+    const s = open({ [ASK]: () => new Promise<Response>((done) => (finish = done)) });
+    await askable();
+    await type('Question', 'First?');
+    await press('Ask');
+    await type('Question', 'Next?');
+    s.routes['GET /api/notebooks/n/conversations'] = refusal('Down.', 503);
+    finish(result());
+    await shown('Cells divide.');
+    expect(screen.getByLabelText('Question')).toHaveProperty('value', 'Next?');
+    expect(gone('Down.')).toBe(true);
   });
 
   it('sends people with no model to Settings, and says when the notebook is not theirs', async () => {
@@ -197,8 +248,12 @@ describe('a notebook: notes', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await shown('Saved');
     await press('Close');
+    expect(screen.queryByLabelText('Title')).toBeNull();
+    const hidden = (name: string) => screen.getByRole('region', { name, hidden: true }).classList.contains('hidden');
     await press('Files and notes');
+    expect([hidden('Files and notes'), hidden('Conversation')]).toEqual([false, true]);
     await press('Conversation');
+    expect([hidden('Files and notes'), hidden('Conversation')]).toEqual([true, false]);
     expect(s.sent('POST /api/notebooks/n/notes')).toHaveLength(1);
   });
 

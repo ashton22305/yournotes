@@ -85,9 +85,12 @@ it('shows the Admin link to admins only, and stays quiet when signed out', async
   server({ 'GET /api/auth/me': { is_admin: true } });
   await import('../src/lib/header');
   await vi.waitFor(() => expect(link()?.hidden).toBe(false));
-  vi.resetModules();
-  hiddenLink();
-  server({ 'GET /api/auth/me': refusal('no', 403) });
-  await import('../src/lib/header');
-  expect(link()?.hidden).toBe(true);
+  for (const reply of [refusal('no', 403), { is_admin: false }]) {
+    vi.resetModules();
+    hiddenLink();
+    server({ 'GET /api/auth/me': reply });
+    await import('../src/lib/header');
+    await new Promise((settled) => setTimeout(settled, 10));
+    expect(link()?.hidden).toBe(true);
+  }
 });

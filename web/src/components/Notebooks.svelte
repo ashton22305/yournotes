@@ -4,6 +4,8 @@
   let notebooks = $state<Notebook[] | null>(null);
   let name = $state('');
   let error = $state('');
+  /** One is being added: a second click must not add another. */
+  let adding = $state(false);
 
   async function run(work: () => Promise<unknown>) {
     error = '';
@@ -17,10 +19,12 @@
 
   function add(event: SubmitEvent) {
     event.preventDefault();
+    if (adding) return;
+    adding = true;
     void run(async () => {
       const made = await api<Notebook>('POST', '/api/notebooks', { name });
       location.assign(`/notebook?id=${made.id}`);
-    });
+    }).then(() => (adding = false));
   }
   function rename(n: Notebook) {
     const next = prompt('Name', n.name);
@@ -43,7 +47,7 @@
 <h1>Notebooks</h1>
 <form class="row" onsubmit={add}>
   <label class="grow">Name <input bind:value={name} required /></label>
-  <button class="primary">New notebook</button>
+  <button class="primary" disabled={adding}>New notebook</button>
 </form>
 {#if error}<p class="error" role="alert">{error}</p>{/if}
 {#if notebooks}

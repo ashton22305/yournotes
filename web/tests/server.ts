@@ -11,9 +11,10 @@ export const refusal =
 
 type Route = unknown;
 
-function reply(route: Route, body: unknown): Response {
+function reply(route: Route, body: unknown): Response | Promise<unknown> {
   const out: unknown = typeof route === 'function' ? (route as (b: unknown) => unknown)(body) : route;
-  if (out instanceof Response) return out;
+  // A promise is a reply the test holds back until it chooses.
+  if (out instanceof Response || out instanceof Promise) return out;
   return out === undefined ? new Response(null, { status: 204 }) : json(out);
 }
 
