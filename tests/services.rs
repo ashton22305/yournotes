@@ -12,6 +12,7 @@
 )]
 
 mod common;
+mod programs;
 
 use axum::Router;
 use common::{World, parser_process, pdf, world};
@@ -243,8 +244,12 @@ impl Reply {
 
 impl Person {
     fn new(s: &Stack) -> Self {
+        Self::at(s.ports)
+    }
+
+    fn at(ports: [u16; 4]) -> Self {
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
-        Self { http, cookies: Default::default(), ports: s.ports }
+        Self { http, cookies: Default::default(), ports }
     }
 
     fn port(&self, path: &str) -> u16 {
