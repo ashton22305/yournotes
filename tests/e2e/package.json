@@ -1,0 +1,8 @@
+{
+  "name": "yournotes-browser-tests",
+  "private": true,
+  "description": "What the browser tests load into the pages they scan.",
+  "devDependencies": {
+    "axe-core": "4.14.1"
+  }
+}

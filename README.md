@@ -108,7 +108,7 @@ tests/e2e/run.py                          # against that stack
 tests/e2e/regressions.py                  # then this, for faults found earlier
 ```
 
-`tests/e2e/browser.py` clicks through the screens; its first lines say how to run it.
+`tests/e2e/browser.py` tests every screen in a browser; its first lines say how to run it.
 
 CI also runs checks for unused and copied code, dependencies, Docker files and, on pull requests,
 mutation testing of the changed lines; DESIGN.md §17 lists them. If a change to who can reach what

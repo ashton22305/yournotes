@@ -230,6 +230,32 @@ describe('a notebook: questions', () => {
     expect(gone('Down.')).toBe(true);
   });
 
+  it('keeps to the conversation chosen last when an earlier one arrives after it, or fails', async () => {
+    const waiting: ((reply: Response) => void)[] = [];
+    const slow = () => new Promise<Response>((done) => waiting.push(done));
+    const s = open({
+      'GET /api/notebooks/n/conversations': [{ id: 'c' }, { id: 'd', title: 'other' }],
+      'GET /api/conversations/d/messages': [{ ...asked, text: 'The other one?' }],
+    });
+    await askable();
+    const choose = (value: string) =>
+      fireEvent.change(screen.getByLabelText('Conversation', { selector: 'select' }), { target: { value } });
+    s.routes['GET /api/conversations/c/messages'] = slow;
+    await choose('c');
+    await choose('d');
+    await shown('The other one?');
+    waiting.shift()?.(json([asked]));
+    await choose('c');
+    await choose('d');
+    waiting.shift()?.(json({ message: 'Lost.' }, 500));
+    await shown('The other one?');
+    expect([gone('What do cells do?'), gone('Lost.')]).toEqual([true, true]);
+    await choose('c');
+    waiting.shift()?.(json({ message: 'Lost.' }, 500));
+    await shown('Lost.');
+    expect(gone('The other one?')).toBe(true);
+  });
+
   it('sends people with no model to Settings, and says when the notebook is not theirs', async () => {
     const s = open({ 'GET /api/endpoints': { models: [], shared: null, choice: 'shared' } });
     await shown('Choose a model in Settings');
