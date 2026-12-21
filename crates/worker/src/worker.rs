@@ -9,12 +9,12 @@ use uuid::Uuid;
 use yn_core::config::Limits;
 use yn_core::db;
 use yn_core::error::{Code, Error, Result};
-use yn_core::llm::{Embedder, GAVE_WAY, TIMED_OUT, vector_text};
+use yn_core::llm::{Embedder, Embeddings, GAVE_WAY, TIMED_OUT, vector_text};
 use yn_core::location::{Location, Unit};
 use yn_core::log::{job as log_job, job_error as log_error};
 use yn_core::model_client::GatewayModel;
 use yn_core::parsing;
-use yn_core::storage::{Blobs, Queue};
+use yn_core::storage::{BlobStore, Blobs, JobQueue, Queue};
 use yn_core::web::Shutdown;
 
 pub struct Worker {

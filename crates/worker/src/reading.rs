@@ -10,6 +10,8 @@ use yn_core::db;
 use yn_core::error::{Code, Dependency, Error, Result};
 use yn_core::llm::{Chat, ChatRequest, Image, parse_reply};
 use yn_core::llm::{GAVE_WAY, REFUSED, REPLY_TOO_LARGE, TIMED_OUT, UNREADABLE_REPLY};
+use yn_core::model_client::Model;
+use yn_core::storage::BlobStore;
 
 const READ: &str = "You read one picture of a page, a slide or an image from a student's own \
 material. In \"transcription\", write out all the text in the picture exactly as it is written, \

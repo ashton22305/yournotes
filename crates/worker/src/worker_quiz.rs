@@ -10,6 +10,7 @@ use yn_answers::quiz::{self, Making, Material, Question, Settings, State, Store}
 use yn_core::db;
 use yn_core::error::{Error, Result};
 use yn_core::location::Location;
+use yn_core::model_client::Model;
 
 const PASSAGES: &str = "SELECT doc, note, title, location, body FROM quiz_passages()";
 const NOTHING_TO_READ: &str =

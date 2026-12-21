@@ -13,6 +13,7 @@ use yn_core::config::Limits;
 use yn_core::db::{self, Tx};
 use yn_core::error::{Error, Result};
 use yn_core::location::{Location, Unit};
+use yn_core::storage::JobQueue;
 use yn_core::web::{Body, Session, clean_line};
 
 /// The routes that save a note take a larger body than the others.

@@ -20,6 +20,7 @@ use yn_core::db::{self, Tx};
 use yn_core::error::{Dependency, Error, Result};
 use yn_core::location::Location;
 use yn_core::media;
+use yn_core::storage::{BlobStore, JobQueue};
 use yn_core::web::{Body, Session, clean_line};
 
 pub fn routes() -> Router<Arc<Api>> {

@@ -20,6 +20,7 @@ use yn_answers::grounding::{Claim, Doc, Kind, Outcome, Place, Refusal, Unread, V
 use yn_core::db::{self, Tx};
 use yn_core::error::{Error, Result};
 use yn_core::location::Location;
+use yn_core::model_client::Model;
 use yn_core::model_client::{GatewayModel, ModelInfo};
 use yn_core::web::{Body, Session, clean_line};
 

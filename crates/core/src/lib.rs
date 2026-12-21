@@ -13,6 +13,9 @@ pub mod model_client;
 pub mod netguard;
 pub mod parsing;
 pub mod storage;
+/// Fakes of the other services, for tests. Never in a release image.
+#[cfg(any(test, feature = "testkit"))]
+pub mod testkit;
 pub mod units;
 pub mod vault;
 pub mod web;

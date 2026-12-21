@@ -4,7 +4,7 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 use yn_core::error::{Error, Result};
-use yn_core::storage::{Blobs, Queue};
+use yn_core::storage::{BlobStore, Blobs, JobQueue, Queue};
 
 /// Removes one stored file and its record. A file that will not go is returned, not raised, so it
 /// does not hold up the others.

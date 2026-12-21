@@ -13,6 +13,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 use yn_core::db::{self, Tx};
 use yn_core::error::{Error, Result};
+use yn_core::storage::JobQueue;
 use yn_core::web::{Body, Session};
 
 pub fn routes() -> Router<Arc<Api>> {
