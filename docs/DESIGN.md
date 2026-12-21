@@ -42,7 +42,7 @@ system settings may be added later.
 
 Included in the MVP, but not yet built:
 
-- Add links to outside resources, which are read like files.
+- Add links to outside resources, which are read like files (section 11).
 
 Answers draw on notes. The user may type anything into a note.
 
@@ -318,7 +318,8 @@ would defeat that step, but not the quote checks, which run in code.
 
 The rule in both places: only the proxy is reachable from outside, only the gateway needs to reach
 chat models, and the parser needs to reach nothing. Besides the gateway, only auth and admin
-(Entra) and the api and worker (embeddings) call out.
+(Entra) and the api and worker (embeddings) call out. The MVP's `fetcher` (links, section 11) will
+also reach the internet, and nothing inside.
 
 ### Local
 
@@ -677,8 +678,15 @@ parse ----------------- worker -> parser
   after checks on the archive's size and entry count. Nothing is converted to PDF. Text inside images
   and charts is not read (SmartArt text is), and reading order may differ from what a person sees.
   Hidden slides are read and counted, so slide numbers match the file.
-- **Vision triggers:** under 50 characters, over 5% unreadable characters, or an image covering
-  over half the page. These are starting values. Transcriptions are labelled in the UI.
+- **Vision triggers (MVP):** under 50 characters, over 5% unreadable characters, or any page with a
+  figure. Transcriptions are labelled in the UI.
+- **Figures (MVP):** read at upload, after the file's text is already searchable. The calls count
+  against the user's shared-model limit and wait when it runs out.
+- **Large uploads (MVP):** the browser sends a file to the api in pieces, so that no one request
+  has to finish within Azure's 240 seconds. The file never goes to the file store directly.
+- **Links (MVP):** a new `fetcher` service fetches the page. It reaches the internet and holds no
+  database access or keys. A copy is saved, answers cite that copy, and it changes only when the
+  user asks for a refresh.
 - **Chunks:** target 350 tokens, maximum 500, no overlap. Never cross a slide, and never split a
   table row or equation. Neighbors are fetched at answer time. A chunk is embedded as its text alone, with the model's
   prefix.
@@ -771,6 +779,9 @@ save, then show: answered | partial | not in your material
 ## 13. Study tools
 
 Not in the first pass. Their data model is not designed yet.
+
+Quizzes are built first, with multiple choice questions only. A question whose file or note is later
+deleted or changed is kept and marked, as an answer's citation is.
 
 These are fixed sequences run by the worker, not model-driven tool loops.
 
@@ -916,6 +927,31 @@ own, with the PDFium library from `scripts/fetch-pdfium`), and walk through what
 in, add a model, add a PDF, ask, and try to reach someone else's data. The end-to-end
 tests still run the real containers.
 
+### Frontend
+
+What checks the web code today: `svelte-check`, ESLint with the same size and complexity limits as
+Rust, Prettier, `knip`, `jscpd`, a build that fails on anything the CSP forbids, and one Playwright
+script (`tests/e2e/browser.py`). The script clicks through the screens in Chromium against the test
+stack, fails on any console error and checks that a notebook does not scroll sideways at 320px.
+
+The logic has no unit tests, and the script stops at its first failure and does not try what goes
+wrong. Decided, to be built before quizzes:
+
+- **Unit and component tests** with Vitest, for `web/src/lib` and the Svelte components.
+- **Browser tests** split by screen, including what the test stack does not produce on its own,
+  faked in Playwright: a failed upload, an answer stream that breaks midway, a reply that arrives
+  after the user has moved on.
+- **Accessibility:** an axe scan of each screen.
+- **Phone layout:** on every screen, no sideways scroll at 320px and touch targets of at least 44px.
+- **Browsers:** Chromium, Firefox and WebKit.
+
+- **Coverage:** the web code gets the same floor as the Rust, at least 85% of lines and 90% of
+  functions.
+
+Screenshots are not compared.
+
+The Rust floor also loses its exception: the start-up code in `src/bin` will count towards it.
+
 ## 18. Build order
 
 | Step | Deliverable | Done when |
@@ -944,16 +980,17 @@ terms and privacy are to be worked out then.
 
 ## 20. Open questions
 
-For the first pass:
+Decided for the cloud:
 
-- **Upload time on Azure.** The 240-second limit applies to uploads too: a 100 MB file needs about
-  3.5 Mbit/s. Lower the size limit, or have the browser upload straight to Blob Storage?
-- **Embedding provider.** Which one for the cloud. It receives all uploaded text.
+- **Shared chat model.** A paid provider that does not train on what it is sent.
+- **Embedding provider.** Azure OpenAI. The local model stays for local use.
+- **First request after idle.** Scale to zero, measure, then decide whether to keep any app running.
+
+Still open:
+
 - **Container registry.** Which one.
-- **First request after idle.** Apps that scale to zero start slowly. Keeping
-  some running uses credit. To be measured.
-- **Chat models.** Decided: a shared default plus users' own. To decide: who configures the shared
-  one. To decide: the values of its limits, and what happens when a model is too weak or unavailable.
+- **Chat models.** Which paid provider, who configures the shared model, the values of its limits,
+  and what happens when a model is too weak or unavailable.
 
 To verify on Azure:
 
@@ -966,9 +1003,8 @@ To verify on Azure:
 
 For the MVP:
 
-- **Reading links.** Which service fetches them (only the gateway can reach the internet today),
-  whether a copy is saved, and when it is refreshed.
-- **Diagrams.** Should pages that have text and a diagram also go through vision?
+- **Figures.** What counts as one, and how the UI shows a file that is searchable while its figures
+  are still being read.
 
 ## References
 
