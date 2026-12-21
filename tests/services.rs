@@ -22,14 +22,18 @@ use std::sync::Arc;
 use std::time::Duration;
 use yn_accounts::oidc::{Directory, Provider};
 use yn_accounts::{admin, auth};
+use yn_api::answering::Searcher;
 use yn_api::api;
+use yn_api::store::PgStore;
 use yn_core::config::Limits;
 use yn_core::error::Code;
 use yn_core::llm::{Chat, ChatRequest, Embedder};
-use yn_core::storage::{Account, Blobs, Queue};
+use yn_core::model_client::{GatewayClient, Model};
+use yn_core::parsing::ParserClient;
+use yn_core::storage::{Account, BlobStore, Blobs, JobQueue, Queue};
 use yn_core::vault::Vault;
 use yn_core::web;
-use yn_fetcher::fetcher;
+use yn_fetcher::fetcher::{self, FetcherClient};
 use yn_gateway::gateway;
 use yn_worker::worker;
 
@@ -131,9 +135,8 @@ fn a_worker(w: &World, limits: &Limits, files: (Blobs, Queue), embedder: Embedde
         blobs: files.0,
         queue: files.1,
         embedder,
-        gateway_url: String::new(),
-        parser_url: format!("http://127.0.0.1:{parser}"),
-        http: reqwest::Client::new(),
+        gateway: GatewayClient { http: reqwest::Client::new(), url: String::new() },
+        parser: ParserClient { http: reqwest::Client::new(), url: format!("http://127.0.0.1:{parser}") },
         limits: limits.clone(),
     }
 }
@@ -198,15 +201,16 @@ impl Parts<'_> {
     }
 
     async fn api(&self, files: &(Blobs, Queue), embedder: &Embedder, gateway_port: u16) -> u16 {
-        let state = api::Api {
+        let (http, gateway) = (reqwest::Client::new(), format!("http://127.0.0.1:{gateway_port}"));
+        let fetcher = format!("http://127.0.0.1:{}", self.fetcher().await);
+        let state: api::Api = api::Api {
             limits: self.limits.clone(),
-            db: self.w.api.clone(),
+            store: PgStore(self.w.api.clone()),
             blobs: files.0.clone(),
             queue: files.1.clone(),
-            embedder: embedder.clone(),
-            gateway_url: format!("http://127.0.0.1:{gateway_port}"),
-            fetcher_url: format!("http://127.0.0.1:{}", self.fetcher().await),
-            http: reqwest::Client::new(),
+            gateway: GatewayClient { http: http.clone(), url: gateway },
+            fetcher: FetcherClient { http, url: fetcher },
+            answers: Searcher { db: self.w.api.clone(), blobs: files.0.clone(), embedder: embedder.clone() },
         };
         self.serve(api::router(Arc::new(state)), Some(ORIGIN), self.limits.json_body_bytes()).await
     }
@@ -234,7 +238,7 @@ async fn stack_with(parser: &[(&str, &str)], change: impl FnOnce(&mut Limits)) -
     let (ports, internal) = Parts { w: &w, limits: &limits, fake_url: &fake_url }.start(&files, &embedder).await;
     let (parser_child, parser) = parser_process(parser).await;
     let mut worker = a_worker(&w, &limits, files.clone(), embedder, parser);
-    worker.gateway_url = format!("http://127.0.0.1:{internal}");
+    worker.gateway.url = format!("http://127.0.0.1:{internal}");
     Stack { w, limits, _fake: fake, _parser: parser_child, fake_url, ports, worker, blobs: files.0, queue: files.1 }
 }
 

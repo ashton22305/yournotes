@@ -13,9 +13,9 @@ use uuid::Uuid;
 use yn_core::config::Limits;
 use yn_core::db;
 use yn_core::error::{Dependency, Error, Result};
-use yn_core::llm::{Chat, ChatRequest, Embedder, Image, estimate_tokens, parse_reply, vector_text};
+use yn_core::llm::{Chat, ChatRequest, Embedder, Embeddings, Image, estimate_tokens, parse_reply, vector_text};
 use yn_core::location::Location;
-use yn_core::storage::Blobs;
+use yn_core::storage::{BlobStore, Blobs};
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]

@@ -3,6 +3,7 @@
 use crate::error::{Code, Dependency, Error, Result};
 use crate::location::Unit;
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::time::Duration;
 
 #[derive(Serialize, Deserialize)]
@@ -24,6 +25,25 @@ pub struct Picture {
     pub media_type: String,
     /// The file, in base64.
     pub data: String,
+}
+
+/// The parser, as the worker uses it. `ParserClient` is the real one; `testkit::FakeParser` stands
+/// in for it in tests.
+pub trait Parse: Send + Sync {
+    fn parse(&self, media_type: &str, file: Vec<u8>, timeout: Duration) -> impl Future<Output = Result<Parsed>> + Send;
+}
+
+/// Where the parser is.
+#[derive(Clone)]
+pub struct ParserClient {
+    pub http: reqwest::Client,
+    pub url: String,
+}
+
+impl Parse for ParserClient {
+    async fn parse(&self, media_type: &str, file: Vec<u8>, timeout: Duration) -> Result<Parsed> {
+        parse(&self.http, &self.url, media_type, file, timeout).await
+    }
 }
 
 pub async fn parse(
@@ -97,5 +117,16 @@ mod tests {
         // A broken parser is a failed attempt, not the file's fault.
         let broken = parser(Router::new().route("/parse", post(|| async { StatusCode::INTERNAL_SERVER_ERROR }))).await;
         assert_eq!(asked(&broken).await.code, Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn the_client_sends_the_file_under_its_type_and_reads_what_came_of_it() {
+        let reply = r#"{"producer":"p","units":[]}"#;
+        let (url, log) = crate::testkit::server::recording(move |_| (StatusCode::OK, reply.to_owned())).await;
+        let client = ParserClient { http: reqwest::Client::new(), url: format!("{url}/") };
+        let parsed = Parse::parse(&client, "text/plain", b"file".to_vec(), Duration::from_secs(5)).await.unwrap();
+        assert_eq!(parsed.producer, "p");
+        let sent = log.lock().unwrap().clone();
+        assert_eq!((sent[0].uri.as_str(), sent[0].body.as_str()), ("/parse?type=text%2Fplain", "file"));
     }
 }

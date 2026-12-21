@@ -3,6 +3,7 @@
 //! allows a private model address. `migrate reembed` embeds again what another embedding model did.
 
 use yn_core::config::{Limits, env};
+use yn_core::storage::{BlobStore, JobQueue};
 use yn_core::vault::Vault;
 use yn_core::{db, storage};
 use yn_setup::setup;

@@ -131,6 +131,26 @@ pub fn router(state: Arc<Fetcher>) -> Router {
     Router::new().route("/internal/fetch", post(fetch)).with_state(state)
 }
 
+/// The fetcher, as the api uses it. `FetcherClient` is the real one; `testkit::FakeFetcher` stands
+/// in for it in tests.
+pub trait Fetch: Send + Sync {
+    /// What `url` points to, or the fetcher's refusal.
+    fn ask(&self, url: &str, timeout: Duration) -> impl Future<Output = Result<reqwest::Response>> + Send;
+}
+
+/// Where the fetcher is.
+#[derive(Clone)]
+pub struct FetcherClient {
+    pub http: reqwest::Client,
+    pub url: String,
+}
+
+impl Fetch for FetcherClient {
+    async fn ask(&self, url: &str, timeout: Duration) -> Result<reqwest::Response> {
+        ask(&self.http, &self.url, url, timeout).await
+    }
+}
+
 /// Asks the fetcher, at `fetcher`, for what `url` points to. A refusal is returned as it was given.
 pub async fn ask(http: &reqwest::Client, fetcher: &str, url: &str, timeout: Duration) -> Result<reqwest::Response> {
     let down = || Error::unavailable(yn_core::error::Dependency::Fetcher);

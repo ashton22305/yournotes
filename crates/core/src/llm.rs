@@ -98,6 +98,16 @@ pub fn estimate_tokens(text: &str) -> usize {
     ascii.div_ceil(3) + (text.len() - ascii)
 }
 
+/// The embedding service, as the services use it. `Embedder` is the real one;
+/// `testkit::FakeEmbeddings` stands in for it in tests.
+pub trait Embeddings: Send + Sync {
+    /// The name of the embedding model, which is saved with every vector.
+    fn model(&self) -> &str;
+
+    /// One vector per input, all the same size, whatever size the model uses.
+    fn embed(&self, inputs: &[String], timeout: Duration) -> impl Future<Output = Result<Vec<Vec<f32>>>> + Send;
+}
+
 #[derive(Clone)]
 pub struct Embedder {
     http: reqwest::Client,
@@ -141,9 +151,14 @@ impl Embedder {
         }
         status.is_success().then_some(response).ok_or_else(unusable)
     }
+}
 
-    /// One vector per input, all the same size, whatever size the model uses.
-    pub async fn embed(&self, inputs: &[String], timeout: Duration) -> Result<Vec<Vec<f32>>> {
+impl Embeddings for Embedder {
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    async fn embed(&self, inputs: &[String], timeout: Duration) -> Result<Vec<Vec<f32>>> {
         let response = self.send(inputs, timeout).await?;
         let mut reply: Reply = response.json().await.map_err(|_| unusable())?;
         reply.data.sort_by_key(|item| item.index);
@@ -220,6 +235,46 @@ mod tests {
     fn the_embedder_needs_its_address_and_model() {
         if std::env::var("EMBEDDING_URL").is_err() {
             assert!(Embedder::from_env().is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod embedder {
+    use super::*;
+    use crate::error::Code;
+    use crate::testkit::server::recording;
+    use axum::http::StatusCode;
+
+    /// The reply to two inputs from a service that answers with `status` and `body`.
+    async fn embedded(status: StatusCode, body: &'static str) -> Result<Vec<Vec<f32>>> {
+        let (at, _) = recording(move |_| (status, body.to_owned())).await;
+        let embedder = Embedder::new(&at, None, "m");
+        embedder.embed(&["a".to_owned(), "b".to_owned()], Duration::from_secs(5)).await
+    }
+
+    #[tokio::test]
+    async fn the_inputs_go_with_the_model_and_key_and_the_vectors_come_back_in_order() {
+        let body = r#"{"data":[{"index":1,"embedding":[2.0]},{"index":0,"embedding":[1.0]}]}"#;
+        let (at, log) = recording(move |_| (StatusCode::OK, body.to_owned())).await;
+        let embedder = Embedder::new(&format!("{at}/v1/"), Some("key".into()), "m");
+        assert_eq!(Embeddings::model(&embedder), "m");
+        let inputs = ["a".to_owned(), "b".to_owned()];
+        assert_eq!(embedder.embed(&inputs, Duration::from_secs(5)).await.unwrap(), [[1.0], [2.0]]);
+        let sent = log.lock().unwrap().clone();
+        assert_eq!((sent[0].uri.as_str(), sent[0].header("authorization")), ("/v1/embeddings", Some("Bearer key")));
+        let asked: serde_json::Value = serde_json::from_str(&sent[0].body).unwrap();
+        assert_eq!(asked, serde_json::json!({"model": "m", "input": ["a", "b"]}));
+    }
+
+    #[tokio::test]
+    async fn a_busy_service_is_unavailable_and_an_unusable_reply_is_upstream() {
+        for status in [StatusCode::TOO_MANY_REQUESTS, StatusCode::BAD_GATEWAY] {
+            assert_eq!(embedded(status, "").await.unwrap_err().code, Code::Unavailable);
+        }
+        assert_eq!(embedded(StatusCode::UNAUTHORIZED, "").await.unwrap_err().code, Code::Upstream);
+        for body in ["not json", r#"{"data":[{"index":0,"embedding":[1.0]}]}"#] {
+            assert_eq!(embedded(StatusCode::OK, body).await.unwrap_err().code, Code::Upstream);
         }
     }
 }

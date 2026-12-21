@@ -2,6 +2,7 @@
 //! model. Two listeners: `management` behind the proxy, `internal` for the api only.
 
 use crate::lanes::{Lane, Slot};
+use crate::store::{Endpoint, PgStore, Store, StoreTx};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, patch, post, put};
@@ -13,7 +14,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use yn_core::caller::Caller;
-use yn_core::db::{self, Tx};
 use yn_core::error::{Code, Dependency, Error, Result};
 use yn_core::llm::{ChatMessage, ChatReply, ChatRequest, Image, estimate_tokens};
 use yn_core::llm::{GAVE_WAY, REFUSED, REPLY_TOO_LARGE, TIMED_OUT, UNREADABLE_REPLY};
@@ -25,8 +25,8 @@ use yn_core::web::{Body, Session, clean_line};
 
 const RATE_LIMITED: &str = "The model is rate limited. Try again.";
 
-pub struct Gateway {
-    pub db: PgPool,
+pub struct Gateway<S = PgStore> {
+    pub store: S,
     pub vault: Vault,
     pub blocked: Vec<Range>,
     pub limits: yn_core::config::Limits,
@@ -36,15 +36,26 @@ pub struct Gateway {
 
 impl Gateway {
     pub fn new(db: PgPool, vault: Vault, limits: &yn_core::config::Limits) -> Result<Self> {
+        Self::with_store(PgStore(db), vault, limits)
+    }
+}
+
+impl<S: Store> Gateway<S> {
+    pub fn with_store(store: S, vault: Vault, limits: &yn_core::config::Limits) -> Result<Self> {
         // An unreadable range would leave the address guard open, so the service does not start.
         let parse = |r: &String| Range::parse(r).ok_or_else(|| Error::internal(format!("bad blocked range {r}")));
         Ok(Self {
-            db,
+            store,
             vault,
             blocked: limits.blocked_ranges.iter().map(parse).collect::<Result<_>>()?,
             limits: limits.clone(),
             queues: Mutex::default(),
         })
+    }
+
+    /// A transaction for the person with this session.
+    async fn as_session(&self, token: &str) -> Result<S::Tx> {
+        self.store.begin(&Caller::Session(token.to_owned())).await
     }
 
     /// A person waits for an answer; a job can give a model longer. Pictures take a model longer
@@ -60,36 +71,19 @@ impl Gateway {
     }
 }
 
-pub fn management(state: Arc<Gateway>) -> Router {
+pub fn management<S: Store>(state: Arc<Gateway<S>>) -> Router {
     Router::new()
-        .route("/api/endpoints", get(list).post(add))
-        .route("/api/endpoints/choice", put(choose))
-        .route("/api/endpoints/shared", put(set_shared))
-        .route("/api/endpoints/{id}", patch(change).delete(remove))
+        .route("/api/endpoints", get(list::<S>).post(add::<S>))
+        .route("/api/endpoints/choice", put(choose::<S>))
+        .route("/api/endpoints/shared", put(set_shared::<S>))
+        .route("/api/endpoints/{id}", patch(change::<S>).delete(remove::<S>))
         .with_state(state)
 }
 
-pub fn internal(state: Arc<Gateway>) -> Router {
-    Router::new().route("/internal/model", get(model_info)).route("/internal/chat", post(chat)).with_state(state)
+pub fn internal<S: Store>(state: Arc<Gateway<S>>) -> Router {
+    let routes = Router::new().route("/internal/model", get(model_info::<S>));
+    routes.route("/internal/chat", post(chat::<S>)).with_state(state)
 }
-
-#[derive(sqlx::FromRow, Clone)]
-struct Endpoint {
-    id: Uuid,
-    account_id: Option<Uuid>,
-    name: String,
-    base_url: String,
-    model: String,
-    context_tokens: i32,
-    vision: bool,
-    reasoning: bool,
-    key_cipher: Option<Vec<u8>>,
-    key_version: Option<i32>,
-    revision: i32,
-}
-
-const COLUMNS: &str =
-    "id, account_id, name, base_url, model, context_tokens, vision, reasoning, key_cipher, key_version, revision";
 
 #[derive(Serialize)]
 struct View {
@@ -136,22 +130,10 @@ struct Settings {
     revision: Option<i32>,
 }
 
-async fn account(tx: &mut Tx) -> Result<Uuid> {
-    let (id,): (Option<Uuid>,) = sqlx::query_as("SELECT current_account()").fetch_one(&mut **tx).await?;
-    let id = id.ok_or_else(Error::unauthenticated)?;
+async fn account(tx: &mut impl StoreTx) -> Result<Uuid> {
+    let id = tx.current_account().await?.ok_or_else(Error::unauthenticated)?;
     yn_core::log::set_account(id);
     Ok(id)
-}
-
-async fn all_endpoints(tx: &mut Tx) -> Result<Vec<Endpoint>> {
-    let sql = sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM endpoint ORDER BY created_at"));
-    Ok(sqlx::query_as(sql).fetch_all(&mut **tx).await?)
-}
-
-/// `shared` for the shared model, otherwise the own model chosen, if any.
-async fn choice_of(tx: &mut Tx, me: Uuid) -> Result<(String, Option<Uuid>)> {
-    let choice = "SELECT model_choice, chosen_endpoint FROM account WHERE id = $1";
-    Ok(sqlx::query_as(choice).bind(me).fetch_one(&mut **tx).await?)
 }
 
 /// A person's own models, and the shared one as much as they may see of it.
@@ -170,28 +152,23 @@ fn split_endpoints(all: Vec<Endpoint>, admin: bool) -> Result<(Vec<View>, serde_
     Ok((own, shared))
 }
 
-async fn list(State(app): State<Arc<Gateway>>, Session(token): Session) -> Result<Json<serde_json::Value>> {
-    let mut tx = db::as_session(&app.db, &token).await?;
+async fn list<S: Store>(
+    State(app): State<Arc<Gateway<S>>>,
+    Session(token): Session,
+) -> Result<Json<serde_json::Value>> {
+    let mut tx = app.as_session(&token).await?;
     let me = account(&mut tx).await?;
-    let all = all_endpoints(&mut tx).await?;
-    let (choice, chosen) = choice_of(&mut tx, me).await?;
-    let (admin,): (bool,) = sqlx::query_as("SELECT is_recent_admin()").fetch_one(&mut *tx).await?;
+    let all = tx.endpoints().await?;
+    let (choice, chosen) = tx.model_choice(me).await?;
+    let admin = tx.is_recent_admin().await?;
     let (own, shared) = split_endpoints(all, admin)?;
     let choice = if choice == "shared" { Some("shared".to_owned()) } else { chosen.map(|id| id.to_string()) };
     Ok(Json(serde_json::json!({"models": own, "shared": shared, "choice": choice})))
 }
 
-async fn granted(tx: &mut Tx, owner: Option<Uuid>, url: &url::Url) -> Result<bool> {
-    let (found,): (bool,) = sqlx::query_as(
-        "SELECT EXISTS (SELECT 1 FROM private_grant
-         WHERE account_id IS NOT DISTINCT FROM $1 AND host = $2 AND port = $3)",
-    )
-    .bind(owner)
-    .bind(netguard::host_of(url))
-    .bind(i32::from(url.port_or_known_default().unwrap_or(443)))
-    .fetch_one(&mut **tx)
-    .await?;
-    Ok(found)
+async fn granted(tx: &mut impl StoreTx, owner: Option<Uuid>, url: &url::Url) -> Result<bool> {
+    let port = i32::from(url.port_or_known_default().unwrap_or(443));
+    tx.has_private_grant(owner, &netguard::host_of(url), port).await
 }
 
 /// A call that gave no reply. `billed` when the model may well have done the work anyway.
@@ -455,7 +432,7 @@ fn check_context(limits: &yn_core::config::Limits, size: i32) -> Result<()> {
 }
 
 /// The stored key, when the person did not send a new one and the URL is the same.
-fn kept_key(app: &Gateway, old: Option<&Endpoint>, new: &Settings, base_url: &str) -> Result<Option<String>> {
+fn kept_key(vault: &Vault, old: Option<&Endpoint>, new: &Settings, base_url: &str) -> Result<Option<String>> {
     let Some(o) = old.filter(|o| new.key.is_none() && o.key_cipher.is_some()) else {
         return Ok(None);
     };
@@ -464,24 +441,24 @@ fn kept_key(app: &Gateway, old: Option<&Endpoint>, new: &Settings, base_url: &st
     }
     let cipher = o.key_cipher.as_deref().unwrap_or_default();
     let bound = model_key_binding(o.account_id, o.id, &o.base_url);
-    Ok(Some(app.vault.decrypt(cipher, o.key_version.unwrap_or_default(), &bound)?))
+    Ok(Some(vault.decrypt(cipher, o.key_version.unwrap_or_default(), &bound)?))
 }
 
-fn candidate(app: &Gateway, owner: Option<Uuid>, old: Option<&Endpoint>, new: &Settings) -> Result<Candidate> {
+fn candidate<S>(app: &Gateway<S>, owner: Option<Uuid>, old: Option<&Endpoint>, new: &Settings) -> Result<Candidate> {
     let limits = &app.limits;
     let name = clean_line(&new.name, limits.model_name_chars)?;
     let model = clean_line(&new.model, limits.model_id_chars)?;
     check_context(limits, new.context_size)?;
     let (base_url, url) = netguard::normalize(&new.base_url)?;
     let id = old.map_or_else(Uuid::new_v4, |o| o.id);
-    let kept = kept_key(app, old, new, &base_url)?;
+    let kept = kept_key(&app.vault, old, new, &base_url)?;
     let key = new.key.clone().filter(|k| !k.is_empty()).or(kept);
     Ok(Candidate { owner, id, name, model, base_url, url, key })
 }
 
 /// Calls the model once with synthetic input.
-async fn try_out(app: &Gateway, token: &str, c: &Candidate, new: &Settings) -> Result<()> {
-    let mut tx = db::as_session(&app.db, token).await?;
+async fn try_out<S: Store>(app: &Gateway<S>, token: &str, c: &Candidate, new: &Settings) -> Result<()> {
+    let mut tx = app.as_session(token).await?;
     let allowed = granted(&mut tx, c.owner, &c.url).await?;
     drop(tx); // No transaction is held open while calling out.
     let client = netguard::client(&c.url, allowed, &app.blocked).await?;
@@ -492,52 +469,67 @@ async fn try_out(app: &Gateway, token: &str, c: &Candidate, new: &Settings) -> R
     probe(&target, &app.limits).await
 }
 
-const UPDATE_ENDPOINT: &str =
-    "UPDATE endpoint SET name = $3, base_url = $4, model = $5, context_tokens = $6, vision = $7,
-    reasoning = $11, key_cipher = $8, key_version = $9, revision = revision + 1
-    WHERE id = $1 AND account_id IS NOT DISTINCT FROM $2 AND revision = $10";
-const INSERT_ENDPOINT: &str = "INSERT INTO endpoint (id, account_id, name, base_url, model, context_tokens, vision,
-    reasoning, key_cipher, key_version) SELECT $1, $2, $3, $4, $5, $6, $7, $11, $8, $9 WHERE $10 IS NOT NULL";
-
-async fn endpoint_by_id(tx: &mut Tx, id: Uuid) -> Result<Endpoint> {
-    let sql = sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM endpoint WHERE id = $1"));
-    Ok(sqlx::query_as(sql).bind(id).fetch_one(&mut **tx).await?)
+/// The row a candidate becomes, its key encrypted to its owner and URL. `revision` is the one the
+/// person saw.
+fn row(vault: &Vault, c: &Candidate, old: Option<&Endpoint>, new: &Settings) -> Result<Endpoint> {
+    let sealed =
+        c.key.as_deref().map(|k| vault.encrypt(k, &model_key_binding(c.owner, c.id, &c.base_url))).transpose()?;
+    let (key_cipher, key_version) = sealed.unzip();
+    Ok(Endpoint {
+        id: c.id,
+        account_id: c.owner,
+        name: c.name.clone(),
+        base_url: c.base_url.clone(),
+        model: c.model.clone(),
+        context_tokens: new.context_size,
+        vision: new.vision,
+        reasoning: new.reasoning,
+        key_cipher,
+        key_version,
+        revision: old.map_or(0, |o| new.revision.unwrap_or(o.revision)),
+    })
 }
 
-/// Encrypts the key and writes the row, if it is still the revision the person saw.
-async fn write(app: &Gateway, token: &str, c: &Candidate, old: Option<&Endpoint>, new: &Settings) -> Result<Endpoint> {
-    let sealed =
-        c.key.as_deref().map(|k| app.vault.encrypt(k, &model_key_binding(c.owner, c.id, &c.base_url))).transpose()?;
-    let (cipher, version) = sealed.unzip();
-    let mut tx = db::as_session(&app.db, token).await?;
-    let revision = old.map_or(0, |o| new.revision.unwrap_or(o.revision));
-    let query = sqlx::query(if old.is_some() { UPDATE_ENDPOINT } else { INSERT_ENDPOINT });
-    let query = query.bind(c.id).bind(c.owner).bind(&c.name).bind(&c.base_url).bind(&c.model);
-    let done = query.bind(new.context_size).bind(new.vision).bind(cipher).bind(version).bind(revision);
-    if done.bind(new.reasoning).execute(&mut *tx).await?.rows_affected() != 1 {
+/// Writes the row, if it is still the revision the person saw.
+async fn write<S: Store>(
+    app: &Gateway<S>,
+    token: &str,
+    c: &Candidate,
+    old: Option<&Endpoint>,
+    new: &Settings,
+) -> Result<Endpoint> {
+    let row = row(&app.vault, c, old, new)?;
+    let mut tx = app.as_session(token).await?;
+    let done = if old.is_some() { tx.update_endpoint(&row).await? } else { tx.insert_endpoint(&row).await? };
+    if done != 1 {
         return Err(Error::conflict("That model was changed elsewhere. Reload and try again."));
     }
-    let saved = endpoint_by_id(&mut tx, c.id).await?;
+    let saved = tx.endpoint(c.id).await?;
     tx.commit().await?;
     Ok(saved)
 }
 
 /// Checks the URL, tries the model, encrypts the key and saves. `old` is the row being changed.
-async fn save(app: &Gateway, token: &str, owner: Option<Uuid>, old: Option<Endpoint>, new: Settings) -> Result<View> {
+async fn save<S: Store>(
+    app: &Gateway<S>,
+    token: &str,
+    owner: Option<Uuid>,
+    old: Option<Endpoint>,
+    new: Settings,
+) -> Result<View> {
     let c = candidate(app, owner, old.as_ref(), &new)?;
     try_out(app, token, &c, &new).await?;
     Ok(write(app, token, &c, old.as_ref(), &new).await?.into())
 }
 
-async fn add(
-    State(app): State<Arc<Gateway>>,
+async fn add<S: Store>(
+    State(app): State<Arc<Gateway<S>>>,
     Session(token): Session,
     Body(new): Body<Settings>,
 ) -> Result<(StatusCode, Json<View>)> {
-    let mut tx = db::as_session(&app.db, &token).await?;
+    let mut tx = app.as_session(&token).await?;
     let me = account(&mut tx).await?;
-    let (count,): (i64,) =
-        sqlx::query_as("SELECT count(*) FROM endpoint WHERE account_id = $1").bind(me).fetch_one(&mut *tx).await?;
+    let count = tx.own_endpoint_count(me).await?;
     drop(tx);
     if count >= app.limits.models_per_user {
         return Err(Error::conflict("Delete a model before adding another."));
@@ -546,57 +538,47 @@ async fn add(
     Ok((StatusCode::CREATED, Json(view)))
 }
 
-async fn find(tx: &mut Tx, id: Uuid, owner: Uuid) -> Result<Endpoint> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM endpoint WHERE id = $1 AND account_id = $2")))
-        .bind(id)
-        .bind(owner)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or_else(Error::not_found)
+async fn find(tx: &mut impl StoreTx, id: Uuid, owner: Uuid) -> Result<Endpoint> {
+    tx.own_endpoint(id, owner).await?.ok_or_else(Error::not_found)
 }
 
-async fn change(
-    State(app): State<Arc<Gateway>>,
+async fn change<S: Store>(
+    State(app): State<Arc<Gateway<S>>>,
     Session(token): Session,
     Path(id): Path<Uuid>,
     Body(new): Body<Settings>,
 ) -> Result<Json<View>> {
-    let mut tx = db::as_session(&app.db, &token).await?;
+    let mut tx = app.as_session(&token).await?;
     let me = account(&mut tx).await?;
     let old = find(&mut tx, id, me).await?;
     drop(tx);
     Ok(Json(save(&app, &token, Some(me), Some(old), new).await?))
 }
 
-async fn set_shared(
-    State(app): State<Arc<Gateway>>,
+async fn set_shared<S: Store>(
+    State(app): State<Arc<Gateway<S>>>,
     Session(token): Session,
     Body(new): Body<Settings>,
 ) -> Result<Json<View>> {
-    let mut tx = db::as_session(&app.db, &token).await?;
-    let (admin,): (bool,) = sqlx::query_as("SELECT is_recent_admin()").fetch_one(&mut *tx).await?;
-    if !admin {
+    let mut tx = app.as_session(&token).await?;
+    if !tx.is_recent_admin().await? {
         return Err(Error::forbidden("Only an admin, signed in within the last hour, can set the shared model."));
     }
-    let old: Option<Endpoint> =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM endpoint WHERE account_id IS NULL")))
-            .fetch_optional(&mut *tx)
-            .await?;
+    let old = tx.shared_endpoint().await?;
     drop(tx);
     let view = save(&app, &token, None, old, new).await?;
     yn_core::log::info("shared_model_set", serde_json::json!({"target_id": view.id}));
     Ok(Json(view))
 }
 
-async fn remove(State(app): State<Arc<Gateway>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<StatusCode> {
-    let mut tx = db::as_session(&app.db, &token).await?;
+async fn remove<S: Store>(
+    State(app): State<Arc<Gateway<S>>>,
+    Session(token): Session,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode> {
+    let mut tx = app.as_session(&token).await?;
     let me = account(&mut tx).await?;
-    let done = sqlx::query("DELETE FROM endpoint WHERE id = $1 AND account_id = $2")
-        .bind(id)
-        .bind(me)
-        .execute(&mut *tx)
-        .await?;
-    if done.rows_affected() != 1 {
+    if tx.delete_endpoint(id, me).await? != 1 {
         return Err(Error::not_found());
     }
     tx.commit().await?;
@@ -609,8 +591,12 @@ struct Choice {
     choice: String,
 }
 
-async fn choose(State(app): State<Arc<Gateway>>, Session(token): Session, Body(c): Body<Choice>) -> Result<StatusCode> {
-    let mut tx = db::as_session(&app.db, &token).await?;
+async fn choose<S: Store>(
+    State(app): State<Arc<Gateway<S>>>,
+    Session(token): Session,
+    Body(c): Body<Choice>,
+) -> Result<StatusCode> {
+    let mut tx = app.as_session(&token).await?;
     let me = account(&mut tx).await?;
     let (kind, id) = match c.choice.as_str() {
         "shared" => ("shared", None),
@@ -620,24 +606,16 @@ async fn choose(State(app): State<Arc<Gateway>>, Session(token): Session, Body(c
             ("own", Some(id))
         }
     };
-    sqlx::query("UPDATE account SET model_choice = $2, chosen_endpoint = $3 WHERE id = $1")
-        .bind(me)
-        .bind(kind)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    tx.set_model_choice(me, kind, id).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// The model this account has chosen. Never quietly another one.
-async fn chosen(tx: &mut Tx) -> Result<(Uuid, Endpoint)> {
+async fn chosen(tx: &mut impl StoreTx) -> Result<(Uuid, Endpoint)> {
     let me = account(tx).await?;
-    let (choice, id) = choice_of(tx, me).await?;
-    let sql = sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM endpoint WHERE CASE WHEN $1 = 'shared' THEN account_id IS NULL ELSE id = $2 END"
-    ));
-    let found: Option<Endpoint> = sqlx::query_as(sql).bind(&choice).bind(id).fetch_optional(&mut **tx).await?;
+    let (choice, id) = tx.model_choice(me).await?;
+    let found = tx.chosen_endpoint(&choice, id).await?;
     let endpoint = found.ok_or_else(|| Error::conflict("Choose a model in Settings before asking."))?;
     Ok((me, endpoint))
 }
@@ -645,16 +623,15 @@ async fn chosen(tx: &mut Tx) -> Result<(Uuid, Endpoint)> {
 const NO_PINNED_MODEL: &str = "No model was chosen, or it has been deleted. Choose one in Settings and try again.";
 
 /// The model the leased job was queued with.
-async fn pinned(tx: &mut Tx) -> Result<(Uuid, Endpoint)> {
+async fn pinned(tx: &mut impl StoreTx) -> Result<(Uuid, Endpoint)> {
     let me = account(tx).await?;
-    let sql = sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM endpoint WHERE id = (live_lease()).endpoint_id"));
-    let found: Option<Endpoint> = sqlx::query_as(sql).fetch_optional(&mut **tx).await?;
+    let found = tx.pinned_endpoint().await?;
     Ok((me, found.ok_or_else(|| Error::conflict(NO_PINNED_MODEL))?))
 }
 
 /// The caller's transaction, their account, and the model this call of theirs goes to.
-async fn open(app: &Gateway, caller: &Caller) -> Result<(Tx, Uuid, Endpoint)> {
-    let mut tx = caller.begin(&app.db).await?;
+async fn open<S: Store>(app: &Gateway<S>, caller: &Caller) -> Result<(S::Tx, Uuid, Endpoint)> {
+    let mut tx = app.store.begin(caller).await?;
     let (me, endpoint) = match caller {
         Caller::Session(_) => chosen(&mut tx).await?,
         Caller::Lease(_) => pinned(&mut tx).await?,
@@ -662,7 +639,7 @@ async fn open(app: &Gateway, caller: &Caller) -> Result<(Tx, Uuid, Endpoint)> {
     Ok((tx, me, endpoint))
 }
 
-async fn model_info(State(app): State<Arc<Gateway>>, caller: Caller) -> Result<Json<ModelInfo>> {
+async fn model_info<S: Store>(State(app): State<Arc<Gateway<S>>>, caller: Caller) -> Result<Json<ModelInfo>> {
     let (_, _, endpoint) = open(&app, &caller).await?;
     let context_size = usize::try_from(endpoint.context_tokens).unwrap_or_default();
     Ok(Json(ModelInfo { context_size, vision: endpoint.vision }))
@@ -670,13 +647,8 @@ async fn model_info(State(app): State<Arc<Gateway>>, caller: Caller) -> Result<J
 
 /// Refuses once either limit is reached, saying when it frees up. The database holds the record
 /// and does the sums.
-async fn check_usage(app: &Gateway, tx: &mut Tx) -> Result<()> {
-    let (at,): (Option<time::OffsetDateTime>,) = sqlx::query_as("SELECT usage_free_at($1, $2)")
-        .bind(app.limits.shared_tokens_per_5h)
-        .bind(app.limits.shared_tokens_per_day)
-        .fetch_one(&mut **tx)
-        .await?;
-    match at {
+async fn check_usage(limits: &yn_core::config::Limits, tx: &mut impl StoreTx) -> Result<()> {
+    match tx.usage_free_at(limits.shared_tokens_per_5h, limits.shared_tokens_per_day).await? {
         Some(at) => Err(limit_reached(at)),
         None => Ok(()),
     }
@@ -691,15 +663,11 @@ fn limit_reached(at: time::OffsetDateTime) -> Error {
 /// Checks the limit and writes down the most the call should use. The database does both under
 /// the person's own lock, so questions sent together cannot all pass. Gives the id to correct
 /// afterwards.
-async fn reserve_usage(app: &Gateway, caller: &Caller, tokens: u64) -> Result<Uuid> {
-    let mut tx = caller.begin(&app.db).await?;
-    let (id, at): (Option<Uuid>, Option<time::OffsetDateTime>) =
-        sqlx::query_as("SELECT id, retry_at FROM reserve_usage($1, $2, $3)")
-            .bind(i32::try_from(tokens).unwrap_or(i32::MAX))
-            .bind(app.limits.shared_tokens_per_5h)
-            .bind(app.limits.shared_tokens_per_day)
-            .fetch_one(&mut *tx)
-            .await?;
+async fn reserve_usage<S: Store>(app: &Gateway<S>, caller: &Caller, tokens: u64) -> Result<Uuid> {
+    let mut tx = app.store.begin(caller).await?;
+    let tokens = i32::try_from(tokens).unwrap_or(i32::MAX);
+    let (per_5h, per_day) = (app.limits.shared_tokens_per_5h, app.limits.shared_tokens_per_day);
+    let (id, at) = tx.reserve_usage(tokens, per_5h, per_day).await?;
     if let Some(at) = at {
         return Err(limit_reached(at));
     }
@@ -714,13 +682,13 @@ struct Route {
     allowed: bool,
 }
 
-async fn route_to(tx: &mut Tx, endpoint: &Endpoint) -> Result<Route> {
+async fn route_to(tx: &mut impl StoreTx, endpoint: &Endpoint) -> Result<Route> {
     let (base_url, url) = netguard::normalize(&endpoint.base_url)?;
     let allowed = granted(tx, endpoint.account_id, &url).await?;
     Ok(Route { base_url, url, allowed })
 }
 
-fn lane_for(app: &Gateway, endpoint: &Endpoint) -> Arc<Lane> {
+fn lane_for<S>(app: &Gateway<S>, endpoint: &Endpoint) -> Arc<Lane> {
     let shared = endpoint.account_id.is_none();
     let slots = if shared { app.limits.shared_model_concurrency } else { app.limits.own_model_concurrency };
     // The lock is held only to look up or add an entry, so a poisoned one still holds a good map.
@@ -728,7 +696,7 @@ fn lane_for(app: &Gateway, endpoint: &Endpoint) -> Arc<Lane> {
     lanes.entry(endpoint.id).or_insert_with(|| Arc::new(Lane::new(slots))).clone()
 }
 
-async fn wait_for_slot(app: &Gateway, lane: &Lane, caller: &Caller) -> Result<Slot> {
+async fn wait_for_slot<S>(app: &Gateway<S>, lane: &Lane, caller: &Caller) -> Result<Slot> {
     let wait = Duration::from_secs(app.limits.model_wait_seconds);
     let slot = async {
         match caller {
@@ -742,8 +710,8 @@ async fn wait_for_slot(app: &Gateway, lane: &Lane, caller: &Caller) -> Result<Sl
 }
 
 /// One call to a person's chosen model, which runs to the end once it starts.
-struct Chatting {
-    app: Arc<Gateway>,
+struct Chatting<S> {
+    app: Arc<Gateway<S>>,
     caller: Caller,
     me: Uuid,
     endpoint: Endpoint,
@@ -752,7 +720,7 @@ struct Chatting {
     lane: Arc<Lane>,
 }
 
-impl Chatting {
+impl<S: Store> Chatting<S> {
     fn key(&self) -> Result<Option<String>> {
         let e = &self.endpoint;
         let Some(cipher) = &e.key_cipher else {
@@ -777,18 +745,16 @@ impl Chatting {
     async fn settle(&self, reservation: Option<Uuid>, spent: u64) -> Result<()> {
         if let Some(id) = reservation {
             let spent = i32::try_from(spent).unwrap_or(i32::MAX);
-            sqlx::query("SELECT settle_usage($1, $2)").bind(id).bind(spent).execute(&self.app.db).await?;
+            self.app.store.settle_usage(id, spent).await?;
         }
         Ok(())
     }
 
-    fn log(&self, started: Instant, result: &Result<serde_json::Value>) {
+    /// What the log keeps of a call: who, how long and how it ended, never what was said.
+    fn record(&self, took: Duration, result: &Result<serde_json::Value>) -> serde_json::Value {
         let shared = self.endpoint.account_id.is_none();
-        yn_core::log::info(
-            "model_call",
-            serde_json::json!({"account_id": self.me, "shared": shared, "duration_ms": started.elapsed().as_millis() as u64,
-                "error_code": result.as_ref().err().map(|e| e.code)}),
-        );
+        serde_json::json!({"account_id": self.me, "shared": shared, "duration_ms": took.as_millis() as u64,
+            "error_code": result.as_ref().err().map(|e| e.code)})
     }
 
     /// Calls the model once. Also gives the tokens spent.
@@ -833,20 +799,20 @@ impl Chatting {
         let reservation = self.reserve(context).await?;
         let started = Instant::now();
         let (result, spent) = self.call_in_turn(&client, key.as_deref(), context).await;
-        self.log(started, &result);
+        yn_core::log::info("model_call", self.record(started.elapsed(), &result));
         self.settle(reservation, spent).await?;
         content(&result?).ok_or_else(|| unusable(UNREADABLE_REPLY))
     }
 }
 
-async fn chat(
-    State(app): State<Arc<Gateway>>,
+async fn chat<S: Store>(
+    State(app): State<Arc<Gateway<S>>>,
     caller: Caller,
     Body(request): Body<ChatRequest>,
 ) -> Result<Json<ChatReply>> {
     let (mut tx, me, endpoint) = open(&app, &caller).await?;
     if endpoint.account_id.is_none() {
-        check_usage(&app, &mut tx).await?;
+        check_usage(&app.limits, &mut tx).await?;
     }
     let route = route_to(&mut tx, &endpoint).await?;
     drop(tx);
@@ -1051,3 +1017,7 @@ mod rate_limits {
         assert_eq!(busy(StatusCode::SERVICE_UNAVAILABLE.as_u16()).message, down().message);
     }
 }
+
+#[cfg(test)]
+#[path = "gateway_tests.rs"]
+mod handlers;

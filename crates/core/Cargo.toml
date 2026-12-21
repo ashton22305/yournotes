@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+# Fakes of the other services, for the tests of the crates that use them (a dev-dependency feature).
+testkit = []
+
 [dependencies]
 axum.workspace = true
 base64.workspace = true

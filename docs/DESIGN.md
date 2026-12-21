@@ -1034,7 +1034,7 @@ CI also runs checks that need no judgement, and each fails the build (`.github/w
 | `hadolint`, `trivy config`, `docker compose config`, `gitleaks` | Dockerfiles, container settings, Compose files, secrets in the history |
 | `cargo llvm-cov --fail-under-lines 85 --fail-under-functions 90` | At least 85% of the Rust lines and 90% of the functions are run by the cargo tests (unit, database and service tests). Nothing is left out, the start-up code in `src/bin` included |
 | `npm test` (in the test workflow) | At least 85% of the lines and 90% of the functions of `web/src` are run by the unit and component tests (Vitest) |
-| `cargo mutants --in-diff` (pull requests, except those of the first pass, whose whole codebase was new, and of the second) | Each changed line of Rust is altered a little, and the tests must fail: first those of the crate the line is in, then, if they notice nothing, every test. A test that passes either way proves nothing |
+| `cargo mutants --in-diff` (pull requests, except those of the first pass, whose whole codebase was new, and of the second) | Each changed line of Rust is altered a little, and the unit tests of its crate must fail; for the queries in `store.rs`, the database and service tests. A test that passes either way proves nothing |
 
 Mutation testing covers only the lines a pull request changes, so its cost follows the size of the
 change. It runs the unit, database and service tests; the upload loop, which only the end-to-end
@@ -1045,6 +1045,14 @@ process, against a real Postgres, Azurite, the test provider and the real parser
 own, with the PDFium library from `scripts/fetch-pdfium`), and walk through what a person does: sign
 in, add a model, add a PDF, ask, and try to reach someone else's data. The end-to-end
 tests still run the real containers.
+
+Unit tests cover each part on its own; the integration tests in `tests/` check that the parts work
+together, and a unit test is never replaced by one of them. So that a part can be tested alone:
+
+- A crate reaches the database only through a trait, implemented with the queries in its
+  `store.rs`, and reaches another service only through a trait. Unit tests put fakes behind both.
+- `store.rs` holds queries and the reading of their rows, and no decisions. The database tests check
+  what the queries and the access rules do, which a fake cannot.
 
 `tests/programs` runs every program in `src/bin` as a process, told everything through its
 environment as Compose does, and stops it with SIGTERM. A process that is killed writes no coverage,

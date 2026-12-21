@@ -1,9 +1,10 @@
 //! api: quizzes and attempts at them. The answer key and a question's sources are sent only once
 //! that question has been answered in the attempt being read.
 
-use crate::api::Api;
+use crate::api::{Api, Parts};
 use crate::chat::{Citation, shown};
 use crate::content::{delete, find_notebook};
+use crate::store::{Doomed, Transaction};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
@@ -11,65 +12,52 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
-use yn_core::db::{self, Tx};
 use yn_core::error::{Error, Result};
+use yn_core::storage::JobQueue;
 use yn_core::web::{Body, Session};
 
-pub fn routes() -> Router<Arc<Api>> {
+pub fn routes<P: Parts>() -> Router<Arc<Api<P>>> {
     Router::new()
-        .route("/api/notebooks/{id}/quizzes", get(list).post(add))
-        .route("/api/quizzes/{id}", get(one).delete(remove))
-        .route("/api/quizzes/{id}/attempts", post(begin))
-        .route("/api/attempts/{id}", get(attempt))
-        .route("/api/attempts/{id}/answers", post(answer))
+        .route("/api/notebooks/{id}/quizzes", get(list::<P>).post(add::<P>))
+        .route("/api/quizzes/{id}", get(one::<P>).delete(remove::<P>))
+        .route("/api/quizzes/{id}/attempts", post(begin::<P>))
+        .route("/api/attempts/{id}", get(attempt::<P>))
+        .route("/api/attempts/{id}/answers", post(answer::<P>))
 }
 
 #[derive(Serialize, sqlx::FromRow)]
-struct Quiz {
-    id: Uuid,
-    title: String,
-    requested: i32,
+pub struct Quiz {
+    pub id: Uuid,
+    pub title: String,
+    pub requested: i32,
     /// How many questions it has.
-    questions: i64,
-    status: String,
-    error: Option<String>,
+    pub questions: i64,
+    pub status: String,
+    pub error: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
-    created: time::OffsetDateTime,
+    pub created: time::OffsetDateTime,
 }
 
-const QUIZ: &str = "SELECT q.id, q.title, q.requested,
-    (SELECT count(*) FROM quiz_question x WHERE x.quiz_id = q.id) AS questions,
-    q.status, q.error, q.created_at AS created FROM quiz q";
-
-async fn read(tx: &mut Tx, id: Uuid) -> Result<Quiz> {
-    let sql = sqlx::AssertSqlSafe(format!("{QUIZ} WHERE q.id = $1"));
-    sqlx::query_as(sql).bind(id).fetch_optional(&mut **tx).await?.ok_or_else(Error::not_found)
+async fn read(tx: &mut impl Transaction, id: Uuid) -> Result<Quiz> {
+    tx.quiz(id).await?.ok_or_else(Error::not_found)
 }
 
-/// A transaction as the signed-in caller.
-async fn signed_in(app: &Api, token: &str) -> Result<Tx> {
-    let mut tx = db::as_session(&app.db, token).await?;
-    app.signed_in(&mut tx).await?;
-    Ok(tx)
-}
-
-async fn list(
-    State(app): State<Arc<Api>>,
+async fn list<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
     Session(token): Session,
     Path(notebook): Path<Uuid>,
 ) -> Result<Json<Vec<Quiz>>> {
-    let mut tx = signed_in(&app, &token).await?;
+    let mut tx = app.session(&token).await?;
     find_notebook(&mut tx, notebook).await?;
-    let sql = sqlx::AssertSqlSafe(format!("{QUIZ} WHERE q.notebook_id = $1 ORDER BY q.created_at DESC"));
-    Ok(Json(sqlx::query_as(sql).bind(notebook).fetch_all(&mut *tx).await?))
+    Ok(Json(tx.quizzes(notebook).await?))
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Wanted {
-    count: i32,
-    files: Vec<Uuid>,
-    notes: Vec<Uuid>,
+pub struct Wanted {
+    pub count: i32,
+    pub files: Vec<Uuid>,
+    pub notes: Vec<Uuid>,
 }
 
 fn check_count(count: i32, max: i32) -> Result<()> {
@@ -79,22 +67,18 @@ fn check_count(count: i32, max: i32) -> Result<()> {
     Ok(())
 }
 
-const CREATE: &str = "SELECT quiz_id, job_id FROM create_quiz($1, $2, $3, $4, $5, $6)";
-
-async fn create(app: &Api, token: &str, notebook: Uuid, wanted: &Wanted) -> Result<(Quiz, Uuid)> {
+async fn create<P: Parts>(app: &Api<P>, token: &str, notebook: Uuid, wanted: &Wanted) -> Result<(Quiz, Uuid)> {
     check_count(wanted.count, app.limits.quiz_max_questions)?;
-    let mut tx = signed_in(app, token).await?;
+    let mut tx = app.session(token).await?;
     let title_chars = i32::try_from(app.limits.title_chars).unwrap_or(i32::MAX);
-    let query = sqlx::query_as(CREATE).bind(notebook).bind(&wanted.files).bind(&wanted.notes).bind(wanted.count);
-    let query = query.bind(title_chars).bind(yn_core::log::request_id());
-    let (id, job): (Uuid, Uuid) = query.fetch_one(&mut *tx).await?;
+    let (id, job) = tx.create_quiz(notebook, wanted, title_chars).await?;
     let made = read(&mut tx, id).await?;
     tx.commit().await?;
     Ok((made, job))
 }
 
-async fn add(
-    State(app): State<Arc<Api>>,
+async fn add<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
     Session(token): Session,
     Path(notebook): Path<Uuid>,
     Body(wanted): Body<Wanted>,
@@ -110,19 +94,13 @@ async fn add(
 
 /// One sitting, as listed with its quiz.
 #[derive(Serialize, sqlx::FromRow)]
-struct Sitting {
-    id: Uuid,
-    answered: i64,
-    correct: i64,
+pub struct Sitting {
+    pub id: Uuid,
+    pub answered: i64,
+    pub correct: i64,
     #[serde(with = "time::serde::rfc3339")]
-    created: time::OffsetDateTime,
+    pub created: time::OffsetDateTime,
 }
-
-const SITTINGS: &str = "SELECT a.id, count(r.question_id) AS answered,
-    count(*) FILTER (WHERE r.choice = q.correct) AS correct, a.created_at AS created
-    FROM quiz_attempt a LEFT JOIN quiz_response r ON r.attempt_id = a.id
-    LEFT JOIN quiz_question q ON q.id = r.question_id
-    WHERE a.quiz_id = $1 GROUP BY a.id ORDER BY a.created_at DESC";
 
 #[derive(Serialize)]
 struct Detail {
@@ -131,28 +109,36 @@ struct Detail {
     attempts: Vec<Sitting>,
 }
 
-async fn one(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<Json<Detail>> {
-    let mut tx = signed_in(&app, &token).await?;
+async fn one<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
+    Session(token): Session,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Detail>> {
+    let mut tx = app.session(&token).await?;
     let quiz = read(&mut tx, id).await?;
-    let attempts = sqlx::query_as(SITTINGS).bind(id).fetch_all(&mut *tx).await?;
+    let attempts = tx.sittings(id).await?;
     Ok(Json(Detail { quiz, attempts }))
 }
 
-async fn remove(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<StatusCode> {
-    delete(&app, &token, "SELECT delete_quiz($1)", id).await
+async fn remove<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
+    Session(token): Session,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode> {
+    delete(&app, &token, Doomed::Quiz, id).await
 }
 
 #[derive(sqlx::FromRow)]
-struct QuestionRow {
-    id: Uuid,
-    number: i32,
-    body: String,
-    options: Vec<String>,
-    choice: Option<i32>,
+pub struct QuestionRow {
+    pub id: Uuid,
+    pub number: i32,
+    pub body: String,
+    pub options: Vec<String>,
+    pub choice: Option<i32>,
     /// The key, which the query leaves out until there is a choice.
-    correct: Option<i32>,
+    pub correct: Option<i32>,
     /// `deleted` or `changed` when a file, link or note it came from no longer is what it was.
-    mark: Option<String>,
+    pub mark: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -180,27 +166,9 @@ fn asked(row: QuestionRow, citations: &[Citation]) -> Asked {
     Asked { id: row.id, number: row.number, text: row.body, options: row.options, mark: row.mark, answer: given }
 }
 
-const QUESTIONS: &str = "SELECT q.id, q.number, q.body, q.options, r.choice,
-    CASE WHEN r.choice IS NOT NULL THEN q.correct END AS correct,
-    (SELECT CASE WHEN bool_or(num_nonnulls(c.source_id, c.note_version_id) = 0) THEN 'deleted'
-                 WHEN bool_or(v.id <> n.current_version OR EXISTS (SELECT 1 FROM source later
-                      WHERE later.link_id = s.link_id AND later.created_at > s.created_at
-                        AND later.status = 'ready')) THEN 'changed' END
-     FROM quiz_citation c LEFT JOIN note_version v ON v.id = c.note_version_id
-     LEFT JOIN note n ON n.id = v.note_id LEFT JOIN source s ON s.id = c.source_id
-     WHERE c.question_id = q.id) AS mark
-    FROM quiz_attempt a JOIN quiz_question q ON q.quiz_id = a.quiz_id
-    LEFT JOIN quiz_response r ON r.attempt_id = a.id AND r.question_id = q.id
-    WHERE a.id = $1 ORDER BY q.number";
-/// Only of questions already answered in this attempt. `message_id` is the question here.
-const CITATIONS: &str = "SELECT c.question_id AS message_id, c.number, c.source_id AS file, v.note_id AS note,
-    c.note_version_id AS version, c.source_title AS title, c.location, NULL::uuid AS picture
-    FROM quiz_citation c JOIN quiz_response r ON r.question_id = c.question_id AND r.attempt_id = $1
-    LEFT JOIN note_version v ON v.id = c.note_version_id ORDER BY c.number";
-
-async fn read_questions(tx: &mut Tx, attempt: Uuid) -> Result<Vec<Asked>> {
-    let rows: Vec<QuestionRow> = sqlx::query_as(QUESTIONS).bind(attempt).fetch_all(&mut **tx).await?;
-    let citations: Vec<Citation> = sqlx::query_as(CITATIONS).bind(attempt).fetch_all(&mut **tx).await?;
+async fn read_questions(tx: &mut impl Transaction, attempt: Uuid) -> Result<Vec<Asked>> {
+    let rows = tx.questions(attempt).await?;
+    let citations = tx.quiz_citations(attempt).await?;
     Ok(rows.into_iter().map(|row| asked(row, &citations)).collect())
 }
 
@@ -212,29 +180,27 @@ struct Attempt {
     questions: Vec<Asked>,
 }
 
-async fn read_attempt(tx: &mut Tx, id: Uuid) -> Result<Attempt> {
-    let find = "SELECT q.id, q.title FROM quiz_attempt a JOIN quiz q ON q.id = a.quiz_id WHERE a.id = $1";
-    let found: Option<(Uuid, String)> = sqlx::query_as(find).bind(id).fetch_optional(&mut **tx).await?;
-    let (quiz, title) = found.ok_or_else(Error::not_found)?;
+async fn read_attempt(tx: &mut impl Transaction, id: Uuid) -> Result<Attempt> {
+    let (quiz, title) = tx.attempt_quiz(id).await?.ok_or_else(Error::not_found)?;
     Ok(Attempt { id, quiz, title, questions: read_questions(tx, id).await? })
 }
 
-async fn attempt(State(app): State<Arc<Api>>, Session(token): Session, Path(id): Path<Uuid>) -> Result<Json<Attempt>> {
-    let mut tx = signed_in(&app, &token).await?;
+async fn attempt<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
+    Session(token): Session,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Attempt>> {
+    let mut tx = app.session(&token).await?;
     Ok(Json(read_attempt(&mut tx, id).await?))
 }
 
-const BEGIN: &str = "INSERT INTO quiz_attempt (account_id, notebook_id, quiz_id)
-    SELECT account_id, notebook_id, id FROM quiz WHERE id = $1 AND status = 'ready' RETURNING id";
-
-async fn begin(
-    State(app): State<Arc<Api>>,
+async fn begin<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
     Session(token): Session,
     Path(quiz): Path<Uuid>,
 ) -> Result<(StatusCode, Json<Attempt>)> {
-    let mut tx = signed_in(&app, &token).await?;
-    let made: Option<(Uuid,)> = sqlx::query_as(BEGIN).bind(quiz).fetch_optional(&mut *tx).await?;
-    let Some((id,)) = made else {
+    let mut tx = app.session(&token).await?;
+    let Some(id) = tx.begin_attempt(quiz).await? else {
         read(&mut tx, quiz).await?;
         return Err(Error::conflict("That quiz isn't ready."));
     };
@@ -251,33 +217,26 @@ struct Choice {
     choice: i32,
 }
 
-const OPTIONS: &str = "SELECT cardinality(q.options) FROM quiz_attempt a
-    JOIN quiz_question q ON q.quiz_id = a.quiz_id WHERE a.id = $1 AND q.id = $2";
-const RESPOND: &str = "INSERT INTO quiz_response (account_id, notebook_id, quiz_id, attempt_id, question_id, choice)
-    SELECT account_id, notebook_id, quiz_id, id, $2, $3 FROM quiz_attempt WHERE id = $1 ON CONFLICT DO NOTHING";
-
 /// Records a choice, once.
-async fn respond(tx: &mut Tx, attempt: Uuid, given: &Choice) -> Result<()> {
-    let found = sqlx::query_as(OPTIONS).bind(attempt).bind(given.question).fetch_optional(&mut **tx).await?;
-    let (options,): (i32,) = found.ok_or_else(Error::not_found)?;
+async fn respond(tx: &mut impl Transaction, attempt: Uuid, given: &Choice) -> Result<()> {
+    let options = tx.option_count(attempt, given.question).await?.ok_or_else(Error::not_found)?;
     if !(0..options).contains(&given.choice) {
         return Err(Error::invalid("Choose one of the options."));
     }
-    let query = sqlx::query(RESPOND).bind(attempt).bind(given.question).bind(given.choice);
-    if query.execute(&mut **tx).await?.rows_affected() == 0 {
+    if tx.respond(attempt, given.question, given.choice).await? == 0 {
         return Err(Error::conflict("That question is already answered."));
     }
     Ok(())
 }
 
 /// Answers one question, and returns it with the key and its sources.
-async fn answer(
-    State(app): State<Arc<Api>>,
+async fn answer<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
     Session(token): Session,
     Path(id): Path<Uuid>,
     Body(given): Body<Choice>,
 ) -> Result<Json<Asked>> {
-    let mut tx = signed_in(&app, &token).await?;
+    let mut tx = app.session(&token).await?;
     respond(&mut tx, id, &given).await?;
     let questions = read_questions(&mut tx, id).await?;
     tx.commit().await?;

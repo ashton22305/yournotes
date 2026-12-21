@@ -2,8 +2,9 @@
 //! is then stored and read like an upload. Each saved copy is a file of its own, so an old answer
 //! still opens the copy it used.
 
-use crate::api::Api;
+use crate::api::{Api, Parts};
 use crate::content::{FileView, INTERRUPTED, Incoming, Started, abandon, max_bytes, queued};
+use crate::store::Transaction;
 use axum::extract::{Path, Request, State};
 use axum::http::{StatusCode, header};
 use axum::routing::post;
@@ -13,13 +14,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 use uuid::Uuid;
-use yn_core::db;
 use yn_core::error::{Error, Result};
 use yn_core::netguard::page_url;
 use yn_core::web::{Body, Session, clean_line};
+use yn_fetcher::fetcher::Fetch;
 
-pub fn routes() -> Router<Arc<Api>> {
-    Router::new().route("/api/notebooks/{id}/links", post(add)).route("/api/links/{id}/refresh", post(refresh))
+pub fn routes<P: Parts>() -> Router<Arc<Api<P>>> {
+    Router::new()
+        .route("/api/notebooks/{id}/links", post(add::<P>))
+        .route("/api/links/{id}/refresh", post(refresh::<P>))
 }
 
 const NOT_READ: &str = "That link doesn't lead to a web page or a kind of file yournotes reads.";
@@ -60,11 +63,11 @@ fn of_a_link(e: Error) -> Error {
 }
 
 /// Fetches `url` into the upload `id`: the job to run, and the copy that is now the latest.
-async fn fetch_into(app: &Api, token: &str, id: Uuid, url: &str) -> Result<(Option<Uuid>, FileView)> {
+async fn fetch_into<P: Parts>(app: &Api<P>, token: &str, id: Uuid, url: &str) -> Result<(Option<Uuid>, FileView)> {
     // The fetcher has its own time limit; this one only guards against it never answering.
     let stall = Duration::from_secs(app.limits.upload_stall_seconds);
     let timeout = Duration::from_secs(app.limits.fetch_seconds) + stall;
-    let reply = yn_fetcher::fetcher::ask(&app.http, &app.fetcher_url, url, timeout).await?;
+    let reply = app.fetcher.ask(url, timeout).await?;
     let (path, said) = described(&reply);
     let request = Request::new(axum::body::Body::from_stream(reply.bytes_stream()));
     let started = Started::read(request, stall).await.map_err(|_| Error::invalid(BROKEN_OFF))?;
@@ -76,13 +79,13 @@ async fn fetch_into(app: &Api, token: &str, id: Uuid, url: &str) -> Result<(Opti
 }
 
 /// Fetches into an upload just opened, giving the upload up if that fails.
-async fn save(app: &Api, token: &str, id: Uuid, url: &str) -> Result<(StatusCode, Json<FileView>)> {
+async fn save<P: Parts>(app: &Api<P>, token: &str, id: Uuid, url: &str) -> Result<(StatusCode, Json<FileView>)> {
     let result = fetch_into(app, token, id, url).await;
     if result.is_err() {
-        abandon(app, token, id).await?;
+        abandon(&app.store, token, id).await?;
     }
     let (job, view) = result?;
-    Ok((queued(app, job, view.id).await, Json(view)))
+    Ok((queued(&app.queue, job, view.id).await, Json(view)))
 }
 
 /// Runs `work` to its end even if the request is given up, so that no upload is left half open.
@@ -91,18 +94,16 @@ async fn finished<T: Send + 'static>(work: impl Future<Output = Result<T>> + Sen
 }
 
 /// Records the link and opens the upload for its first copy, before anything is fetched.
-async fn start(app: &Api, token: &str, notebook: Uuid, url: &Url) -> Result<Uuid> {
+async fn start<P: Parts>(app: &Api<P>, token: &str, notebook: Uuid, url: &Url) -> Result<Uuid> {
     let title = title_of(url, app.limits.name_chars)?;
-    let mut tx = db::as_session(&app.db, token).await?;
-    app.signed_in(&mut tx).await?;
-    let query = sqlx::query_as("SELECT start_link($1, $2, $3)").bind(notebook).bind(url.as_str()).bind(title);
-    let (id,): (Uuid,) = query.fetch_one(&mut *tx).await?;
+    let mut tx = app.session(token).await?;
+    let id = tx.start_link(notebook, url.as_str(), &title).await?;
     tx.commit().await?;
     Ok(id)
 }
 
-async fn add(
-    State(app): State<Arc<Api>>,
+async fn add<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
     Session(token): Session,
     Path(notebook): Path<Uuid>,
     Body(body): Body<NewLink>,
@@ -116,17 +117,16 @@ async fn add(
 }
 
 /// Opens the upload for a link's next copy: its id, and the address to fetch.
-async fn restart(app: &Api, token: &str, link: Uuid) -> Result<(Uuid, String)> {
-    let mut tx = db::as_session(&app.db, token).await?;
-    app.signed_in(&mut tx).await?;
-    let (id,): (Uuid,) = sqlx::query_as("SELECT start_refresh($1)").bind(link).fetch_one(&mut *tx).await?;
-    let (url,): (String,) = sqlx::query_as("SELECT url FROM link WHERE id = $1").bind(link).fetch_one(&mut *tx).await?;
+async fn restart<P: Parts>(app: &Api<P>, token: &str, link: Uuid) -> Result<(Uuid, String)> {
+    let mut tx = app.session(token).await?;
+    let id = tx.start_refresh(link).await?;
+    let url = tx.link_url(link).await?;
     tx.commit().await?;
     Ok((id, url))
 }
 
-async fn refresh(
-    State(app): State<Arc<Api>>,
+async fn refresh<P: Parts>(
+    State(app): State<Arc<Api<P>>>,
     Session(token): Session,
     Path(link): Path<Uuid>,
 ) -> Result<(StatusCode, Json<FileView>)> {

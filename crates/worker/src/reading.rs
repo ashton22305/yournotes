@@ -1,15 +1,18 @@
 //! Reading a file's pictures: what each says is transcribed, to be searched and quoted, and the
 //! whole picture is described, for search alone. The file's text is searchable before this starts.
 
+use crate::store::{Jobs, Mark, Pending};
 use crate::worker::Worker;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
-use yn_core::db;
 use yn_core::error::{Code, Dependency, Error, Result};
-use yn_core::llm::{Chat, ChatRequest, Image, parse_reply};
+use yn_core::llm::{Chat, ChatRequest, Embeddings, Image, parse_reply};
 use yn_core::llm::{GAVE_WAY, REFUSED, REPLY_TOO_LARGE, TIMED_OUT, UNREADABLE_REPLY};
+use yn_core::model_client::{Model, ModelGateway};
+use yn_core::parsing::Parse;
+use yn_core::storage::{BlobStore, JobQueue};
 
 const READ: &str = "You read one picture of a page, a slide or an image from a student's own \
 material. In \"transcription\", write out all the text in the picture exactly as it is written, \
@@ -49,34 +52,7 @@ pub async fn read<C: Chat>(model: &C, image: Image, max_tokens: u32) -> Result<O
     Ok(None)
 }
 
-#[derive(sqlx::FromRow)]
-struct Pending {
-    id: Uuid,
-    media_type: String,
-}
-
-const PENDING: &str = "SELECT id, media_type FROM picture WHERE source_id = $1 AND state = 'pending' ORDER BY unit";
-const HELD: &str = "SELECT count(*), count(*) FILTER (WHERE state = 'unread'),
-    EXISTS (SELECT 1 FROM chunk WHERE source_id = $1) FROM picture WHERE source_id = $1";
-const UNREAD_ALL: &str = "UPDATE picture SET state = 'unread' WHERE source_id = $1 AND state = 'pending'";
-const TIMED_OUT_ONCE: &str = "UPDATE picture SET timeouts = timeouts + 1 WHERE id = $1 RETURNING timeouts";
-const REFUSED_ONCE: &str = "UPDATE picture SET refusals = refusals + 1 WHERE id = $1 RETURNING refusals";
-const PROGRESS: &str = "SELECT count(*) FILTER (WHERE state = 'read'),
-    count(*) FILTER (WHERE state = 'unread' AND timeouts >= $2) FROM picture WHERE source_id = $1";
-// What the job waited for before it got somewhere says nothing about the next wait.
-const RESET_WAITS: &str = "UPDATE job SET waits = 0 WHERE source_id = $1";
 const SEVERAL_REFUSED: &str = "The model refused or couldn't answer about several pictures in a row.";
-const SET_NOTICE: &str = "UPDATE source SET notice = $2 WHERE id = $1";
-const PAGE_TEXT: &str = "SELECT s.body FROM segment s JOIN picture p ON p.source_id = s.source_id AND p.unit = s.unit
-    WHERE p.id = $1";
-const INSERT_PICTURE_PASSAGE: &str = "INSERT INTO chunk
-    (account_id, notebook_id, source_id, seq, location, body, kind)
-    SELECT p.account_id, p.notebook_id, p.source_id,
-           coalesce((SELECT max(seq) + 1 FROM chunk WHERE source_id = p.source_id), 0), p.location, $2, $3
-    FROM picture p WHERE p.id = $1";
-const COUNT_PASSAGES: &str = "UPDATE job SET chunks_total = (SELECT count(*) FROM chunk WHERE source_id = $1)
-    WHERE source_id = $1";
-
 const NOTHING_READ: &str = "Nothing could be read from this file.";
 
 /// Why the pictures that were left are not going to be read.
@@ -144,6 +120,18 @@ fn beyond<'a>(transcription: &'a str, text: &str) -> &'a str {
     if transcription.lines().all(|line| line.trim().is_empty() || held(line)) { "" } else { transcription }
 }
 
+/// The passages a reading adds to a page that already says `layer`, each with its kind.
+fn passages_of(reading: &Reading, layer: &str, target: usize, max: usize) -> Vec<(String, &'static str)> {
+    let transcription = beyond(&reading.transcription, layer);
+    let mut passages = Vec::new();
+    for (text, kind) in [(transcription, "transcription"), (reading.description.as_str(), "description")] {
+        // NUL cannot be stored.
+        let text = text.replace('\0', "");
+        passages.extend(yn_core::chunking::chunk(&text, target, max).iter().map(|body| ((*body).to_owned(), kind)));
+    }
+    passages
+}
+
 /// How one picture went.
 enum Outcome {
     Read,
@@ -169,20 +157,26 @@ enum Turn {
     Done(Option<Why>),
 }
 
-impl Worker {
+impl<S, B, Q, E, G, P> Worker<S, B, Q, E, G, P>
+where
+    S: Jobs,
+    B: BlobStore,
+    Q: JobQueue,
+    E: Embeddings,
+    G: ModelGateway,
+    P: Parse,
+{
     /// Publishes the text, then reads a share of the pictures that are waiting. False when some
     /// still wait for another turn. With a model that reads no images they are all left unread.
     /// Fails a file of which nothing at all could be read.
     pub(super) async fn read_pictures(&self, lease: &str, source: Uuid) -> Result<bool> {
-        let mut tx = db::as_lease(&self.db, lease).await?;
-        let pending: Vec<Pending> = sqlx::query_as(PENDING).bind(source).fetch_all(&mut *tx).await?;
-        drop(tx);
+        let pending = self.db.pending_pictures(lease, source).await?;
         let mut why = None;
         if !pending.is_empty() {
-            self.call(lease, "SELECT ingest_publish_text()").await?;
+            self.db.publish_text(lease).await?;
             why = self.blindness(lease).await?;
             if why.is_some() {
-                self.leave_unread(lease, source).await?;
+                self.db.leave_unread(lease, source).await?;
             } else {
                 match self.read_share(lease, source, &pending).await? {
                     Turn::More => return Ok(false),
@@ -195,13 +189,16 @@ impl Worker {
     }
 
     async fn read_share(&self, lease: &str, source: Uuid, pending: &[Pending]) -> Result<Turn> {
-        let mut doubt = Doubt { proven: self.progress(lease, source).await?.0 > 0, pictures: Vec::new() };
+        let mut doubt = Doubt {
+            proven: self.db.progress(lease, source, self.limits.picture_timeouts).await?.0 > 0,
+            pictures: Vec::new(),
+        };
         for (done, picture) in pending.iter().enumerate() {
             if done >= self.limits.pictures_per_claim && doubt.pictures.is_empty() {
                 return Ok(Turn::More);
             }
             if let Some(why) = self.read_in_turn(lease, source, picture, &mut doubt).await? {
-                self.leave_unread(lease, source).await?;
+                self.db.leave_unread(lease, source).await?;
                 return Ok(Turn::Done(Some(why)));
             }
             self.embed_remaining(lease, source).await?;
@@ -242,7 +239,7 @@ impl Worker {
         picture: &'a Pending,
         doubted: &mut Vec<&'a Pending>,
     ) -> Result<Option<Why>> {
-        if self.count_refusal(lease, picture).await? >= self.limits.picture_refusals {
+        if self.db.count_refusal(lease, picture.id).await? >= self.limits.picture_refusals {
             return Ok(Some(Why::Unusable));
         }
         doubted.push(picture);
@@ -253,14 +250,6 @@ impl Worker {
         Err(self.hold(lease, source, e).await)
     }
 
-    async fn count_refusal(&self, lease: &str, picture: &Pending) -> Result<i32> {
-        let mut tx = db::as_lease(&self.db, lease).await?;
-        sqlx::query("SELECT hold_lease()").execute(&mut *tx).await?;
-        let (refusals,): (i32,) = sqlx::query_as(REFUSED_ONCE).bind(picture.id).fetch_one(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(refusals)
-    }
-
     async fn leave_each(&self, lease: &str, source: Uuid, pictures: &mut Vec<&Pending>) -> Result<()> {
         for picture in pictures.drain(..) {
             self.keep_reading(lease, source, picture, None).await?;
@@ -268,16 +257,9 @@ impl Worker {
         Ok(())
     }
 
-    /// How many of a file's pictures were read, and how many given up for running out of time.
-    async fn progress(&self, lease: &str, source: Uuid) -> Result<(i64, i64)> {
-        let mut tx = db::as_lease(&self.db, lease).await?;
-        let query = sqlx::query_as(PROGRESS).bind(source).bind(self.limits.picture_timeouts);
-        Ok(query.fetch_one(&mut *tx).await?)
-    }
-
     /// Several pictures given up for time and none ever read: the rest are not worth paying for.
     async fn hopeless(&self, lease: &str, source: Uuid) -> Result<bool> {
-        let (read, slow) = self.progress(lease, source).await?;
+        let (read, slow) = self.db.progress(lease, source, self.limits.picture_timeouts).await?;
         Ok(read == 0 && usize::try_from(slow).unwrap_or_default() >= self.limits.picture_failure_run)
     }
 
@@ -295,10 +277,7 @@ impl Worker {
 
     /// A call that ran out of time may have been paid for, so a picture is only tried so often.
     async fn count_timeout(&self, lease: &str, source: Uuid, picture: &Pending, e: Error) -> Result<Outcome> {
-        let mut tx = db::as_lease(&self.db, lease).await?;
-        sqlx::query("SELECT hold_lease()").execute(&mut *tx).await?;
-        let (timeouts,): (i32,) = sqlx::query_as(TIMED_OUT_ONCE).bind(picture.id).fetch_one(&mut *tx).await?;
-        tx.commit().await?;
+        let timeouts = self.db.count_timeout(lease, picture.id).await?;
         if timeouts < self.limits.picture_timeouts {
             return Ok(Outcome::Held(e));
         }
@@ -314,7 +293,7 @@ impl Worker {
             return e;
         }
         let notice = format!("This file's pictures aren't read yet. {} yournotes will try again.", e.message);
-        if let Err(failed) = self.set_notice(lease, source, Some(&notice)).await {
+        if let Err(failed) = self.db.set_notice(lease, source, Some(&notice)).await {
             return failed;
         }
         if e.code == Code::RateLimited {
@@ -322,14 +301,6 @@ impl Worker {
         }
         // Waiting, in words of its own: what the model said is already on the file, and counted.
         Error::unavailable(Dependency::ChatModel)
-    }
-
-    async fn set_notice(&self, lease: &str, source: Uuid, notice: Option<&str>) -> Result<()> {
-        let mut tx = db::as_lease(&self.db, lease).await?;
-        sqlx::query("SELECT hold_lease()").execute(&mut *tx).await?;
-        sqlx::query(SET_NOTICE).bind(source).bind(notice).execute(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(())
     }
 
     /// Why the job's model reads no images, if it does not.
@@ -351,63 +322,23 @@ impl Worker {
 
     /// Saves what was read as passages, and marks the picture, in one transaction.
     async fn keep_reading(&self, lease: &str, source: Uuid, picture: &Pending, reading: Option<Reading>) -> Result<()> {
-        let mut tx = db::as_lease(&self.db, lease).await?;
-        sqlx::query("SELECT hold_lease()").execute(&mut *tx).await?;
         let state = if reading.is_some() { "read" } else { "unread" };
-        if let Some(reading) = reading {
-            self.save_reading(&mut tx, picture, reading).await?;
-        }
-        let mark = "UPDATE picture SET state = $2 WHERE id = $1";
-        sqlx::query(mark).bind(picture.id).bind(state).execute(&mut *tx).await?;
-        sqlx::query(COUNT_PASSAGES).bind(source).execute(&mut *tx).await?;
-        sqlx::query(RESET_WAITS).bind(source).execute(&mut *tx).await?;
-        // Whatever held the pictures up has passed.
-        sqlx::query(SET_NOTICE).bind(source).bind(None::<String>).execute(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    async fn save_reading(&self, tx: &mut db::Tx, picture: &Pending, reading: Reading) -> Result<()> {
-        let (layer,): (String,) = sqlx::query_as(PAGE_TEXT).bind(picture.id).fetch_one(&mut **tx).await?;
-        let transcription = beyond(&reading.transcription, &layer);
-        for (text, kind) in [(transcription, "transcription"), (reading.description.as_str(), "description")] {
-            self.save_picture_passages(tx, picture, text, kind).await?;
-        }
-        Ok(())
-    }
-
-    async fn save_picture_passages(&self, tx: &mut db::Tx, picture: &Pending, text: &str, kind: &str) -> Result<()> {
         let (target, max) = (self.limits.chunk_target_tokens, self.limits.chunk_max_tokens);
-        // NUL cannot be stored.
-        let text = text.replace('\0', "");
-        for body in yn_core::chunking::chunk(&text, target, max) {
-            sqlx::query(INSERT_PICTURE_PASSAGE).bind(picture.id).bind(body).bind(kind).execute(&mut **tx).await?;
-        }
-        Ok(())
-    }
-
-    async fn leave_unread(&self, lease: &str, source: Uuid) -> Result<()> {
-        let mut tx = db::as_lease(&self.db, lease).await?;
-        sqlx::query("SELECT hold_lease()").execute(&mut *tx).await?;
-        sqlx::query(UNREAD_ALL).bind(source).execute(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(())
+        let split = reading.map(|reading| move |layer: &str| passages_of(&reading, layer, target, max));
+        self.db.keep_picture(lease, Mark { source, picture: picture.id, state }, split).await
     }
 
     /// Every picture has been tried: fails a file with nothing to show for them, and otherwise says
     /// how many were not read.
     async fn conclude(&self, lease: &str, source: Uuid, why: Option<Why>) -> Result<()> {
-        let mut tx = db::as_lease(&self.db, lease).await?;
-        let (pictured, unread, passages): (i64, i64, bool) =
-            sqlx::query_as(HELD).bind(source).fetch_one(&mut *tx).await?;
-        drop(tx);
+        let (pictured, unread, passages) = self.db.pictured(lease, source).await?;
         if pictured == 0 {
             return Ok(());
         }
         if !passages {
             return Err(Error::invalid(why.map_or(NOTHING_READ, Why::failure)));
         }
-        self.set_notice(lease, source, notice_of(unread, why).as_deref()).await
+        self.db.set_notice(lease, source, notice_of(unread, why).as_deref()).await
     }
 }
 
@@ -469,5 +400,253 @@ mod tests {
         assert!(notice_of(3, Some(Why::NoModel)).unwrap().contains("No model was chosen"));
         assert!(notice_of(1, None).unwrap().starts_with("1 picture "));
         assert!(notice_of(2, None).unwrap().starts_with("2 pictures "));
+    }
+}
+
+#[cfg(test)]
+mod flow {
+    use crate::fake::{Claim, FakeWorker, run, worker};
+    use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+    use uuid::Uuid;
+    use yn_core::error::{Code, Dependency, Error};
+    use yn_core::llm::{GAVE_WAY, TIMED_OUT};
+    use yn_core::model_client::ModelInfo;
+    use yn_core::storage::BlobStore;
+
+    const FILE: Claim = Claim { id: Uuid::from_u128(9), note: false, quiz: false };
+    const GOOD: &str = r#"{"transcription":"seen\u0000 words","description":"a diagram"}"#;
+
+    /// A parsed file with `pictures` pictures waiting, `text` passages and a model that sees them.
+    async fn pictured(pictures: u128, text: usize) -> FakeWorker {
+        let w = worker();
+        w.db.rows().parsed = true;
+        w.db.rows().passages = text;
+        for id in 1..=pictures {
+            w.db.picture(id, "pending");
+            w.blobs.put(&Uuid::from_u128(id).to_string(), "pixels".into()).await.unwrap();
+        }
+        w.gateway.describe(Ok(ModelInfo { context_size: 1, vision: true }));
+        w
+    }
+
+    /// The model cannot read it, asked twice.
+    fn refuses(w: &FakeWorker) {
+        w.gateway.say("no");
+        w.gateway.say("no");
+    }
+
+    fn fails(w: &FakeWorker, error: Error) {
+        w.gateway.reply(Err(error));
+    }
+
+    fn said(code: Code, message: &str) -> Error {
+        Error::new(code, message)
+    }
+
+    fn notice(w: &FakeWorker) -> String {
+        w.db.rows().notice.clone().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_file_with_no_pictures_is_simply_published() {
+        let w = pictured(0, 1).await;
+        assert_eq!(run(&w, FILE).await, ["start", "publish"]);
+    }
+
+    #[tokio::test]
+    async fn a_picture_is_sent_to_the_model_and_what_is_new_in_it_saved_with_the_text_published_first() {
+        let w = pictured(1, 0).await;
+        w.db.rows().page_text = "page".into();
+        w.gateway.say(GOOD);
+        let log = run(&w, FILE).await;
+        assert_eq!(log, ["start", "publish text", "read 1", "notice", "publish"]);
+        let image = w.gateway.requests()[0].messages[1].images[0].clone();
+        assert_eq!((image.label.as_str(), image.media_type.as_str()), ("The picture:", "image/png"));
+        assert_eq!(image.data, BASE64.encode("pixels"));
+        assert_eq!(w.gateway.requests()[0].max_tokens, w.limits.picture_read_max_tokens);
+        let want = [("seen words".to_owned(), "transcription"), ("a diagram".to_owned(), "description")];
+        assert_eq!(w.db.rows().picture_passages, want);
+        assert_eq!(w.db.rows().notice, None);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_cannot_see_or_is_gone_leaves_every_picture_and_says_why() {
+        for (info, why) in [
+            (Ok(ModelInfo { context_size: 1, vision: false }), "can't read images"),
+            (Err(Error::conflict("none chosen")), "No model was chosen"),
+        ] {
+            let mut w = pictured(2, 1).await;
+            w.gateway = Default::default();
+            w.gateway.describe(info);
+            let log = run(&w, FILE).await;
+            assert_eq!(log, ["start", "publish text", "leave unread", "notice", "publish"]);
+            assert!(notice(&w).contains(why), "{}", notice(&w));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_with_nothing_but_pictures_nobody_can_read_fails() {
+        let mut w = pictured(1, 0).await;
+        w.gateway = Default::default();
+        w.gateway.describe(Ok(ModelInfo { context_size: 1, vision: false }));
+        let log = run(&w, FILE).await;
+        assert!(log.last().unwrap().starts_with("fail No text was found in this file, and your model can't"));
+    }
+
+    #[tokio::test]
+    async fn a_gateway_that_cannot_say_what_the_model_is_keeps_the_job_waiting() {
+        let mut w = pictured(1, 1).await;
+        w.gateway = Default::default();
+        assert_eq!(run(&w, FILE).await, ["start", "publish text", "release waiting"]);
+        assert_eq!(w.db.states(), ["pending"]);
+    }
+
+    #[tokio::test]
+    async fn only_a_share_of_the_pictures_is_read_in_a_turn() {
+        let mut w = pictured(2, 1).await;
+        w.limits.pictures_per_claim = 1;
+        w.gateway.say(GOOD);
+        assert_eq!(run(&w, FILE).await, ["start", "publish text", "read 1", "release turn"]);
+        assert_eq!(w.db.states(), ["read", "pending"]);
+    }
+
+    #[tokio::test]
+    async fn a_share_is_not_cut_off_while_a_refusal_is_in_doubt() {
+        let mut w = pictured(2, 1).await;
+        w.limits.pictures_per_claim = 1;
+        refuses(&w);
+        w.gateway.say(GOOD);
+        let log = run(&w, FILE).await;
+        assert_eq!(log, ["start", "publish text", "refused 1", "read 2", "unread 1", "notice", "publish"]);
+        assert_eq!(notice(&w), "1 picture in this file wasn't read.");
+    }
+
+    #[tokio::test]
+    async fn once_a_picture_has_been_read_a_refusal_is_about_the_picture() {
+        for read_before in [false, true] {
+            let w = pictured(2, 1).await;
+            if read_before {
+                w.db.picture(3, "read");
+            } else {
+                w.gateway.say(GOOD);
+            }
+            if read_before {
+                w.gateway.say(GOOD);
+            }
+            refuses(&w);
+            let log = run(&w, FILE).await;
+            assert!(!log.iter().any(|l| l.starts_with("refused")), "{log:?}");
+            assert_eq!(w.db.states()[..2], ["read", "unread"]);
+        }
+        // Read in an earlier turn: the first one refused is marked at once.
+        let w = pictured(1, 1).await;
+        w.db.picture(3, "read");
+        refuses(&w);
+        assert_eq!(run(&w, FILE).await, ["start", "publish text", "unread 1", "notice", "publish"]);
+    }
+
+    #[tokio::test]
+    async fn pictures_refused_with_none_read_are_left_unread_at_the_end() {
+        let w = pictured(2, 1).await;
+        refuses(&w);
+        refuses(&w);
+        let log = run(&w, FILE).await;
+        assert_eq!(
+            log,
+            ["start", "publish text", "refused 1", "refused 2", "unread 1", "unread 2", "notice", "publish"]
+        );
+        assert_eq!(notice(&w), "2 pictures in this file weren't read.");
+    }
+
+    #[tokio::test]
+    async fn several_refused_in_a_row_hold_the_file_unmarked() {
+        let mut w = pictured(2, 1).await;
+        w.limits.picture_failure_run = 2;
+        refuses(&w);
+        refuses(&w);
+        let log = run(&w, FILE).await;
+        assert_eq!(log, ["start", "publish text", "refused 1", "refused 2", "notice", "release waiting"]);
+        assert!(notice(&w).contains("several pictures in a row"));
+        assert_eq!(w.db.states(), ["pending", "pending"]);
+    }
+
+    #[tokio::test]
+    async fn a_picture_refused_too_often_ends_the_trying() {
+        let mut w = pictured(2, 1).await;
+        w.limits.picture_refusals = 1;
+        refuses(&w);
+        let log = run(&w, FILE).await;
+        assert_eq!(log, ["start", "publish text", "refused 1", "leave unread", "notice", "publish"]);
+        assert!(notice(&w).contains("kept refusing"));
+    }
+
+    #[tokio::test]
+    async fn a_call_that_ran_out_of_time_is_counted_and_tried_again() {
+        let w = pictured(1, 1).await;
+        fails(&w, said(Code::Unavailable, TIMED_OUT));
+        let log = run(&w, FILE).await;
+        assert_eq!(log, ["start", "publish text", "timed out 1", "notice", "release waiting"]);
+        let want = format!("This file's pictures aren't read yet. {TIMED_OUT} yournotes will try again.");
+        assert_eq!(notice(&w), want);
+        assert_eq!(w.db.states(), ["pending"]);
+    }
+
+    #[tokio::test]
+    async fn pictures_that_keep_running_out_of_time_are_given_up_and_the_rest_with_them() {
+        let mut w = pictured(3, 1).await;
+        (w.limits.picture_timeouts, w.limits.picture_failure_run) = (1, 2);
+        fails(&w, said(Code::Unavailable, TIMED_OUT));
+        fails(&w, said(Code::Unavailable, TIMED_OUT));
+        let log = run(&w, FILE).await;
+        let given_up = ["timed out 1", "unread 1", "timed out 2", "unread 2", "leave unread", "notice", "publish"];
+        assert_eq!(log[2..], given_up);
+        assert!(notice(&w).contains("took too long"));
+    }
+
+    #[tokio::test]
+    async fn running_out_of_time_does_not_end_a_file_of_which_something_was_read() {
+        let mut w = pictured(2, 1).await;
+        (w.limits.picture_timeouts, w.limits.picture_failure_run) = (1, 1);
+        w.db.picture(3, "read");
+        fails(&w, said(Code::Unavailable, TIMED_OUT));
+        w.gateway.say(GOOD);
+        run(&w, FILE).await;
+        assert_eq!(w.db.states(), ["unread", "read", "read"]);
+    }
+
+    #[tokio::test]
+    async fn what_is_wrong_with_the_model_is_told_on_the_file_and_the_job_waits() {
+        let mut limited = said(Code::RateLimited, "Slow down.");
+        limited.retry_at = Some("noon".into());
+        let until = format!("release until noon {}", worker().limits.quiz_deadline_seconds);
+        for (error, told, ends) in [
+            (said(Code::Upstream, "Bad key."), true, "release waiting"),
+            (limited, true, until.as_str()),
+            (said(Code::Unavailable, GAVE_WAY), false, "release yield"),
+            (Error::internal("broke"), false, "release failed"),
+        ] {
+            let w = pictured(1, 1).await;
+            let message = error.message.clone();
+            fails(&w, error);
+            let log = run(&w, FILE).await;
+            assert_eq!(log.last().map(String::as_str), Some(ends), "{log:?}");
+            assert_eq!(notice(&w).contains(&message), told);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_store_that_is_down_holds_the_pictures() {
+        let w = pictured(1, 1).await;
+        w.blobs.fail("get");
+        let log = run(&w, FILE).await;
+        assert_eq!(log, ["start", "publish text", "notice", "release waiting"]);
+    }
+
+    #[tokio::test]
+    async fn a_lease_lost_while_telling_of_it_writes_nothing_more() {
+        let w = pictured(1, 1).await;
+        fails(&w, Error::unavailable(Dependency::ChatModel));
+        w.db.fail_next("set_notice", Error::lease_lost());
+        assert_eq!(run(&w, FILE).await, ["start", "publish text", "notice"]);
     }
 }
