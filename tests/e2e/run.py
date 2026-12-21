@@ -117,8 +117,89 @@ def wait_for(person, file_id, status):
 
 def upload(person, notebook, name, data):
     status, _, raw = person.raw("POST", f"/api/notebooks/{notebook}/sources?filename={name}", data,
-                                {"Content-Type": "application/pdf"})
+                                {"Content-Type": "application/octet-stream"})
     return status, json.loads(raw)
+
+
+def first_citation(person, notebook, question):
+    """Asks in a new conversation and returns the answer's first citation."""
+    conversation = person.call("POST", f"/api/notebooks/{notebook}/conversations", expect=201)["id"]
+    kind, result = person.ask(conversation, question)
+    check(kind == "result" and result["messages"][1]["outcome"] == "answered", f"{question}: {kind} {result}")
+    return conversation, result["messages"][1]["citations"][0]
+
+
+def text_files(student, other, notebook):
+    guide = (b"# Photosynthesis\n\nChloroplasts capture light energy.\n\n"
+             b"The Calvin cycle fixes carbon dioxide in the stroma.\n")
+    plain = b"Osmosis moves water across a semipermeable membrane.\n"
+    added = {}
+    for name, data in [("guide.md", guide), ("osmosis.txt", plain)]:
+        status, added[name] = upload(student, notebook, name, data)
+        check(status == 202, f"upload {name}: {status} {added[name]}")
+        wait_for(student, added[name]["id"], "ready")
+    markdown = added["guide.md"]["id"]
+    _, cited = first_citation(student, notebook, "Where does the Calvin cycle fix carbon dioxide?")
+    check(cited["file"] == markdown and cited["note"] is None
+          and cited["location"] == {"heading": "Photosynthesis", "paragraph": 2}, f"markdown citation: {cited}")
+    _, cited = first_citation(student, notebook, "What moves water across a semipermeable membrane?")
+    check(cited["file"] == added["osmosis.txt"]["id"] and cited["location"]["lines"][0] == 1, f"text citation: {cited}")
+    shown = student.call("GET", f"/api/sources/{markdown}/text", expect=200)
+    check(shown["title"] == "guide.md" and shown["units"][0]["location"] == {"heading": "Photosynthesis", "paragraph": 1}
+          and "Calvin cycle" in shown["units"][0]["text"], f"text of the file: {shown}")
+    status, headers, raw = student.raw("GET", f"/api/sources/{markdown}/original")
+    check(status == 200 and raw == guide and headers["Content-Disposition"].startswith("attachment"),
+          "a text file is downloaded, unchanged")
+    other.call("GET", f"/api/sources/{markdown}/text", expect=404)
+    for f in added.values():
+        student.call("DELETE", f"/api/sources/{f['id']}", expect=204)
+
+
+def wait_for_note(person, note_id):
+    for _ in range(90):
+        note = person.call("GET", f"/api/notes/{note_id}", expect=200)
+        if note["status"] != "processing":
+            check(note["status"] == "ready", f"note ended {note['status']}: {note['error']}")
+            return note
+        time.sleep(1)
+    check(False, "note was never processed")
+
+
+def notes(student, other, notebook):
+    """Write, ask, edit, and open what the old answer saw."""
+    first = {"title": "Plant notes", "body": "# Stomata\n\nGuard cells open and close the stomata.\n"}
+    note = student.call("POST", f"/api/notebooks/{notebook}/notes", first, expect=201)["id"]
+    version = wait_for_note(student, note)["version"]
+    listed = student.call("GET", f"/api/notebooks/{notebook}/notes", expect=200)
+    check([n["id"] for n in listed] == [note] and "body" not in listed[0], f"list: {listed}")
+    conversation, cited = first_citation(student, notebook, "What do guard cells open and close?")
+    check(cited["file"] is None and cited["note"] == {"id": note, "version": version} and cited["title"] == "Plant notes"
+          and cited["location"] == {"heading": "Stomata", "paragraph": 1}, f"note citation: {cited}")
+
+    second = {"title": "Plant notes", "body": "# Stomata\n\nGuard cells swell with water, so the stomata open.\n"}
+    student.call("PATCH", f"/api/notes/{note}", second, expect=200)
+    changed = wait_for_note(student, note)
+    check(changed["version"] > version and changed["body"] == second["body"], f"edit: {changed}")
+    old = student.call("GET", f"/api/notes/{note}/versions/{version}", expect=200)
+    check(old["newer"] and old["created"] and "open and close" in old["units"][0]["text"], f"old version: {old}")
+    check(not student.call("GET", f"/api/notes/{note}/versions/{changed['version']}", expect=200)["newer"],
+          "the current version has no newer one")
+    _, cited = first_citation(student, notebook, "Why do guard cells swell with water?")
+    check(cited["note"] == {"id": note, "version": changed["version"]}, f"search uses the current version: {cited}")
+
+    for method, path, body in [
+        ("GET", f"/api/notebooks/{notebook}/notes", None),
+        ("POST", f"/api/notebooks/{notebook}/notes", first),
+        ("GET", f"/api/notes/{note}", None),
+        ("PATCH", f"/api/notes/{note}", first),
+        ("DELETE", f"/api/notes/{note}", None),
+        ("GET", f"/api/notes/{note}/versions/{version}", None),
+    ]:
+        other.call(method, path, body, expect=404)
+
+    student.call("DELETE", f"/api/notes/{note}", expect=204)
+    kept = student.call("GET", f"/api/conversations/{conversation}/messages", expect=200)[1]["citations"][0]
+    check(kept["note"] is None and kept["title"] == "Plant notes", f"citation outlives the note: {kept}")
 
 
 def main():
@@ -160,8 +241,8 @@ def main():
     step("the admin adds a student, who cannot use admin routes or an ungranted private address")
 
     notebook = student.call("POST", "/api/notebooks", {"name": "Biology"}, expect=201)["id"]
-    status, body = upload(student, notebook, "notes.txt", b"plain text")
-    check(status == 422, f"a non-PDF: {status} {body}")
+    status, body = upload(student, notebook, "picture.png", b"\x89PNG\r\n\x1a\n\0\0\0")
+    check(status == 422, f"a type that cannot be added: {status} {body}")
     lecture = pdf(["Cell division", "Mitosis produces two genetically identical daughter cells."],
                   ["Respiration", "The mitochondrion is the main site of aerobic respiration."])
     status, f = upload(student, notebook, "lecture.pdf", lecture)
@@ -174,7 +255,7 @@ def main():
     wait_for(student, bad["id"], "failed")
     status, _, raw = student.raw("GET", f"/api/sources/{f['id']}/original")
     check(status == 200 and raw == lecture, "the original comes back unchanged")
-    step("a PDF is processed to ready; non-PDF, duplicate and damaged files are refused or failed")
+    step("a PDF is processed to ready; unknown types, duplicates and damaged files are refused or failed")
 
     conversation = student.call("POST", f"/api/notebooks/{notebook}/conversations", expect=201)["id"]
     secret = "Where does aerobic respiration happen"
@@ -215,6 +296,12 @@ def main():
     kind, result = other.ask(conversation, "What is mitosis?")
     check(kind == "error" and result["code"] == "not_found", f"asking in another's conversation: {result}")
     step("a second user cannot see, use or delete any of it")
+
+    text_files(student, other, notebook)
+    step("Markdown and text files are cited by heading or line, shown as text and downloaded")
+
+    notes(student, other, notebook)
+    step("a note is written, cited and edited; the old answer still opens the version it used")
 
     student.call("DELETE", f"/api/sources/{f['id']}", expect=204)
     old = student.call("GET", f"/api/conversations/{conversation}/messages", expect=200)[1]["citations"][0]
@@ -268,7 +355,7 @@ def main():
     step("storage limits, disabling and deleting work; an admin cannot delete themself")
 
     logs = compose("logs", "--no-color", "api", "worker", "gateway", "auth", "admin", "parser").stdout
-    for leaked in [secret, "mitochondrion", "lecture.pdf", added["temporary_password"]]:
+    for leaked in [secret, "mitochondrion", "lecture.pdf", "Stomata", "Calvin", "guide.md", added["temporary_password"]]:
         check(leaked not in logs, f"logs contain {leaked!r}")
     check('"event":"model_call"' in logs and '"event":"job_done"' in logs, "expected events")
     step("logs hold events but no document text, questions, file names or passwords")

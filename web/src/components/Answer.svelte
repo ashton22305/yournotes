@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Message } from '../lib/api';
+  import { citationHref, locationName } from '../lib/location';
 
   let { answer }: { answer: Message } = $props();
   const cited = (n: number) => answer.citations.filter((c) => c.number === n);
@@ -14,13 +15,12 @@
     <p>
       {claim.text}
       {#each claim.citations.flatMap(cited) as c (c.number)}
+        {@const href = citationHref(c)}
         <span class="cite">
-          {#if c.file}
-            <a href={`/api/sources/${c.file}/original#page=${c.location.page}`} target="_blank" rel="noopener">
-              {c.title}, page {c.location.page}
-            </a>
+          {#if href}
+            <a {href} target="_blank" rel="noopener">{c.title}, {locationName(c.location)}</a>
           {:else}
-            {c.title}, page {c.location.page}
+            {c.title}, {locationName(c.location)}
           {/if}
         </span>
       {/each}

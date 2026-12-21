@@ -31,7 +31,7 @@
       });
   }
   function remove(n: Notebook) {
-    if (confirm(`Delete "${n.name}" with its files and conversations?`))
+    if (confirm(`Delete "${n.name}" with its files, notes and conversations?`))
       void run(async () => {
         await api('DELETE', `/api/notebooks/${n.id}`);
         await load();

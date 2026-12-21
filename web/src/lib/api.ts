@@ -6,12 +6,32 @@ export type SourceFile = {
   id: string;
   title: string;
   label: string | null;
+  /** The media type. */
+  type: string;
   status: 'uploading' | 'queued' | 'processing' | 'ready' | 'failed';
   progress: { parsed: boolean; chunks_total: number; chunks_embedded: number };
   error: string | null;
 };
 export type Conversation = { id: string; title: string | null; created: string };
-export type Citation = { number: number; file: string | null; title: string; location: { page: number } };
+export type Location =
+  { page: number } | { slide: number } | { heading: string | null; paragraph: number } | { lines: [number, number] };
+export type Unit = { location: Location; text: string };
+export type Citation = {
+  number: number;
+  file: string | null;
+  note: { id: string; version: number } | null;
+  title: string;
+  location: Location;
+};
+export type Note = {
+  id: string;
+  title: string;
+  status: 'processing' | 'ready' | 'failed';
+  error: string | null;
+  /** Only when one note is read, not in the list. */
+  body?: string;
+};
+export type NoteVersion = { title: string; units: Unit[]; created: string; newer: boolean };
 export type Claim = { id: string; text: string; kind: 'stated' | 'derived'; steps: string[]; citations: number[] };
 export type Message = {
   id: string;
@@ -109,7 +129,7 @@ export async function upload(notebook: string, file: File): Promise<SourceFile> 
   const response = await send(`/api/notebooks/${notebook}/sources?filename=${encodeURIComponent(file.name)}`, {
     method: 'POST',
     body: file,
-    headers: { 'content-type': 'application/pdf' },
+    headers: { 'content-type': 'application/octet-stream' },
   });
   return (await response.json()) as SourceFile;
 }

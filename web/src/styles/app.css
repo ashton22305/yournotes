@@ -48,6 +48,7 @@ h1 {
   margin: 8px 0 16px;
 }
 h2,
+h3,
 legend,
 .question {
   font-size: 16px;
@@ -158,6 +159,21 @@ fieldset {
 .question {
   margin-top: 24px;
   white-space: pre-wrap;
+}
+.note-text {
+  min-height: 16rem;
+}
+.prose {
+  white-space: pre-wrap;
+  margin: 0;
+}
+.unit {
+  padding: 8px 12px;
+  border-left: 2px solid transparent;
+}
+.unit[aria-current] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
 }
 .columns {
   display: grid;
