@@ -16,5 +16,8 @@ sqlx.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 
+[dev-dependencies]
+yn-core = { path = "../core", features = ["testkit"] }
+
 [lints]
 workspace = true

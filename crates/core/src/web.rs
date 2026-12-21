@@ -171,6 +171,15 @@ impl Shutdown {
     }
 }
 
+/// For the tests of the services that run until told to stop: the sender says when.
+#[cfg(any(test, feature = "testkit"))]
+impl Shutdown {
+    pub fn manual() -> (tokio::sync::watch::Sender<bool>, Self) {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        (tx, Self(rx))
+    }
+}
+
 #[cfg(test)]
 mod shutdown {
     use super::*;
