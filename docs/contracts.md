@@ -199,6 +199,7 @@ defaults; the file lists them all, with comments.
 |---|---|
 | File | 100 MB, 1,000 pages, 20 MB of text |
 | Text or Markdown file | 5 MB; plain text is read in units of 60 lines |
+| Word or PowerPoint file | refused if its zip holds over 10,000 entries, or unpacks to over 400 MB or 200 times its packed size |
 | Note | 100,000 characters; a request that saves one, 700 KB |
 | Replaced note version no answer cites | kept 30 days |
 | Storage per user | 2 GB |

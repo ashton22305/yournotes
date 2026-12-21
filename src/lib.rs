@@ -10,6 +10,7 @@ pub mod grounding;
 pub mod llm;
 pub mod location;
 pub mod log;
+pub mod media;
 pub mod netguard;
 pub mod oidc;
 pub mod parsing;
