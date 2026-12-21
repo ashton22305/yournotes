@@ -921,15 +921,19 @@ Rust, Prettier, `knip`, `jscpd`, a build that fails on anything the CSP forbids,
 script (`tests/e2e/browser.py`). The script clicks through the screens in Chromium against the test
 stack, fails on any console error and checks that a notebook does not scroll sideways at 320px.
 
-What nothing checks:
+The logic has no unit tests, and the script stops at its first failure and does not try what goes
+wrong. Decided, to be built after the second pass merges and before quizzes:
 
-- The TypeScript and Svelte logic has no unit tests and no coverage floor.
-- States the test stack does not produce on its own: a failed upload, a stream that breaks midway,
-  a slow response that arrives after the user has moved on.
-- Accessibility (contrast, focus, touch target size in `ui.md`).
-- Browsers other than Chromium.
+- **Unit and component tests** with Vitest, for `web/src/lib` and the Svelte components.
+- **Browser tests** split by screen, including what the test stack does not produce on its own,
+  faked in Playwright: a failed upload, an answer stream that breaks midway, a reply that arrives
+  after the user has moved on.
+- **Accessibility:** an axe scan of each screen.
+- **Phone layout:** on every screen, no sideways scroll at 320px and touch targets of at least 44px.
+- **Browsers:** Chromium, Firefox and WebKit.
 
-Which of these to close, and how, is not decided.
+Screenshots are not compared. Whether the web code gets a coverage floor, as the Rust does, is not
+decided.
 
 ## 18. Build order
 
